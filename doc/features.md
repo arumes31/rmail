@@ -115,7 +115,9 @@
   attachments each), newest first across folders, 200 hits a
   page with "Search older mail" going on from the last one, matching
   contacts, events and tasks shown above the mail hits; a new search cancels
-  the one still running),
+  the one still running; a per-account index in the account's own Maildir,
+  grown by searches and left out of backups and quota, answers mail it has
+  seen without reading it again),
   filter settings (spam to Junk, up to 50 inbox rules that can be reordered, turned
   off, filtered, created from a message and run on the mail already in the
   Inbox, or a hand-written Sieve script), passkey sign-in, a list of the account's signed-in browser sessions (browser, IP, last use; sign out one or all others), a sender check

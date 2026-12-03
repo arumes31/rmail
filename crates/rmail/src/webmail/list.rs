@@ -1,7 +1,7 @@
 //! Message list, threads and search.
 
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Deserialize)]
@@ -310,7 +310,7 @@ pub(crate) fn has_word(text: &str, needle: &str) -> bool {
 
 /// A letter of a script written without spaces between words (Han, kana,
 /// Hangul, Thai, Lao, Khmer, Myanmar); `UNSPACED` in web-reader.js.
-fn unspaced(c: char) -> bool {
+pub(crate) fn unspaced(c: char) -> bool {
     matches!(u32::from(c),
         0x0E00..=0x0EFF | 0x1000..=0x109F | 0x1100..=0x11FF | 0x1780..=0x17FF
         | 0x19E0..=0x19FF | 0x2E80..=0x2FDF | 0x3005..=0x3007 | 0x3021..=0x3029
@@ -442,6 +442,9 @@ pub(super) async fn search(
     let folder = query.folder.unwrap_or_else(|| "INBOX".into());
     let user = state.users.signed_in(&headers).unwrap_or_default();
     let (all, trash) = (query.all, query.trash);
+    // The index lives in the account's own Maildir: a session reading a
+    // mailbox shared with it (read-only) never writes there.
+    let own = headers.get(DELEGATE_HEADER).is_none();
     // Ends the account's previous search; dropped with this request (the
     // client gave up or started another), it ends this one.
     let shared = state.clone();
@@ -468,6 +471,13 @@ pub(super) async fn search(
         } else {
             vec![folder.clone()]
         };
+        let index = if own {
+            mailbox
+                .own_maildir()
+                .and_then(crate::search_index::SearchIndex::open)
+        } else {
+            None
+        };
         let (found, next) = search_messages(
             &mailbox,
             &folders,
@@ -476,6 +486,7 @@ pub(super) async fn search(
             cursor.as_ref(),
             SEARCH_TOTAL_BYTES,
             &stop,
+            index,
         )?;
         Ok(Json(json!({
             "folder": if all { Value::Null } else { Value::from(folder) },
@@ -605,8 +616,11 @@ impl std::str::FromStr for SearchKey {
 /// Newest-first hits for `terms` in `folders` (each hit with its `folder`
 /// when `tag`), after `cursor` if given, and the key to go on from when the
 /// page is full, `budget` (message bytes read) ran out or `stop` was set.
-/// Flags and dates are checked first, then headers; a body is read only
-/// for words the headers lack, `body:` terms and `has:attachment`.
+/// With an `index`, mail it covers is answered from it without a read, and
+/// mail it lacks is read whole and added (up to [`INDEX_READ_BYTES`]);
+/// the rest is scanned: flags and dates first, then headers, and a body
+/// only for words the headers lack, `body:` terms and `has:attachment`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn search_messages(
     mailbox: &UserMailbox,
     folders: &[String],
@@ -615,6 +629,7 @@ pub(super) fn search_messages(
     cursor: Option<&SearchKey>,
     mut budget: u64,
     stop: &AtomicBool,
+    index: Option<crate::search_index::SearchIndex>,
 ) -> Result<(Vec<Value>, Option<SearchKey>), Response> {
     let mut snapshots = Vec::new();
     for folder in folders {
@@ -625,6 +640,7 @@ pub(super) fn search_messages(
             None => return Err(mailbox_error(MailboxError::NotFound)),
         }
     }
+    let mut index = IndexUse::prepare(index, mailbox, &snapshots, terms);
     // Every candidate of every folder in one order, so pages run newest
     // first across folders; the cheap tests need no read.
     let mut candidates = Vec::new();
@@ -666,10 +682,24 @@ pub(super) fn search_messages(
         // progress; out of budget later: go on with this message next time.
         let mut unlimited = u64::MAX;
         let paid = if i == 0 { &mut unlimited } else { &mut budget };
-        let Some(hit) = search_one(mailbox, &key.folder, message, terms, paid) else {
+        let answer = match index.answer(key, terms) {
+            Some(answer) => Some(answer),
+            None => match index.grow(mailbox, key, message, paid) {
+                Some(Some(doc)) => Some(doc_matches(terms, &doc)),
+                Some(None) => None,
+                None => search_one(mailbox, &key.folder, message, terms, paid),
+            },
+        };
+        let Some(answer) = answer else {
             return Ok((found, Some(at(key))));
         };
-        let Some(mut hit) = hit else { continue };
+        let Some(in_attachment) = answer else {
+            continue;
+        };
+        let mut hit = summary(message);
+        if in_attachment {
+            hit["in_attachment"] = Value::Bool(true);
+        }
         if tag {
             hit["folder"] = Value::from(key.folder.clone());
         }
@@ -682,16 +712,195 @@ pub(super) fn search_messages(
     Ok((found, None))
 }
 
-/// The hit for `message` if it matches `terms` (`Some(None)`: no match), or
-/// `None` when `budget` cannot pay for reading it.
+/// Mail one search may read whole to add it to the index (also charged to
+/// the page's budget); a mailbox is indexed over several searches.
+pub(super) const INDEX_READ_BYTES: u64 = 64 * 1024 * 1024;
+
+/// `(folder, UID)` of messages the index found.
+type Hits = HashSet<(String, u32)>;
+
+/// The index during one search: what it covers, what matched in it, and
+/// how much more may be read to grow it. Without one, everything is scanned.
+#[derive(Default)]
+struct IndexUse {
+    index: Option<crate::search_index::SearchIndex>,
+    /// `(folder, UID)` covered, with whether it has an attachment.
+    covered: HashMap<(String, u32), bool>,
+    /// Covered mail matching every text term, and that outside text
+    /// attachments (`None`: no text terms, all covered mail matches).
+    matched: Option<(Hits, Hits)>,
+    left: u64,
+}
+
+impl IndexUse {
+    fn prepare(
+        index: Option<crate::search_index::SearchIndex>,
+        mailbox: &UserMailbox,
+        snapshots: &[(&String, crate::imap::MailboxSnapshot)],
+        terms: &SearchTerms,
+    ) -> Self {
+        let Some(mut index) = index else {
+            return Self::default();
+        };
+        // A term the index cannot answer like the scan: scan all of it.
+        let query = crate::search_index::query(
+            &terms.from,
+            &terms.to,
+            &terms.subject,
+            &terms.body,
+            &terms.words,
+        );
+        if query == crate::search_index::Query::Unusable {
+            return Self::default();
+        }
+        let mut covered = HashMap::new();
+        let ready = (|| -> rusqlite::Result<_> {
+            let own: HashSet<String> = mailbox
+                .entries()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| entry.name)
+                .filter(|name| !mailbox.is_shared_folder(name))
+                .collect();
+            index.keep_folders(&own)?;
+            for (folder, snapshot) in snapshots {
+                if mailbox.is_shared_folder(folder) {
+                    continue;
+                }
+                let uids = snapshot.messages.iter().map(|m| m.uid).collect();
+                for (uid, attachment) in index.sync_folder(folder, snapshot.uid_validity, &uids)? {
+                    covered.insert((folder.to_string(), uid), attachment);
+                }
+            }
+            Ok(match &query {
+                crate::search_index::Query::Text { all, outside } => {
+                    Some((index.matching(all)?, index.matching(outside)?))
+                }
+                _ => None,
+            })
+        })();
+        match ready {
+            Ok(matched) => Self {
+                index: Some(index),
+                covered,
+                matched,
+                left: INDEX_READ_BYTES,
+            },
+            Err(_) => {
+                index.discard();
+                Self::default()
+            }
+        }
+    }
+
+    /// The answer for a covered message, as [`doc_matches`] gives it.
+    fn answer(&self, key: &SearchKey, terms: &SearchTerms) -> Option<Option<bool>> {
+        let id = (key.folder.clone(), key.uid);
+        let attachment = *self.covered.get(&id)?;
+        if terms.attachment && !attachment {
+            return Some(None);
+        }
+        Some(match &self.matched {
+            None => Some(false),
+            Some((all, outside)) => all.contains(&id).then(|| !outside.contains(&id)),
+        })
+    }
+
+    /// Read a message the index lacks, add it and return its fields.
+    /// `None`: not indexed here (no index, shared folder, too large, no
+    /// room or read allowance left): scan it. `Some(None)`: out of budget.
+    fn grow(
+        &mut self,
+        mailbox: &UserMailbox,
+        key: &SearchKey,
+        message: &Message,
+        budget: &mut u64,
+    ) -> Option<Option<crate::search_index::Doc>> {
+        let index = self.index.as_mut().filter(|index| index.has_room())?;
+        if message.size > SEARCH_READ_BYTES
+            || message.size > self.left
+            || mailbox.is_shared_folder(&key.folder)
+        {
+            return None;
+        }
+        let Some(left) = budget.checked_sub(message.size) else {
+            return Some(None);
+        };
+        *budget = left;
+        self.left -= message.size;
+        let mut full = message.clone();
+        mailbox.load_body(&key.folder, &mut full).ok()?;
+        let fields = crate::mime::header_fields(crate::mime::split(&full.raw).0);
+        let parts = crate::mime::text_parts(&full.raw);
+        let doc = document(&fields, Some(&parts));
+        if index.add(&key.folder, key.uid, &doc).is_err()
+            && let Some(index) = self.index.take()
+        {
+            index.discard();
+        }
+        Some(Some(doc))
+    }
+}
+
+/// A message's searchable fields, folded; text only when `parts` are given.
+fn document(
+    fields: &[(String, String)],
+    parts: Option<&[crate::mime::Part]>,
+) -> crate::search_index::Doc {
+    let field = |name: &str| {
+        fold(
+            &crate::mime::header(fields, name)
+                .map(crate::mime::decode_words)
+                .unwrap_or_default(),
+        )
+    };
+    let (text, attached) = parts.map(searchable_text).unwrap_or_default();
+    crate::search_index::Doc {
+        from: field("from"),
+        to: format!("{} {}", field("to"), field("cc")),
+        subject: field("subject"),
+        text: fold(&text),
+        attached: fold(&attached),
+        attachment: parts.is_some_and(|parts| parts.iter().any(listed_attachment)),
+    }
+}
+
+/// Whether a whole document matches `terms` (`None`: no), and whether only
+/// with its text attachments. Flags and dates are checked by the caller.
+fn doc_matches(terms: &SearchTerms, doc: &crate::search_index::Doc) -> Option<bool> {
+    let all_in = |wanted: &[String], text: &str| wanted.iter().all(|w| has_word(text, w));
+    if !all_in(&terms.from, &doc.from)
+        || !all_in(&terms.to, &doc.to)
+        || !all_in(&terms.subject, &doc.subject)
+        || (terms.attachment && !doc.attachment)
+    {
+        return None;
+    }
+    let headers = format!("{} {} {}", doc.from, doc.to, doc.subject);
+    let open: Vec<&String> = terms
+        .words
+        .iter()
+        .filter(|w| !has_word(&headers, w))
+        .chain(&terms.body)
+        .collect();
+    if open.iter().all(|w| has_word(&doc.text, w)) {
+        return Some(false);
+    }
+    open.iter()
+        .all(|w| has_word(&doc.text, w) || has_word(&doc.attached, w))
+        .then_some(true)
+}
+
+/// The scan of one message: `Some(answer)` as [`doc_matches`] gives it, or
+/// `None` when `budget` cannot pay for reading it. Reads the body only when
+/// the headers do not decide.
 fn search_one(
     mailbox: &UserMailbox,
     folder: &str,
     message: &Message,
     terms: &SearchTerms,
     budget: &mut u64,
-) -> Option<Option<Value>> {
-    let all_in = |wanted: &[String], text: &str| wanted.iter().all(|w| has_word(text, w));
+) -> Option<Option<bool>> {
     let head = head_of(message);
     // What head_of read: the header prefix of the file, not just the header.
     let read = if message.raw.is_empty() {
@@ -701,61 +910,35 @@ fn search_one(
     };
     *budget = budget.checked_sub(read)?;
     let fields = crate::mime::header_fields(&head);
-    let field = |name: &str| {
-        fold(
-            &crate::mime::header(&fields, name)
-                .map(crate::mime::decode_words)
-                .unwrap_or_default(),
-        )
-    };
-    let (from, subject) = (field("from"), field("subject"));
-    let to = format!("{} {}", field("to"), field("cc"));
-    if !all_in(&terms.from, &from) || !all_in(&terms.to, &to) || !all_in(&terms.subject, &subject) {
+    let mut doc = document(&fields, None);
+    let all_in = |wanted: &[String], text: &str| wanted.iter().all(|w| has_word(text, w));
+    if !all_in(&terms.from, &doc.from)
+        || !all_in(&terms.to, &doc.to)
+        || !all_in(&terms.subject, &doc.subject)
+    {
         return Some(None);
     }
-    let headers = format!("{from} {to} {subject}");
-    let open: Vec<String> = terms
-        .words
-        .iter()
-        .filter(|w| !has_word(&headers, w))
-        .chain(&terms.body)
-        .cloned()
-        .collect();
-    let mut in_attachment = false;
+    let headers = format!("{} {} {}", doc.from, doc.to, doc.subject);
+    let needs_text = !terms.body.is_empty() || terms.words.iter().any(|w| !has_word(&headers, w));
+    if !needs_text && !terms.attachment {
+        return Some(Some(false));
+    }
     if message.size > SEARCH_READ_BYTES {
         // shortcut: too large to read; has:attachment falls back to the
         // top-level type, the row paperclip's own test.
-        if !open.is_empty()
-            || (terms.attachment && !field("content-type").starts_with("multipart/mixed"))
-        {
-            return Some(None);
-        }
-    } else if !open.is_empty() || terms.attachment {
-        *budget = budget.checked_sub(message.size)?;
-        let Some(parts) = search_parts(mailbox, folder, message) else {
-            return Some(None);
-        };
-        // The reading pane's attachment list: what has:attachment means.
-        if terms.attachment && !parts.iter().any(listed_attachment) {
-            return Some(None);
-        }
-        let (text, attached) = searchable_text(&parts);
-        let (text, attached) = (fold(&text), fold(&attached));
-        if !all_in(&open, &text) {
-            if !open
-                .iter()
-                .all(|w| has_word(&text, w) || has_word(&attached, w))
-            {
-                return Some(None);
-            }
-            in_attachment = true;
-        }
+        let mixed = crate::mime::header(&fields, "content-type").is_some_and(|t| {
+            t.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("multipart/mixed")
+        });
+        return Some((!needs_text && mixed).then_some(false));
     }
-    let mut hit = summary(message);
-    if in_attachment {
-        hit["in_attachment"] = Value::Bool(true);
-    }
-    Some(Some(hit))
+    *budget = budget.checked_sub(message.size)?;
+    let Some(parts) = search_parts(mailbox, folder, message) else {
+        return Some(None);
+    };
+    doc = document(&fields, Some(&parts));
+    Some(doc_matches(terms, &doc))
 }
 
 /// A message's parts for search: text parts decoded, attachments listed

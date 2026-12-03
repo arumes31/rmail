@@ -208,6 +208,11 @@ fn walk(
             let entry = entry.map_err(|_| BackupError::Io)?;
             let name = entry.file_name();
             let name = name.to_str().ok_or(BackupError::InvalidPath)?;
+            // The webmail search index is a cache rebuilt by searching, and
+            // its journal may vanish mid-walk.
+            if crate::search_index::is_index_file(name) {
+                continue;
+            }
             validate_component(name)?;
             children.push((format!("{relative}/{name}"), entry.path()));
         }
@@ -627,6 +632,12 @@ mod tests {
         )
         .unwrap();
         fs::write(source.join("queue/jobs/job.job"), b"queue-job").unwrap();
+        // Left out: the search index cache.
+        fs::write(
+            source.join("mail/example.test/alice/Maildir/rmail-search.db"),
+            b"index",
+        )
+        .unwrap();
         (root, source)
     }
 

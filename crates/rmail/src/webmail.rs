@@ -121,6 +121,7 @@ use invites::*;
 use list::*;
 pub(crate) use list::{
     SEARCH_READ_BYTES, SEARCH_TOTAL_BYTES, head_of, message_ids, search_parts, searchable_text,
+    unspaced,
 };
 use prefs::*;
 use read::*;
@@ -1027,7 +1028,8 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         let inbox = ["INBOX".to_owned()];
         let page = |cursor: Option<&SearchKey>, budget: u64, stop| {
             let (found, next) =
-                search_messages(&mailbox, &inbox, false, &hello, cursor, budget, stop).unwrap();
+                search_messages(&mailbox, &inbox, false, &hello, cursor, budget, stop, None)
+                    .unwrap();
             let subjects: Vec<String> = found
                 .iter()
                 .map(|m| m["subject"].as_str().unwrap().to_owned())
@@ -2037,6 +2039,99 @@ Content-Transfer-Encoding: base64\r\n\r\n{attachment}--z--\r\n"
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn the_search_index_answers_for_own_mail_only() {
+        let (dir, _router, _token, maildir_path) = setup();
+        let mail_root = dir.path().join("mail");
+        // bob's mailbox, shared with alice.
+        let bob =
+            Maildir::create(mail_root.join("example.test").join("bob").join("Maildir")).unwrap();
+        bob.deliver(
+            b"Subject: walrus plans\r\n\r\nsecret\r\n",
+            MaildirLimits::default(),
+        )
+        .unwrap();
+        let open = |shared: &[&str]| {
+            let mut mailbox =
+                UserMailbox::new(&mail_root, MaildirMailboxLimits::default()).unwrap();
+            mailbox.set_shared(shared.iter().map(|a| (*a).to_owned()).collect());
+            mailbox
+                .activate(&AuthenticatedUser {
+                    username: "alice".into(),
+                    domain: Some("example.test".into()),
+                })
+                .unwrap();
+            mailbox
+        };
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let search = |mailbox: &UserMailbox, q: &str| {
+            let index = crate::search_index::SearchIndex::open(mailbox.own_maildir().unwrap());
+            assert!(index.is_some());
+            let folders = searched_folders(mailbox, true).unwrap();
+            let terms = parse_search(q).unwrap();
+            let (found, next) =
+                search_messages(mailbox, &folders, true, &terms, None, u64::MAX, &go, index)
+                    .unwrap();
+            assert_eq!(next, None);
+            let mut subjects: Vec<String> = found
+                .iter()
+                .map(|m| m["subject"].as_str().unwrap().to_owned())
+                .collect();
+            subjects.sort_unstable();
+            subjects
+        };
+        let with_share = open(&["bob@example.test"]);
+        // The shared mailbox is searched (scanned), never indexed.
+        assert_eq!(search(&with_share, "walrus"), ["walrus plans"]);
+        assert_eq!(search(&with_share, "hello"), ["First"]);
+        let index = crate::search_index::SearchIndex::open(&maildir_path).unwrap();
+        let crate::search_index::Query::Text { all, .. } =
+            crate::search_index::query(&[], &[], &[], &[], &["walrus".into()])
+        else {
+            unreachable!()
+        };
+        assert!(
+            index.matching(&all).unwrap().is_empty(),
+            "no shared words in alice's index"
+        );
+        drop(index);
+        // Revoked: gone from the results.
+        assert!(search(&open(&[]), "walrus").is_empty());
+        // Own mail is answered from the index: a file changed behind its
+        // back still matches its indexed words, not the new ones.
+        let path = std::fs::read_dir(maildir_path.join("cur"))
+            .unwrap()
+            .chain(std::fs::read_dir(maildir_path.join("new")).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains("Hello Alice")
+            })
+            .unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, raw.replace("Hello Alice", "Howdy Alice")).unwrap();
+        let mine = open(&[]);
+        assert_eq!(search(&mine, "hello"), ["First"]);
+        assert!(search(&mine, "howdy").is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file = maildir_path.join(crate::search_index::INDEX_FILE);
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(
+            !mail_root
+                .join("example.test/bob/Maildir")
+                .join(crate::search_index::INDEX_FILE)
+                .exists(),
+            "nothing written into the shared mailbox"
+        );
     }
 
     #[test]

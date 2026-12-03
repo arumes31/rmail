@@ -256,6 +256,18 @@ impl UserMailbox {
         })
     }
 
+    /// The account's own Maildir root (never a shared mailbox's), once
+    /// activated.
+    pub fn own_maildir(&self) -> Option<&std::path::Path> {
+        self.owner.as_ref().map(|(_, path)| path.as_path())
+    }
+
+    /// [`Self::is_shared`] for callers outside: a folder of another
+    /// account's mailbox, which must not end up in this account's files.
+    pub fn is_shared_folder(&self, name: &str) -> bool {
+        self.is_shared(name)
+    }
+
     /// Whether `name` is a shared mailbox, its container or the namespace
     /// root (never writable). Any other name, even one in the namespace,
     /// stays the user's own folder.

@@ -11,7 +11,7 @@
 | TLS | rustls 0.23 (ring), tokio-rustls 0.26, x509-parser 0.18, webpki-roots 1.0 |
 | Certificates | instant-acme 0.8 (ACME HTTP-01 / DNS-01), rcgen 0.14 |
 | Crypto | ring 0.17, rsa 0.9 (DKIM), sha-crypt 0.6 (SHA512-CRYPT), zeroize 1.9 |
-| Import | rusqlite 0.37 (bundled SQLite, read-only source access), separate `rmail-import` image only |
+| SQLite | rusqlite 0.41 with bundled SQLite 3.54: the per-account webmail search index (FTS5), and read-only source access in `rmail-import` |
 | Spam / virus | rspamd 3.13 (with Redis 8), ClamAV 1.4 |
 | Optional antispam sidecars | Laya classifier and llama.cpp (small instruct model) in `lab/antispam`, lab only |
 | Container | multi-stage `Dockerfile`: `rust:1.99.1-bookworm` build, `debian:bookworm-slim` runtime, UID 10001 |
@@ -106,7 +106,14 @@ The fix comes in three steps, each its own pull request:
 2. **Large mail and paging.** Text parts of large messages are read without
    decoding attachments, and a cursor continues a search past 200 hits or the
    read budget instead of ending it.
-3. **Index.** A per-account SQLite FTS5 index in the account's own Maildir.
+3. **Index.** A per-account SQLite FTS5 index (`rmail-search.db`) in the
+   account's own Maildir. Searches grow it: mail it lacks is read whole and
+   added, up to 64 MiB of mail per search, so a mailbox is indexed over its
+   first searches; covered mail is then answered without reading a file.
+   Terms in scripts written without spaces, or with no word in them, are
+   scanned instead (the index splits text into words; the scan matches
+   inside such scripts). Phrases match word for word, punctuation between
+   words aside.
 
 Constraints for the index (step 3), decided now so the steps fit:
 
