@@ -191,7 +191,7 @@ pub async fn probe(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rmail/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         endpoint.path,
         host_header(endpoint),
-        env!("CARGO_PKG_VERSION")
+        crate::VERSION
     );
 
     match endpoint.scheme {

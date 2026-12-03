@@ -1,6 +1,12 @@
 use axum::Router;
 use sqlx::PgPool;
 
+/// Build version: `RMAIL_VERSION` set by CI/scripts/version.sh at compile time, else `<crate>-dev`.
+pub const VERSION: &str = match option_env!("RMAIL_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
+};
+
 pub mod acme;
 pub mod activesync;
 pub mod admin_api;
