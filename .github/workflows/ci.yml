@@ -20,10 +20,11 @@ env:
 jobs:
   check:
     name: fmt, clippy, tests (x64)
-    runs-on: [self-hosted, docker-x64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - name: Toolchain
         run: rustup show active-toolchain
       - name: Format
@@ -31,29 +32,80 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
-        # Fixtures expect the container default umask; runner users have 002.
+        # Fixtures expect umask 022; some runner users have 002.
         run: umask 022 && cargo test --workspace --locked --no-fail-fast
+
+  supply-chain:
+    name: supply chain (cargo deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Advisories, licenses, bans, sources
+        run: cargo deny --locked check
 
   postgres:
     name: PostgreSQL contracts (x64)
-    # After the check job: running both at once on one host starves the database.
-    needs: check
-    runs-on: [self-hosted, docker-x64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - name: Contract tests, fresh database per test
         run: umask 022 && sh scripts/test-pg-contracts.sh
 
   arm64:
     name: build and unit tests (arm64)
-    runs-on: [self-hosted, docker-arm64]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 240
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - name: Release build
         run: cargo build --workspace --locked --release
       - name: Library tests
         run: umask 022 && cargo test --workspace --locked --lib
+
+  coverage:
+    name: coverage (x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: llvm-tools
+        run: rustup component add llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Line coverage with a floor
+        # Raise the floor when coverage grows; never lower it to make a PR pass.
+        run: umask 022 && cargo llvm-cov --workspace --locked --summary-only --fail-under-lines "$COVERAGE_FLOOR"
+        env:
+          COVERAGE_FLOOR: "82"
+
+  image:
+    name: image, UI smoke, vulnerability scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      COMPOSE_PROJECT_NAME: rmail-ui-${{ github.run_id }}
+      # Run-specific tag: another run cannot replace the image under test.
+      RMAIL_DEVICE_IMAGE: rmail:ci-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Playwright smoke tests (device lab, Chromium)
+        run: sh scripts/test-ui.sh
+      - name: Trivy (fixable HIGH/CRITICAL fail the build)
+        # The image goes in through stdin: no Docker socket inside the scanner.
+        run: |
+          docker save "$RMAIL_DEVICE_IMAGE" | docker run --rm -i -v rmail-trivy-cache:/root/.cache \
+            --entrypoint sh aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
+            -c 'cat > /tmp/image.tar && trivy image --input /tmp/image.tar --scanners vuln \
+              --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress'
+      - name: Remove the run's image
+        if: always()
+        run: docker image rm -f "$RMAIL_DEVICE_IMAGE" || true

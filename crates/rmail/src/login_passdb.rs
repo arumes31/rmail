@@ -1,4 +1,4 @@
-//! Dovecot-style SQL passdb authentication for IMAP/POP3 logins.
+//! Dovecot-style SQL passdb authentication for IMAP logins.
 //!
 //! The trusted projection exposes `rmail.identity_passdb_main` (active
 //! generation only, `disabled IS FALSE` only, so `NULL` and `TRUE` both deny)
@@ -11,6 +11,7 @@
 //! caller (`Rejected`). Hash values are never logged or included in errors.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::{PgPool, Row};
@@ -24,6 +25,9 @@ pub const MAX_LOGIN_BYTES: usize = 320;
 /// must also be accepted at login.
 pub const MAX_PASSWORD_BYTES: usize = crate::admin_users::MAX_PASSWORD_BYTES;
 pub const MAX_HASH_BYTES: usize = 1024;
+/// Logins hashing at once (IMAP and ManageSieve share it). Further logins wait
+/// up to `operation_timeout`, so a login flood cannot occupy every CPU.
+pub const MAX_INFLIGHT_LOGINS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PassdbPolicy {
@@ -207,17 +211,22 @@ pub fn evaluate_row(
     }
 }
 
-/// Shared SQL passdb handle for the IMAP/POP3 listeners.
+/// Shared SQL passdb handle for the IMAP listeners.
 #[derive(Clone, Debug)]
 pub struct PassdbAuth {
     pool: PgPool,
     policy: PassdbPolicy,
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl PassdbAuth {
     pub fn new(pool: PgPool, policy: PassdbPolicy) -> Result<Self, PassdbError> {
         policy.validate()?;
-        Ok(Self { pool, policy })
+        Ok(Self {
+            pool,
+            policy,
+            permits: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_LOGINS)),
+        })
     }
 
     pub fn policy(&self) -> &PassdbPolicy {
@@ -231,18 +240,37 @@ impl PassdbAuth {
         password: &[u8],
         tls: bool,
     ) -> Result<LoginCheck, PassdbError> {
+        // Busy is no verdict: callers do not count it as a failed attempt.
+        let Ok(Ok(permit)) = tokio::time::timeout(
+            self.policy.operation_timeout,
+            self.permits.clone().acquire_owned(),
+        )
+        .await
+        else {
+            return Err(PassdbError::Timeout);
+        };
         let started = std::time::Instant::now();
-        let mut result = authenticate(&self.pool, &self.policy, login, password, tls).await;
-        // IMAP, POP3 and ManageSieve also accept the mailbox's app passwords.
-        if matches!(result, Ok(LoginCheck::Rejected)) {
-            match app_password(&self.pool, &self.policy, login, password).await {
-                Ok(Some(verified)) => result = Ok(verified),
-                Ok(None) => {}
-                // No verdict: the password may be an app password, so this is
-                // not a failed attempt (the callers do not count it).
-                Err(error) => result = Err(error),
+        let (pool, policy) = (self.pool.clone(), self.policy.clone());
+        let (login, password) = (login.to_owned(), Zeroizing::new(password.to_vec()));
+        // Own task holding the permit: a dropped login (deadline, disconnect)
+        // cannot free the slot while its blocking hash still runs.
+        let work = tokio::spawn(async move {
+            let _permit = permit;
+            let mut result = authenticate(&pool, &policy, &login, &password, tls).await;
+            // IMAP and ManageSieve also accept the mailbox's app passwords.
+            if matches!(result, Ok(LoginCheck::Rejected)) {
+                match app_password(&pool, &policy, &login, &password).await {
+                    Ok(Some(verified)) => result = Ok(verified),
+                    Ok(None) => {}
+                    // No verdict: the password may be an app password, so this is
+                    // not a failed attempt (the callers do not count it).
+                    Err(error) => result = Err(error),
+                }
             }
-        }
+            result
+        });
+        // The slot is free once the task ends; the padding below only sleeps.
+        let result = work.await.unwrap_or(Err(PassdbError::Unavailable));
         // Same answer time for hits, misses and cheap imported hashes.
         crate::admin_session::pad_verification(started).await;
         result
@@ -302,7 +330,7 @@ async fn app_password(
     Ok(Some(LoginCheck::Verified { username, domain }))
 }
 
-/// Authenticate one IMAP/POP3 login against the active passdb projection.
+/// Authenticate one IMAP login against the active passdb projection.
 pub async fn authenticate(
     pool: &PgPool,
     policy: &PassdbPolicy,
@@ -411,6 +439,32 @@ mod tests {
             app_password(&pool, &policy, "ann@example.test", b"").await,
             Ok(None)
         );
+    }
+
+    #[tokio::test]
+    async fn logins_beyond_the_hashing_limit_wait_then_get_no_verdict() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(300))
+            .connect_lazy("postgres://rmail_dovecot:unused@127.0.0.1:1/rmail")
+            .unwrap();
+        let auth = PassdbAuth::new(
+            pool,
+            PassdbPolicy {
+                operation_timeout: Duration::from_millis(50),
+                ..PassdbPolicy::default()
+            },
+        )
+        .unwrap();
+        let _held = auth
+            .permits
+            .clone()
+            .acquire_many_owned(MAX_INFLIGHT_LOGINS as u32)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let result = auth.authenticate("ann@example.test", PASSWORD, true).await;
+        assert_eq!(result, Err(PassdbError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     // Public synthetic fixture, also exercised against Dovecot.

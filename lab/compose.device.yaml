@@ -1,0 +1,121 @@
+# Device test lab: synthetic data only, reachable from phones and mail
+# clients on the LAN. Never mount or point at production mail data.
+# Outbound delivery stays off (OUTBOUND_QUEUE_ENABLED unset) and no port 25
+# is published, so nothing leaves or enters from the internet.
+#
+#   scripts/device-lab.sh up      build, start, create the test account
+#   scripts/device-lab.sh down    stop and delete the lab volumes
+name: rmail-device
+
+services:
+  # A throwaway CA (tls/ca.pem in the device-tls volume) signs the server
+  # certificate; trust it on test devices, passkeys need a trusted certificate.
+  certs:
+    image: alpine:3.22
+    command:
+      - sh
+      - -c
+      - >
+        apk add --no-cache openssl >/dev/null &&
+        [ -s /tls/cert.pem ] ||
+        (openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=rmail device lab CA"
+        -keyout /tmp/ca-key.pem -out /tls/ca.pem 2>/dev/null &&
+        openssl req -x509 -newkey rsa:2048 -nodes -days 30 -CA /tls/ca.pem -CAkey /tmp/ca-key.pem
+        -keyout /tls/key.pem -out /tls/cert.pem -subj "/CN=${RMAIL_DEVICE_HOST:?set RMAIL_DEVICE_HOST}"
+        -addext "subjectAltName=${RMAIL_DEVICE_SANS:?set RMAIL_DEVICE_SANS}"
+        -addext "basicConstraints=critical,CA:FALSE" 2>/dev/null &&
+        chown 10001:10001 /tls/key.pem /tls/cert.pem && chmod 600 /tls/key.pem)
+    volumes:
+      - device-tls:/tls
+    restart: "no"
+
+  postgres:
+    image: postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc
+    environment:
+      POSTGRES_DB: rmail
+      POSTGRES_USER: rmail_bootstrap
+      POSTGRES_PASSWORD: "${RMAIL_LAB_DB_PASSWORD:?}"
+      RMAIL_LAB_MIGRATOR_PASSWORD: "${RMAIL_LAB_MIGRATOR_PASSWORD:?}"
+      RMAIL_LAB_APP_PASSWORD: "${RMAIL_LAB_APP_PASSWORD:?}"
+      RMAIL_LAB_DOVECOT_PASSWORD: "${RMAIL_LAB_DOVECOT_PASSWORD:?}"
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    healthcheck:
+      # TCP, not the socket: the temporary init server is socket-only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U rmail_bootstrap -d rmail"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks: [device]
+    volumes:
+      - device-pg:/var/lib/postgresql
+      - ./lab/postgres-init.sh:/docker-entrypoint-initdb.d/10-rmail-roles.sh:ro
+    restart: "no"
+
+  migrate:
+    image: "${RMAIL_DEVICE_IMAGE:-rmail:device}"
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    command: ["migrate"]
+    environment:
+      MIGRATION_DATABASE_URL: "postgresql://rmail_migrator:${RMAIL_LAB_MIGRATOR_PASSWORD:?}@postgres:5432/rmail"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    networks: [device]
+    restart: "no"
+
+  rmail:
+    image: "${RMAIL_DEVICE_IMAGE:-rmail:device}"
+    pull_policy: never
+    command: ["serve"]
+    environment:
+      DATABASE_URL: "postgresql://rmail_app:${RMAIL_LAB_APP_PASSWORD:?}@postgres:5432/rmail"
+      # IMAP passwords are checked through the separate Dovecot role.
+      DOVECOT_DATABASE_URL: "postgresql://rmail_dovecot:${RMAIL_LAB_DOVECOT_PASSWORD:?}@postgres:5432/rmail"
+      MAIL_HOSTNAME: "${RMAIL_DEVICE_HOST:?}"
+      # Browsers open the web UI on port 8443, so passkeys need that origin.
+      WEBAUTHN_ORIGIN: "https://${RMAIL_DEVICE_HOST:?}:8443"
+      HTTP_BIND: "0.0.0.0:8443"
+      HEALTH_BIND: "127.0.0.1:8081"
+      IMAPS_BIND: "0.0.0.0:993"
+      SMTPS_BIND: "0.0.0.0:465"
+      SUBMISSION_BIND: "0.0.0.0:587"
+      TLS_CERT_FILE: /tls/cert.pem
+      TLS_KEY_FILE: /tls/key.pem
+      SIEVE_STORE_DIR: /data/sieve
+      # Lab only: the scripted admin signs in with a password (no TOTP).
+      ADMIN_REQUIRE_MFA: "false"
+      # Lab only: synthetic data, no sealing key.
+      RMAIL_ALLOW_PLAINTEXT_SECRETS: "true"
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "8443:8443"
+      - "9993:993"
+      - "9465:465"
+      - "9587:587"
+    networks: [device]
+    volumes:
+      - device-data:/data
+      - device-tls:/tls:ro
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+networks:
+  device:
+    driver: bridge
+
+volumes:
+  device-data:
+  device-pg:
+  device-tls:

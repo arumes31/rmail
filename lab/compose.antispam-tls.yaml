@@ -1,0 +1,47 @@
+# Optional mTLS overlay for lab/compose.antispam.yaml.
+#
+# Generate the lab certificates first (gitignored):
+#   docker run --rm -v "$PWD/lab/antispam/tls:/tls" alpine:3.20 \
+#     sh -c 'apk add --no-cache openssl >/dev/null && sh /tls/generate-certs.sh /tls'
+#
+# Then:
+#   docker compose --project-directory . -f lab/compose.antispam.yaml -f lab/compose.antispam-tls.yaml up -d
+#
+# The rmail client uses:
+#   https://antispam-tls:8443/v1/systemone
+#   https://antispam-tls:8444/completion
+# with lab/antispam/tls/ca.crt, client.crt and client.key.
+#
+# The sidecars themselves still listen on cleartext HTTP on the private
+# `antispam` network. Only the proxy publishes no host ports and requires a
+# client certificate.
+name: rmail-antispam
+
+services:
+  antispam-tls:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    volumes:
+      - ./lab/antispam/tls/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./lab/antispam/tls/ca.crt:/etc/nginx/certs/ca.crt:ro
+      - ./lab/antispam/tls/server.crt:/etc/nginx/certs/server.crt:ro
+      - ./lab/antispam/tls/server.key:/etc/nginx/certs/server.key:ro
+    networks: [antispam]
+    depends_on: [laya, llama]
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /var/cache/nginx:rw,noexec,nosuid,size=64m
+      - /var/run:rw,noexec,nosuid,size=8m
+      - /tmp:rw,noexec,nosuid,size=16m
+    mem_limit: 128m
+    pids_limit: 64
+    stop_grace_period: 10s
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

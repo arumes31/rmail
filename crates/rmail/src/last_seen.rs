@@ -1,6 +1,6 @@
 //! Last activity per mailbox (`rmail.mailbox_last_seen`, migration 49).
 //!
-//! Sign-in and use sites (IMAP/POP3/Sieve logins, webmail requests, SMTP
+//! Sign-in and use sites (IMAP/Sieve logins, webmail requests, SMTP
 //! submission, ActiveSync) call [`touch`], which only updates an in-memory
 //! map. [`flush_loop`] writes the collected entries once a minute, so each
 //! mailbox costs at most one database write per minute however busy it is.

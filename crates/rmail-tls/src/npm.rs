@@ -946,10 +946,14 @@ mod linux {
                 assert!(!target_dir.join(STATE).join("facades.ready").exists());
                 // Even an already-visible facade must pass its parent barrier.
                 FAIL_NEXT_PARENT_SYNC.with(|flag| flag.set(true));
-                assert!(matches!(
-                    NpmCopier::open(&source, &targets),
-                    Err(NpmError::Io)
-                ));
+                let second = NpmCopier::open(&source, &targets);
+                let left = FAIL_NEXT_PARENT_SYNC.with(std::cell::Cell::get);
+                assert!(
+                    matches!(second, Err(NpmError::Io)),
+                    "stop_after={stop_after} flag_left={left} result_ok={} err={:?}",
+                    second.is_ok(),
+                    second.as_ref().err()
+                );
                 assert!(!target_dir.join(STATE).join("facades.ready").exists());
                 PARENT_SYNCS.with(|count| count.set(0));
                 let recovered = NpmCopier::open(&source, &targets).unwrap();

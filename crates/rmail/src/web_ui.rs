@@ -24,6 +24,61 @@ const BASE_CSS: &str = include_str!("../../../web/shared/base.css");
 const ICONS_CSS: &str = include_str!("../../../web/shared/icons.css");
 const WEB_CSS: &str = include_str!("../../../web/mail/web.css");
 const WEB_JS: &str = include_str!("../../../web/mail/web.js");
+/// The web client's ES modules (web.js imports them), served at `/assets/<name>`.
+const WEB_MODULES: [(&str, &str); 13] = [
+    (
+        "web-core.js",
+        include_str!("../../../web/mail/js/web-core.js"),
+    ),
+    (
+        "web-signin.js",
+        include_str!("../../../web/mail/js/web-signin.js"),
+    ),
+    (
+        "web-folders.js",
+        include_str!("../../../web/mail/js/web-folders.js"),
+    ),
+    (
+        "web-list.js",
+        include_str!("../../../web/mail/js/web-list.js"),
+    ),
+    (
+        "web-reader.js",
+        include_str!("../../../web/mail/js/web-reader.js"),
+    ),
+    (
+        "web-commands.js",
+        include_str!("../../../web/mail/js/web-commands.js"),
+    ),
+    (
+        "web-compose.js",
+        include_str!("../../../web/mail/js/web-compose.js"),
+    ),
+    (
+        "web-settings.js",
+        include_str!("../../../web/mail/js/web-settings.js"),
+    ),
+    (
+        "web-folderadmin.js",
+        include_str!("../../../web/mail/js/web-folderadmin.js"),
+    ),
+    (
+        "web-calendar.js",
+        include_str!("../../../web/mail/js/web-calendar.js"),
+    ),
+    (
+        "web-todo.js",
+        include_str!("../../../web/mail/js/web-todo.js"),
+    ),
+    (
+        "web-contacts.js",
+        include_str!("../../../web/mail/js/web-contacts.js"),
+    ),
+    (
+        "web-shell.js",
+        include_str!("../../../web/mail/js/web-shell.js"),
+    ),
+];
 const I18N_JS: &str = include_str!("../../../web/mail/i18n.js");
 const ADM_CSS: &str = include_str!("../../../web/adm/adm.css");
 const ADM_JS: &str = include_str!("../../../web/adm/adm.js");
@@ -40,7 +95,7 @@ const ICON_512: &[u8] = include_bytes!("../../../web/mail/icon-512.png");
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; frame-src 'self' blob:; \
 style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; \
-base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 /// Routes for both browser surfaces: pages, compatibility redirects and the
 /// closed whitelist of bundled assets.
@@ -105,6 +160,9 @@ static TAG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     ] {
         hash.update(asset.as_bytes());
     }
+    for (_, module) in WEB_MODULES {
+        hash.update(module.as_bytes());
+    }
     hash.finalize()[..5]
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -135,6 +193,11 @@ async fn service_worker() -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/javascript; charset=utf-8"),
     );
+    // A worker runs under its script's policy: it caches the shell from 'self'.
+    response.headers_mut().insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'self'"),
+    );
     finish(response, "no-cache", false)
 }
 
@@ -142,6 +205,15 @@ static WEB_PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| versi
 static ADM_PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| versioned(ADM_HTML));
 static QUARANTINE_PAGE: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| versioned(QUARANTINE_HTML));
+/// Module scripts import each other by `/assets/` URL: versioned like the page,
+/// so every import of a module names the same URL (one instance) per deploy.
+static WEB_SCRIPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| versioned(WEB_JS));
+static WEB_MODULE_SCRIPTS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+    WEB_MODULES
+        .iter()
+        .map(|(_, source)| versioned(source))
+        .collect()
+});
 
 async fn web_page() -> Response {
     html_response(WEB_PAGE.as_str(), "no-cache")
@@ -186,7 +258,7 @@ async fn asset(Path(path): Path<String>) -> Response {
             "public, max-age=3600",
         ),
         "web.js" => static_body(
-            WEB_JS.as_bytes(),
+            WEB_SCRIPT.as_bytes(),
             "text/javascript; charset=utf-8",
             "public, max-age=3600",
         ),
@@ -242,7 +314,14 @@ async fn asset(Path(path): Path<String>) -> Response {
             "font/woff2",
             "public, max-age=31536000, immutable",
         ),
-        _ => not_found(),
+        name => match WEB_MODULES.iter().position(|(module, _)| *module == name) {
+            Some(index) => static_body(
+                WEB_MODULE_SCRIPTS[index].as_bytes(),
+                "text/javascript; charset=utf-8",
+                "public, max-age=3600",
+            ),
+            None => not_found(),
+        },
     }
 }
 
@@ -320,6 +399,28 @@ mod tests {
                 let response = asset(Path(path.to_string())).await;
                 assert_eq!(response.status(), StatusCode::OK, "/assets/{path}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn module_imports_are_served_and_versioned() {
+        let scripts = std::iter::once(WEB_SCRIPT.as_str())
+            .chain(WEB_MODULE_SCRIPTS.iter().map(String::as_str));
+        let mut imports = 0;
+        for script in scripts {
+            for src in script.split("from \"/assets/").skip(1) {
+                let url = &src[..src.find('"').unwrap()];
+                let (path, version) = url.split_once("?v=").expect("versioned import");
+                assert_eq!(version, TAG.as_str(), "{url}");
+                let response = asset(Path(path.to_string())).await;
+                assert_eq!(response.status(), StatusCode::OK, "/assets/{path}");
+                imports += 1;
+            }
+        }
+        assert!(imports > WEB_MODULES.len());
+        // Preloaded by the page, so the service worker's shell has every module.
+        for (name, _) in WEB_MODULES {
+            assert!(WEB_HTML.contains(&format!("\"/assets/{name}\"")), "{name}");
         }
     }
 

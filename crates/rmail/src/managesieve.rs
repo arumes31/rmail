@@ -270,7 +270,7 @@ where
     }
 }
 
-/// Production login: the SQL passdb (same check as IMAP/POP3). The session
+/// Production login: the SQL passdb (same check as IMAP). The session
 /// API is synchronous, so the lookup blocks on the multi-threaded server
 /// runtime. The identity is the canonical mailbox address.
 pub struct PassdbSieveAuth {
@@ -288,7 +288,7 @@ impl PassdbSieveAuth {
         }
     }
 
-    /// Count logins like IMAP/POP3 (per-IP blocking) and SMTP AUTH (the
+    /// Count logins like IMAP (per-IP blocking) and SMTP AUTH (the
     /// shared per-client/per-account throttle).
     pub fn with_guard(mut self, guard: LoginGuard) -> Self {
         self.guard = guard;
@@ -323,9 +323,15 @@ impl LoginGuard {
     ) -> Option<String> {
         let keys = crate::failure_throttle::LoginKeys::new(self.peer, authcid);
         let throttled = self.throttle.as_ref().is_some_and(|throttle| {
-            throttle
-                .reserve_login(&keys, crate::failure_throttle::now_ms())
-                .is_err()
+            let now = crate::failure_throttle::now_ms();
+            match tokio::runtime::Handle::try_current() {
+                // The serving runtime is multi-threaded (as for `check`).
+                Ok(runtime) if throttle.is_shared() => tokio::task::block_in_place(|| {
+                    runtime.block_on(throttle.reserve_login_shared(&keys, now))
+                }),
+                _ => throttle.reserve_login(&keys, now),
+            }
+            .is_err()
         });
         let (verdict, identity) = if throttled {
             (Verdict::Failure, None)

@@ -150,6 +150,62 @@ impl SenderPolicyContext {
     }
 }
 
+impl SmtpAuthGrant {
+    /// The credential this proof binds, as text to store and check later with
+    /// [`SmtpAuthenticator::binding_current`]: row ids, auth versions and the
+    /// exact stored address, never a secret. It cannot be turned back into a
+    /// proof. Two proofs of the same credential state give the same text.
+    pub fn binding(&self) -> String {
+        let (kind, id) = self.origin.source.kind_id();
+        let GrantIdentity {
+            generation_id,
+            account_version,
+            generation_version,
+            activation_version,
+        } = self.identity;
+        format!(
+            "v1 {kind} {} {} {generation_id} {account_version} {generation_version} \
+             {activation_version} {}",
+            id.unwrap_or(0),
+            self.origin.version,
+            self.address
+        )
+    }
+}
+
+/// [`SmtpAuthGrant::binding`] read back.
+fn parse_binding(binding: &str) -> Option<(String, GrantIdentity, CredentialOrigin)> {
+    let mut parts = binding.splitn(9, ' ');
+    if parts.next()? != "v1" {
+        return None;
+    }
+    let kind = parts.next()?;
+    let mut number = || parts.next()?.parse::<i64>().ok().filter(|n| *n >= 0);
+    let id = number()?;
+    let version = number()?;
+    let identity = GrantIdentity {
+        generation_id: number()?,
+        account_version: number()?,
+        generation_version: number()?,
+        activation_version: number()?,
+    };
+    let source = match (kind, id) {
+        ("main", 0) => CredentialSource::Main,
+        ("session", id) if id > 0 => CredentialSource::Session(id),
+        ("app", id) if id > 0 => CredentialSource::App(id),
+        _ => return None,
+    };
+    let address = parts.next()?;
+    (!address.is_empty() && address.len() <= 320 && !address.bytes().any(|b| b.is_ascii_control()))
+        .then(|| {
+            (
+                address.to_owned(),
+                identity,
+                CredentialOrigin { source, version },
+            )
+        })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GrantIdentity {
     generation_id: i64,
@@ -211,12 +267,25 @@ pub enum SmtpAuthError {
     UnsupportedCredential,
 }
 
+/// How long a verified HTTP Basic password is remembered
+/// ([`SmtpAuthenticator::recall_verified`]) before it is hashed again.
+const VERIFIED_TTL: Duration = Duration::from_secs(300);
+const VERIFIED_MAX: usize = 4096;
+/// Concurrent re-checks of remembered passwords (a query each, no hashing).
+const RECHECK_PERMITS: usize = 32;
+
+/// Key (SHA-256 of login and password) -> credential binding, when stored.
+type VerifiedCache = std::collections::HashMap<[u8; 32], (String, std::time::Instant)>;
+
 #[derive(Clone)]
 pub struct SmtpAuthenticator {
     options: PgConnectOptions,
     policy: SmtpAuthPolicy,
     permits: Arc<Semaphore>,
     issuer: Arc<()>,
+    /// Shared by clones, like the permits.
+    verified: Arc<std::sync::Mutex<VerifiedCache>>,
+    recheck_permits: Arc<Semaphore>,
 }
 impl SmtpAuthenticator {
     /// Clone one configured backend for the service. New instances have
@@ -251,7 +320,71 @@ impl SmtpAuthenticator {
             policy,
             permits,
             issuer: Arc::new(()),
+            verified: Arc::default(),
+            recheck_permits: Arc::new(Semaphore::new(RECHECK_PERMITS)),
         })
+    }
+
+    /// Remember that the password behind `key` (a hash of login and
+    /// password, never the password) proved `grant`, for [`VERIFIED_TTL`].
+    pub(crate) fn remember_verified(&self, key: [u8; 32], grant: &SmtpAuthGrant) {
+        let Ok(mut verified) = self.verified.lock() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if verified.len() >= VERIFIED_MAX {
+            verified.retain(|_, (_, at)| now.duration_since(*at) < VERIFIED_TTL);
+        }
+        if verified.len() < VERIFIED_MAX {
+            verified.insert(key, (grant.binding(), now));
+        }
+    }
+
+    fn forget_verified(&self, key: &[u8; 32]) {
+        if let Ok(mut verified) = self.verified.lock() {
+            verified.remove(key);
+        }
+    }
+
+    /// The grant and account of a password remembered by
+    /// [`Self::remember_verified`], re-checked now with one query and no
+    /// hashing: a changed password, a revoked app password or a disabled
+    /// mailbox forget it. `Ok(None)`: nothing (valid) remembered, verify the
+    /// password; `Err` when the store cannot tell.
+    pub(crate) async fn recall_verified(
+        &self,
+        key: &[u8; 32],
+    ) -> Result<Option<(SmtpAuthGrant, SenderContext)>, SmtpAuthError> {
+        let remembered = self.verified.lock().ok().and_then(|verified| {
+            verified
+                .get(key)
+                .filter(|(_, at)| at.elapsed() < VERIFIED_TTL)
+                .map(|(binding, _)| binding.clone())
+        });
+        let Some((address, identity, origin)) = remembered.as_deref().and_then(parse_binding)
+        else {
+            self.forget_verified(key);
+            return Ok(None);
+        };
+        // Only checked below, never handed out unchecked.
+        let grant = SmtpAuthGrant {
+            address,
+            identity,
+            origin,
+            issuer: self.issuer.clone(),
+        };
+        let _permit = self
+            .recheck_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SmtpAuthError::Busy)?;
+        match self.sender_context_unpermitted(&grant).await? {
+            Some(context) if context.disabled() == Some(false) => Ok(Some((grant, context))),
+            _ => {
+                self.forget_verified(key);
+                Ok(None)
+            }
+        }
     }
 
     /// Verify all bounded credential sources, then freshly validate their auth
@@ -476,6 +609,29 @@ impl SmtpAuthenticator {
         Ok(result.is_some())
     }
 
+    /// Whether a stored [`SmtpAuthGrant::binding`] still names a current
+    /// credential of an enabled mailbox: the same check as [`Self::revalidate`].
+    /// `Ok(false)` for a changed, revoked or deleted credential or a disabled
+    /// mailbox (and for text that is not a binding); `Err` when it cannot tell.
+    pub async fn binding_current(&self, binding: &str) -> Result<bool, SmtpAuthError> {
+        let Some((address, identity, origin)) = parse_binding(binding) else {
+            return Ok(false);
+        };
+        let deadline = Instant::now() + self.policy.total_timeout;
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SmtpAuthError::Busy)?;
+        let result = timeout_at(
+            deadline,
+            self.recheck_origins(&address, identity, std::slice::from_ref(&origin)),
+        )
+        .await
+        .map_err(|_| SmtpAuthError::Timeout)??;
+        Ok(result.is_some())
+    }
+
     /// A grant for `address` (exact stored spelling) after the caller proved
     /// the mailbox by other means (a verified passkey). It binds the main
     /// credential's current version like a password grant, so a later
@@ -534,12 +690,20 @@ impl SmtpAuthenticator {
         if !Arc::ptr_eq(&self.issuer, &grant.issuer) {
             return Ok(None);
         }
-        let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
             .permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SmtpAuthError::Busy)?;
+        self.sender_context_unpermitted(grant).await
+    }
+
+    /// [`Self::read_sender_context`] without its permit (the caller's).
+    async fn sender_context_unpermitted(
+        &self,
+        grant: &SmtpAuthGrant,
+    ) -> Result<Option<SenderContext>, SmtpAuthError> {
+        let deadline = Instant::now() + self.policy.total_timeout;
         let (kind, id) = grant.origin.source.kind_id();
         let result = timeout_at(deadline, async {
             let mut connection = PgConnection::connect_with(&self.options)
@@ -904,6 +1068,87 @@ async fn run_worker_retaining_permit<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bindings_round_trip_and_reject_junk() {
+        let issuer = Arc::new(());
+        for (source, text) in [
+            (
+                CredentialSource::Main,
+                "v1 main 0 5 1 2 3 4 Mixed@Example.invalid",
+            ),
+            (
+                CredentialSource::App(9),
+                "v1 app 9 5 1 2 3 4 Mixed@Example.invalid",
+            ),
+        ] {
+            let grant = SmtpAuthGrant {
+                address: "Mixed@Example.invalid".into(),
+                identity: GrantIdentity {
+                    generation_id: 1,
+                    account_version: 2,
+                    generation_version: 3,
+                    activation_version: 4,
+                },
+                origin: CredentialOrigin { source, version: 5 },
+                issuer: issuer.clone(),
+            };
+            assert_eq!(grant.binding(), text);
+            let (address, identity, origin) = parse_binding(text).unwrap();
+            assert_eq!(address, grant.address);
+            assert!(identity == grant.identity && origin.source == source);
+            assert_eq!(origin.version, 5);
+        }
+        for junk in [
+            "",
+            "v2 main 0 5 1 2 3 4 a@b",
+            "v1 main 3 5 1 2 3 4 a@b",
+            "v1 app 0 5 1 2 3 4 a@b",
+            "v1 other 1 5 1 2 3 4 a@b",
+            "v1 main 0 x 1 2 3 4 a@b",
+            "v1 main 0 5 1 2 3 4",
+            "v1 main 0 5 1 2 3 -4 a@b",
+        ] {
+            assert!(parse_binding(junk).is_none(), "{junk}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remembered_passwords_skip_hashing_but_are_rechecked() {
+        let url = "postgres://user:password@127.0.0.1:1/rmail";
+        let auth = SmtpAuthenticator::new(url, SmtpAuthPolicy::default()).unwrap();
+        let grant = SmtpAuthGrant {
+            address: "synthetic@example.invalid".into(),
+            identity: GrantIdentity {
+                generation_id: 1,
+                account_version: 2,
+                generation_version: 3,
+                activation_version: 4,
+            },
+            origin: CredentialOrigin {
+                source: CredentialSource::Main,
+                version: 5,
+            },
+            issuer: auth.issuer.clone(),
+        };
+        assert!(matches!(auth.recall_verified(&[1; 32]).await, Ok(None)));
+        auth.clone().remember_verified([1; 32], &grant);
+        // Every hashing permit is taken (a burst of sign-ins): a remembered
+        // password still reaches its re-check, which here cannot tell.
+        let _held = auth.permits.clone().acquire_many_owned(4).await.unwrap();
+        assert!(matches!(
+            auth.recall_verified(&[1; 32]).await,
+            Err(SmtpAuthError::Unavailable | SmtpAuthError::Timeout)
+        ));
+        assert!(matches!(auth.recall_verified(&[2; 32]).await, Ok(None)));
+        // Bounded: a full cache takes nothing new until entries expire.
+        for n in 0..VERIFIED_MAX + 10 {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            auth.remember_verified(key, &grant);
+        }
+        assert_eq!(auth.verified.lock().unwrap().len(), VERIFIED_MAX);
+    }
 
     #[tokio::test]
     async fn grants_are_bound_to_the_issuing_authenticator_clones() {

@@ -6,7 +6,7 @@
 # taking it from the context.
 #
 # `secrets/` is never part of a build context. The Laya bearer token is mounted
-# by Compose at run time (compose.antispam.yaml); the optional Hugging Face token
+# by Compose at run time (lab/compose.antispam.yaml); the optional Hugging Face token
 # is a BuildKit build secret, not a file here. Keys and certificates must not be
 # baked into an image either.
 secrets/

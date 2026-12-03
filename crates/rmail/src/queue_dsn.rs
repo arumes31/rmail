@@ -11,7 +11,6 @@
 use crate::bounce::{
     BounceAction, BounceContext, BounceError, BounceLimits, BounceTemplate, render,
 };
-use crate::header_parse::{HeaderLimits, parse_headers};
 use crate::queue_spool::{
     QueueError, QueueJob, QueuePolicy, QueueSpool, QueueState, RecipientOutcome, RecipientState,
 };
@@ -344,10 +343,9 @@ fn publish(
     };
     for (index, report) in reports.into_iter().enumerate() {
         let id = dsn_job_id(kind, &job.id, index);
-        // Our own SRS senders were reversed to the original sender above.
-        // Any other sender with `/` (allowed for senders, not recipients)
-        // cannot be a queue recipient, so its DSN is dropped rather than
-        // failing (and blocking) the queue worker.
+        // Our own SRS senders were reversed to the original sender above. A
+        // sender the queue cannot take as a recipient has its DSN dropped
+        // rather than failing (and blocking) the queue worker.
         let Some(recipient) = dsn
             .return_to(&job.sender)
             .and_then(|address| RecipientState::new(address).ok())
@@ -375,25 +373,37 @@ fn dsn_job_id(kind: &str, job_id: &str, index: usize) -> String {
 }
 
 fn original_headers(job: &QueueJob, max_headers: usize) -> Vec<(String, String)> {
-    if max_headers == 0 {
+    // Unfolded, names in their original case, at most `max_headers` fields.
+    // Any line that is not a header quotes none; `render` checks each field
+    // and drops them all if one is unsafe.
+    let Ok(head) = std::str::from_utf8(crate::mime::split(&job.payload).0) else {
+        return Vec::new();
+    };
+    if max_headers == 0 || head.len() > 64 * 1024 {
         return Vec::new();
     }
-    let message_bytes = job.payload.len().max(1);
-    let header_bytes = (64 * 1024).min(message_bytes);
-    let limits = HeaderLimits {
-        max_headers,
-        max_header_bytes: header_bytes,
-        max_message_bytes: message_bytes,
-    };
-    parse_headers(&job.payload, limits)
-        .map(|headers| {
-            headers
-                .into_iter()
-                .take(max_headers)
-                .map(|header| (header.name, header.value))
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in head.split("\r\n") {
+        if line.starts_with([' ', '\t']) {
+            let Some((_, value)) = headers.last_mut() else {
+                return Vec::new();
+            };
+            value.push(' ');
+            value.push_str(line.trim_start_matches([' ', '\t']));
+        } else if let Some((name, value)) = line.split_once(':') {
+            if headers.len() == max_headers {
+                // Real mail often has more fields: quote the first ones.
+                break;
+            }
+            headers.push((
+                name.to_owned(),
+                value.trim_start_matches([' ', '\t']).to_owned(),
+            ));
+        } else {
+            return Vec::new();
+        }
+    }
+    headers
 }
 
 fn enhanced_status(status: Option<&str>) -> String {
@@ -479,6 +489,25 @@ mod tests {
 
     fn dsn() -> DsnPolicy {
         DsnPolicy::new("mail.example.test", "postmaster@example.org")
+    }
+
+    #[test]
+    fn original_headers_unfold_and_keep_the_name_case() {
+        let mut job = failed_job();
+        job.payload = b"X-Mixed-Case: one\r\n\ttwo\r\nSubject: s\r\n\r\nbody\r\n".to_vec();
+        assert_eq!(
+            original_headers(&job, 8),
+            [
+                ("X-Mixed-Case".to_owned(), "one two".to_owned()),
+                ("Subject".to_owned(), "s".to_owned())
+            ]
+        );
+        assert_eq!(
+            original_headers(&job, 1),
+            [("X-Mixed-Case".to_owned(), "one two".to_owned())]
+        );
+        job.payload = b" folded first\r\nSubject: s\r\n\r\n".to_vec();
+        assert!(original_headers(&job, 8).is_empty());
     }
 
     #[test]
@@ -659,16 +688,17 @@ mod tests {
     }
 
     #[test]
-    fn sender_with_slash_drops_the_dsn_instead_of_failing() {
-        // `/` is allowed in a queue sender (SRS hashes) but not in a recipient.
+    fn foreign_srs_sender_with_slash_gets_its_dsn() {
+        // A foreign SRS hash (base64) has `/` in the local part.
         let root = tempfile::tempdir().unwrap();
         let spool = QueueSpool::create(root.path().join("queue")).unwrap();
         let mut job = failed_job();
         job.sender = "SRS0=ab/c=XY=example.org=user@mx.example.test".into();
         let summary = enqueue_dsns(&spool, &job, 1_700_000_000, policy(), &dsn()).unwrap();
         assert_eq!(summary.generated, 1);
-        assert_eq!(summary.enqueued, 0);
-        assert!(spool.list(10).unwrap().jobs.is_empty());
+        assert_eq!(summary.enqueued, 1);
+        let jobs = spool.list(10).unwrap().jobs;
+        assert_eq!(jobs[0].1.recipients[0].address, job.sender);
     }
 
     #[test]

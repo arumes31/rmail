@@ -7,6 +7,20 @@
   const LANG_KEY = "rmail.web.lang";
 
   const DE = {
+    // Out of office set on a phone (settings)
+    "Set on a phone: replies only from {start} to {end}.": "Am Telefon eingestellt: Antworten nur von {start} bis {end}.",
+    "Set on a phone: senders outside your domain get no reply (changing the message here replies to everyone).": "Am Telefon eingestellt: Absender außerhalb Ihrer Domain erhalten keine Antwort (wenn Sie die Nachricht hier ändern, erhalten alle eine Antwort).",
+    "Set on a phone: senders outside your domain get: {text} (changing the message here sends it to everyone).": "Am Telefon eingestellt: Absender außerhalb Ihrer Domain erhalten: {text} (wenn Sie die Nachricht hier ändern, erhalten alle diese Nachricht).",
+    // Signed-in sessions (settings)
+    "Signed-in sessions": "Angemeldete Sitzungen",
+    "Browsers signed in to this webmail. Mail apps with a saved password are not listed.": "Browser, die in diesem Webmail angemeldet sind. Mail-Apps mit gespeichertem Passwort werden nicht aufgeführt.",
+    "Sign out everywhere else": "Überall sonst abmelden",
+    "Signed out everywhere else.": "Überall sonst abgemeldet.",
+    "passkey": "Passkey",
+    "password": "Passwort",
+    "Unknown browser": "Unbekannter Browser",
+    "last active {when}": "zuletzt aktiv {when}",
+    "This session": "Diese Sitzung",
     // Page frame (index.html)
     "Account manager": "Konto",
     Admin: "Verwaltung",
@@ -55,9 +69,13 @@
     Unread: "Ungelesen",
     // Search
     "All folders": "Alle Ordner",
+    "All folders with Trash and Junk": "Alle Ordner mit Papierkorb und Junk",
     "{count} found": "{count} gefunden",
     "{count} found in all folders": "{count} in allen Ordnern gefunden",
-    " (search stopped early: too much mail)": " (Suche vorzeitig beendet: zu viele E-Mails)",
+    "{count} found so far": "{count} bisher gefunden",
+    "{count} found in all folders so far": "{count} bisher in allen Ordnern gefunden",
+    "Search older mail": "Ältere E-Mails durchsuchen",
+    "Searching…": "Suche läuft…",
     "Advanced search": "Erweiterte Suche",
     "Other results": "Weitere Ergebnisse",
     "Match in attachment": "Treffer im Anhang",
@@ -73,8 +91,8 @@
     Search: "Suchen",
     Events: "Termine",
     "(no title)": "(ohne Titel)",
-    "Or type operators in the box: from: to: subject: body: has:attachment is:unread is:flagged after: before: (YYYY-MM-DD) and \"phrases\". Dates are the day the mail arrived. Text attachments are searched too, PDFs are not.":
-      "Oder Operatoren ins Suchfeld eingeben: from: to: subject: body: has:attachment is:unread is:flagged after: before: (JJJJ-MM-TT) und \"Wortgruppen\". Datum ist der Eingangstag der E-Mail. Textanhänge werden mit durchsucht, PDFs nicht.",
+    "Or type operators in the box: from: to: subject: body: has:attachment is:unread is:flagged after: before: (YYYY-MM-DD) and \"phrases\". Words match from their start, ignoring case and accents. Dates are the day the mail arrived. Text attachments are searched too, PDFs are not.":
+      "Oder Operatoren ins Suchfeld eingeben: from: to: subject: body: has:attachment is:unread is:flagged after: before: (JJJJ-MM-TT) und \"Wortgruppen\". Wörter passen ab ihrem Anfang, ohne Rücksicht auf Groß-/Kleinschreibung und Akzente. Datum ist der Eingangstag der E-Mail. Textanhänge werden mit durchsucht, PDFs nicht.",
     "Find a folder": "Ordner suchen",
     "No other folders": "Keine weiteren Ordner",
     // Message menu and bulk selection

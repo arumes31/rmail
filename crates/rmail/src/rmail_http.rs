@@ -50,14 +50,11 @@ pub struct HttpSettings {
     pub smtp_bind: Option<SocketAddr>,
     pub imap_bind: Option<SocketAddr>,
     pub imaps_bind: Option<SocketAddr>,
-    pub pop3_bind: Option<SocketAddr>,
-    pub pop3s_bind: Option<SocketAddr>,
     pub sieve_bind: Option<SocketAddr>,
     pub smtp_enabled: bool,
     pub disable_clamav: bool,
     pub disable_rspamd: bool,
     pub imap_enabled: bool,
-    pub pop3_enabled: bool,
     pub sieve_enabled: bool,
     pub dav_enabled: bool,
     pub activesync_enabled: bool,
@@ -79,14 +76,11 @@ impl Default for HttpSettings {
             smtp_bind: None,
             imap_bind: None,
             imaps_bind: None,
-            pop3_bind: None,
-            pop3s_bind: None,
             sieve_bind: None,
             smtp_enabled: false,
             disable_clamav: false,
             disable_rspamd: false,
             imap_enabled: false,
-            pop3_enabled: false,
             sieve_enabled: false,
             dav_enabled: false,
             activesync_enabled: false,
@@ -103,15 +97,6 @@ impl HttpSettings {
             imap.push((993, true));
         }
         imap
-    }
-
-    /// POP3 endpoints for client setup as (port, implicit TLS), TLS first.
-    pub(crate) fn pop3_endpoints(&self) -> Vec<(u16, bool)> {
-        let mut pop3 = discovery_endpoints(self.pop3s_bind, self.pop3_bind);
-        if pop3.is_empty() && self.pop3_enabled {
-            pop3.push((995, true));
-        }
-        pop3
     }
 
     /// SMTP submission endpoints as (port, implicit TLS), TLS (465) first.
@@ -220,6 +205,13 @@ fn security_headers(headers: &mut HeaderMap, tls: bool, sensitive: bool) {
             "permissions-policy",
             "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
         ),
+        // Pages, the message view and the service worker set their own policy;
+        // anything else (API JSON, attachments, DAV) runs nothing if a browser
+        // ever renders it as a document.
+        (
+            "content-security-policy",
+            "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox",
+        ),
     ];
     for (name, value) in defaults {
         headers
@@ -315,16 +307,6 @@ async fn autodiscover(State(state): State<AppState>, request: Request) -> Respon
             email,
         ));
     }
-    let pop3 = state.settings.pop3_endpoints();
-    for (port, secure) in pop3 {
-        protocols.push_str(&protocol_xml(
-            "POP3",
-            &state.settings.hostname,
-            port,
-            if secure { "ssl" } else { "tls" },
-            email,
-        ));
-    }
     let smtp = state.settings.submission_endpoints();
     for (port, secure) in smtp {
         protocols.push_str(&protocol_xml(
@@ -380,16 +362,6 @@ async fn autoconfig(State(state): State<AppState>, request: Request) -> Response
     for (port, secure) in imap {
         incoming.push_str(&incoming_server_xml(
             "imap",
-            &state.settings.hostname,
-            port,
-            if secure { "SSL" } else { "STARTTLS" },
-            &email,
-        ));
-    }
-    let pop3 = state.settings.pop3_endpoints();
-    for (port, secure) in pop3 {
-        incoming.push_str(&incoming_server_xml(
-            "pop3",
             &state.settings.hostname,
             port,
             if secure { "SSL" } else { "STARTTLS" },
@@ -527,11 +499,6 @@ async fn collect_report(state: &AppState) -> Value {
     services.insert(
         "imap".into(),
         probe_service(imap_target, state.settings.imap_enabled).await,
-    );
-    let pop3_target = state.settings.pop3s_bind.or(state.settings.pop3_bind);
-    services.insert(
-        "pop3".into(),
-        probe_service(pop3_target, state.settings.pop3_enabled).await,
     );
     services.insert(
         "sieve".into(),
@@ -1018,7 +985,7 @@ fn harden(mut response: Response) -> Response {
     response
 }
 
-fn rfc3339(time: SystemTime) -> String {
+pub(crate) fn rfc3339(time: SystemTime) -> String {
     let seconds = time
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -1036,7 +1003,7 @@ fn rfc3339_seconds(seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-fn parse_rfc3339(value: &str) -> Result<u64, ()> {
+pub(crate) fn parse_rfc3339(value: &str) -> Result<u64, ()> {
     let value = value.strip_suffix('Z').ok_or(())?;
     let (date, time) = value.split_once('T').ok_or(())?;
     let mut date = date.split('-');
@@ -1060,7 +1027,11 @@ mod tests {
         let router = Router::new()
             .route("/", get(|| async { "page" }))
             .route("/api/v1/x", get(|| async { "api" }))
-            .route("/dav/{*path}", get(|| async { "dav" }));
+            .route("/dav/{*path}", get(|| async { "dav" }))
+            .route(
+                "/own",
+                get(|| async { ([("content-security-policy", "default-src 'self'")], "own") }),
+            );
         let response = with_security_headers(router, tls)
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
@@ -1081,9 +1052,14 @@ mod tests {
         );
         assert!(page.get(header::STRICT_TRANSPORT_SECURITY).is_none());
         assert!(page.get(header::CACHE_CONTROL).is_none());
+        let policy = page["content-security-policy"].to_str().unwrap();
+        assert!(policy.starts_with("default-src 'none'") && policy.ends_with("sandbox"));
 
         let page = headers_for(true, "/").await;
         assert_eq!(page[header::STRICT_TRANSPORT_SECURITY], "max-age=31536000");
+        // A handler's own policy wins over the default.
+        let own = headers_for(false, "/own").await;
+        assert_eq!(own["content-security-policy"], "default-src 'self'");
 
         for uri in ["/api/v1/x", "/dav/user/calendar/"] {
             let sensitive = headers_for(true, uri).await;

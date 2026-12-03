@@ -208,6 +208,11 @@ fn walk(
             let entry = entry.map_err(|_| BackupError::Io)?;
             let name = entry.file_name();
             let name = name.to_str().ok_or(BackupError::InvalidPath)?;
+            // The webmail search index is a cache rebuilt by searching, and
+            // its journal may vanish mid-walk.
+            if crate::search_index::is_index_file(name) {
+                continue;
+            }
             validate_component(name)?;
             children.push((format!("{relative}/{name}"), entry.path()));
         }
@@ -303,6 +308,15 @@ pub fn restore(
                 let (bytes, hash) = copy_hash(&object, &target, limits.max_bytes)?;
                 if bytes != entry.bytes || hash != entry.hash {
                     return Err(BackupError::HashMismatch);
+                }
+                // An old mod-sequence index would roll HIGHESTMODSEQ back
+                // under clients' feet; without it the next listing restarts
+                // from the clock, above every value handed out (crate::modseq).
+                if target
+                    .file_name()
+                    .is_some_and(|name| name == "rmail-modseq")
+                {
+                    fs::remove_file(&target).map_err(|_| BackupError::Io)?;
                 }
                 summary.files += 1;
                 summary.bytes = summary.bytes.saturating_add(bytes);
@@ -618,6 +632,12 @@ mod tests {
         )
         .unwrap();
         fs::write(source.join("queue/jobs/job.job"), b"queue-job").unwrap();
+        // Left out: the search index cache.
+        fs::write(
+            source.join("mail/example.test/alice/Maildir/rmail-search.db"),
+            b"index",
+        )
+        .unwrap();
         (root, source)
     }
 

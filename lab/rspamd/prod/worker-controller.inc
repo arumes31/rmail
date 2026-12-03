@@ -1,4 +1,4 @@
-# Production controller (compose.example.yaml mounts this over the lab file).
+# Production controller (compose.yaml mounts this over the lab file).
 # Learning and stats need the password; rmail sends it (RSPAMD_PASSWORD).
 # The hash comes from RSPAMD_CONTROLLER_PASSWORD_HASH (rspamd exposes
 # RSPAMD_* variables to config templates without the prefix); generate it

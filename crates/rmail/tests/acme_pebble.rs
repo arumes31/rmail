@@ -1,7 +1,7 @@
 //! End-to-end issuance against Pebble (the Let's Encrypt test CA) and
 //! pebble-challtestsrv. Never points at a real CA or DNS provider.
 //!
-//! Required environment (see README "Zertifikate per ACME"):
+//! Required environment (ACME settings: doc/features.md, doc/operations.md):
 //! - `ACME_TEST_DIRECTORY_URL`  e.g. `https://pebble:14000/dir`
 //! - `ACME_TEST_CA_BUNDLE`      Pebble's `pebble.minica.pem`
 //! - `ACME_TEST_DNS`            challtestsrv DNS as `IP:8053`

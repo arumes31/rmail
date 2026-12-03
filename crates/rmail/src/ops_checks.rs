@@ -174,6 +174,15 @@ fn walk(path: &Path, limits: UsageLimits, summary: &mut UsageSummary, depth: u32
         let Ok(entry) = entry else {
             continue;
         };
+        // The webmail search index: a rebuildable cache, not the user's
+        // mail, so it never counts toward a quota.
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(crate::search_index::is_index_file)
+        {
+            continue;
+        }
         let path = entry.path();
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
@@ -564,6 +573,8 @@ mod tests {
         std::fs::write(temp.path().join("nested").join("b"), vec![0u8; 20]).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(temp.path().join("a"), temp.path().join("link")).unwrap();
+        // The search index is not the user's mail.
+        std::fs::write(temp.path().join("rmail-search.db"), vec![0u8; 40]).unwrap();
         let usage = directory_usage(temp.path(), UsageLimits::default()).unwrap();
         assert_eq!(usage.bytes, 30);
         assert_eq!(usage.files, 2);

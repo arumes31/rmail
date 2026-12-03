@@ -416,6 +416,37 @@ fn bare_line_endings_in_data_reject_the_message() {
 }
 
 #[test]
+fn bare_line_ending_dot_closes_instead_of_reading_a_smuggled_transaction() {
+    for terminator in ["\n.\r\n", "\r\n.\n"] {
+        for config in [Config::new("mx.test"), Config::smtp("mx.test", false)] {
+            let smtp = config.smtp;
+            let mut session = Session::new(config, sink(&["alice@example.com"])).unwrap();
+            feed(
+                &mut session,
+                if smtp {
+                    "EHLO c.test\r\n"
+                } else {
+                    "LHLO c.test\r\n"
+                },
+            );
+            feed(&mut session, "MAIL FROM:<sender@example.com>\r\n");
+            feed(&mut session, "RCPT TO:<alice@example.com>\r\n");
+            feed(&mut session, "DATA\r\n");
+            let reply = feed(
+                &mut session,
+                &format!(
+                    "hello{terminator}MAIL FROM:<evil@example.com>\r\nRCPT TO:<alice@example.com>\r\nDATA\r\nsmuggled\r\n.\r\n"
+                ),
+            );
+            assert!(reply.starts_with("550 5.5.2 "), "{reply}");
+            assert_eq!(reply.matches("\r\n").count(), 1, "{reply}");
+            assert!(session.is_closed());
+            assert!(session.sink().delivered().is_empty());
+        }
+    }
+}
+
+#[test]
 fn one_reply_per_rcpt_including_duplicates() {
     let mut sink = sink(&["alice@example.com", "bob@example.com"]);
     sink.fail_delivery(

@@ -298,6 +298,25 @@ const PAGES: &[(u8, &str, &[&str])] = &[
             "UID",
             "AttendeeStatus",
             "AttendeeType",
+            // 0x2B-0x32 are unassigned (MS-ASWBXML).
+            "Unused2B",
+            "Unused2C",
+            "Unused2D",
+            "Unused2E",
+            "Unused2F",
+            "Unused30",
+            "Unused31",
+            "Unused32",
+            "DisallowNewTimeProposal",
+            "ResponseRequested",
+            "AppointmentReplyTime",
+            "ResponseType",
+            "CalendarType",
+            "IsLeapMonth",
+            "FirstDayOfWeek",
+            "OnlineMeetingConfLink",
+            "OnlineMeetingExternalLink",
+            "ClientUid",
         ],
     ),
     (
@@ -441,6 +460,81 @@ const PAGES: &[(u8, &str, &[&str])] = &[
             "BodyPartPreference",
             "BodyPart",
             "Status",
+            "Add",
+            "Delete",
+            "ClientId",
+            "Content",
+            "Location",
+            "Annotation",
+            "Street",
+            "City",
+            "State",
+            "Country",
+            "PostalCode",
+            "Latitude",
+            "Longitude",
+            "Accuracy",
+            "Altitude",
+            "AltitudeAccuracy",
+            "LocationUri",
+            "InstanceId",
+        ],
+    ),
+    (
+        15,
+        "Search",
+        &[
+            "Search",
+            "Stores",
+            "Store",
+            "Name",
+            "Query",
+            "Options",
+            "Range",
+            "Status",
+            "Response",
+            "Result",
+            "Properties",
+            "Total",
+            "EqualTo",
+            "Value",
+            "And",
+            "Or",
+            "FreeText",
+            "Reserved",
+            "DeepTraversal",
+            "LongId",
+            "RebuildResults",
+            "LessThan",
+            "GreaterThan",
+            "Schema",
+            "Supported",
+            "UserName",
+            "Password",
+            "ConversationId",
+            "Picture",
+            "MaxSize",
+            "MaxPictures",
+        ],
+    ),
+    (
+        16,
+        "GAL",
+        &[
+            "DisplayName",
+            "Phone",
+            "Office",
+            "Title",
+            "Company",
+            "Alias",
+            "FirstName",
+            "LastName",
+            "HomePhone",
+            "MobilePhone",
+            "EmailAddress",
+            "Picture",
+            "Status",
+            "Data",
         ],
     ),
     (
@@ -534,6 +628,36 @@ const PAGES: &[(u8, &str, &[&str])] = &[
             "ClientId",
             "Status",
             "AccountId",
+            "Reserved",
+            "Forwardees",
+            "Forwardee",
+            "Name",
+            "Email",
+        ],
+    ),
+    (
+        22,
+        "Email2",
+        &[
+            "UmCallerID",
+            "UmUserNotes",
+            "UmAttDuration",
+            "UmAttOrder",
+            "ConversationId",
+            "ConversationIndex",
+            "LastVerbExecuted",
+            "LastVerbExecutionTime",
+            "ReceivedAsBcc",
+            "Sender",
+            "CalendarType",
+            "IsLeapMonth",
+            "AccountId",
+            "FirstDayOfWeek",
+            "MeetingMessageType",
+            "Reserved",
+            "IsDraft",
+            "Bcc",
+            "Send",
         ],
     ),
 ];
@@ -757,6 +881,50 @@ mod tests {
                 .as_deref(),
             Some("héllo")
         );
+    }
+
+    #[test]
+    fn search_gal_and_email2_tokens_match_ms_aswbxml() {
+        // Literal bytes, so a shifted table fails (a round trip would not).
+        let request = [
+            0x03, 0x01, 0x6a, 0x00, 0x00, 0x0f, 0x45, 0x47, 0x48, 0x03, b'G', b'A', b'L', 0x00,
+            0x01, 0x49, 0x03, b'j', 0x00, 0x01, 0x4a, 0x4b, 0x03, b'0', 0x00, 0x01, 0x01, 0x01,
+            0x00, 0x10, 0x4f, 0x03, b'a', 0x00, 0x01, 0x00, 0x16, 0x15, 0x56, 0x03, b'b', 0x00,
+            0x01, 0x17, 0x01,
+        ];
+        let doc = decode(&request).unwrap();
+        assert_eq!(doc.name, "Search:Search");
+        let store = doc.child("Search:Store").unwrap();
+        assert_eq!(store.child_text("Search:Name"), Some("GAL"));
+        assert_eq!(store.child_text("Search:Query"), Some("j"));
+        let options = store.child("Search:Options").unwrap();
+        assert_eq!(options.child_text("Search:Range"), Some("0"));
+        assert_eq!(doc.child_text("GAL:EmailAddress"), Some("a"));
+        assert!(doc.child("Email2:IsDraft").is_some());
+        assert_eq!(doc.child_text("Email2:Bcc"), Some("b"));
+        assert!(doc.child("Email2:Send").is_some());
+    }
+
+    #[test]
+    fn version_16_tokens_match_ms_aswbxml() {
+        let token = |name: &str| tables().by_name.get(name).copied();
+        assert_eq!(token("AirSyncBase:Add"), Some((17, 0x1C)));
+        assert_eq!(token("AirSyncBase:Content"), Some((17, 0x1F)));
+        assert_eq!(token("AirSyncBase:Location"), Some((17, 0x20)));
+        assert_eq!(token("AirSyncBase:InstanceId"), Some((17, 0x2D)));
+        assert_eq!(token("Calendar:AttendeeType"), Some((4, 0x2A)));
+        assert_eq!(token("Calendar:DisallowNewTimeProposal"), Some((4, 0x33)));
+        assert_eq!(token("Calendar:ClientUid"), Some((4, 0x3C)));
+        assert_eq!(token("ComposeMail:AccountId"), Some((21, 0x13)));
+        assert_eq!(token("ComposeMail:Forwardees"), Some((21, 0x15)));
+        assert_eq!(token("ComposeMail:Email"), Some((21, 0x18)));
+        assert_eq!(token("Settings:StartTime"), Some((18, 0x0B)));
+        assert_eq!(token("Settings:EndTime"), Some((18, 0x0C)));
+        assert_eq!(
+            token("Settings:RightsManagementInformation"),
+            Some((18, 0x2B))
+        );
+        assert_eq!(token("Email2:LastVerbExecuted"), Some((22, 0x0B)));
     }
 
     #[test]

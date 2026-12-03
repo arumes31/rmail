@@ -969,7 +969,7 @@ async fn mailbox_detail(
 }
 
 /// Sign out everywhere: end the mailbox's webmail (and quarantine/PIM)
-/// sessions and its imported passkey session passwords. IMAP, POP3, SMTP,
+/// sessions and its imported passkey session passwords. IMAP, SMTP,
 /// DAV and ActiveSync clients sign in with the password on each connection,
 /// so they keep working until the password changes.
 async fn sign_out(
@@ -983,10 +983,19 @@ async fn sign_out(
         Ok(address) => address,
         Err(response) => return response,
     };
-    let sessions = state
-        .users
-        .as_ref()
-        .map_or(0, |users| users.sign_out_everywhere(&address));
+    let sessions = match &state.users {
+        Some(users) => match users.sign_out_everywhere(&address).await {
+            Some(count) => count,
+            None => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "sessions on other instances could not be ended" })),
+                )
+                    .into_response();
+            }
+        },
+        None => 0,
+    };
     let imported = sqlx::query_scalar::<_, i64>("SELECT rmail.admin_mailbox_revoke_sessions($1)")
         .bind(&address)
         .fetch_one(&state.pool)
@@ -1096,6 +1105,44 @@ async fn add_app_password(
     response
 }
 
+/// App passwords one mailbox may create per [`APP_PASSWORD_WINDOW`]: the
+/// stored count is capped, but create-and-revoke churn is not.
+const APP_PASSWORDS_PER_WINDOW: usize = 20;
+const APP_PASSWORD_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Record one creation for `address`; false when the window is full.
+/// shortcut: per process; several web instances each allow the full rate.
+static APP_PASSWORDS_RECENT: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Undo the last [`app_password_rate_ok`] of `address` (creation failed).
+fn app_password_rate_release(address: &str) {
+    if let Ok(mut recent) = APP_PASSWORDS_RECENT.lock()
+        && let Some(times) = recent.get_mut(address)
+    {
+        times.pop_back();
+    }
+}
+
+fn app_password_rate_ok(address: &str, now: std::time::Instant) -> bool {
+    let Ok(mut recent) = APP_PASSWORDS_RECENT.lock() else {
+        return false;
+    };
+    recent.retain(|_, times| {
+        times.retain(|at| now.duration_since(*at) < APP_PASSWORD_WINDOW);
+        !times.is_empty()
+    });
+    let times = recent.entry(address.to_owned()).or_default();
+    if times.len() >= APP_PASSWORDS_PER_WINDOW {
+        return false;
+    }
+    times.push_back(now);
+    true
+}
+
 /// Create an app password for the mailbox `address` (lowercase, checked):
 /// `(id, trimmed name, plaintext)`. 404 without such a mailbox, 409 at the
 /// limit (migration 50). The caller audits and shows the plaintext once.
@@ -1112,6 +1159,27 @@ pub(crate) async fn app_password_add(
             "give the app password a name",
         ));
     }
+    let key = address.to_ascii_lowercase();
+    if !app_password_rate_ok(&key, std::time::Instant::now()) {
+        return Err(reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many app passwords created for this mailbox; try again in an hour",
+        ));
+    }
+    let created = app_password_create(pool, address, name).await;
+    if created.is_err() {
+        // Only created passwords count against the rate.
+        app_password_rate_release(&key);
+    }
+    created
+}
+
+#[allow(clippy::result_large_err)] // the error is the finished HTTP refusal
+async fn app_password_create(
+    pool: &PgPool,
+    address: &str,
+    name: String,
+) -> Result<(i64, String, Zeroizing<String>), Response> {
     let domain = address
         .rsplit_once('@')
         .map(|(_, domain)| domain.to_owned());
@@ -1286,7 +1354,9 @@ async fn device_setup(
             )
             .await
     } else {
-        setup.create(&address, mailbox.name.as_deref(), request.exchange)
+        setup
+            .create(&address, mailbox.name.as_deref(), request.exchange)
+            .await
     };
     match created {
         Ok(value) => {
@@ -2370,5 +2440,27 @@ mod tests {
             .unwrap()
             .collect();
         assert_eq!(archived.len(), 1);
+    }
+
+    #[test]
+    fn app_password_creation_is_rate_limited_per_mailbox() {
+        let start = std::time::Instant::now();
+        let address = "rate-limit-test@example.test";
+        for _ in 0..super::APP_PASSWORDS_PER_WINDOW {
+            assert!(super::app_password_rate_ok(address, start));
+        }
+        assert!(!super::app_password_rate_ok(address, start));
+        // A failed creation gives its slot back.
+        super::app_password_rate_release(address);
+        assert!(super::app_password_rate_ok(address, start));
+        // Other mailboxes are not affected, and the window frees up.
+        assert!(super::app_password_rate_ok(
+            "other-rate-test@example.test",
+            start
+        ));
+        assert!(super::app_password_rate_ok(
+            address,
+            start + super::APP_PASSWORD_WINDOW
+        ));
     }
 }

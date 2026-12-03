@@ -11,6 +11,9 @@ use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
 pub const MAX_PEM_FILE_BYTES: usize = 1024 * 1024;
 const MAX_CERTIFICATES: usize = 32;
 
+mod cms;
+pub use cms::{cms_sign, cms_sign_der, cms_signed_content};
+
 pub struct LoadedTls {
     pub server_config: Arc<rustls::ServerConfig>,
     pub fingerprint: [u8; 32],
@@ -135,14 +138,20 @@ impl fmt::Display for TlsError {
 
 impl std::error::Error for TlsError {}
 
-/// Read the leaf certificate expiration from a PEM file without building a
-/// TLS configuration. Used by the read-only monitoring surface.
-pub fn certificate_not_after(path: &Path) -> Result<std::time::SystemTime, TlsError> {
+/// Run `read` on the leaf certificate of a PEM file.
+fn with_leaf<T>(
+    path: &Path,
+    read: impl FnOnce(&X509Certificate) -> Result<T, TlsError>,
+) -> Result<T, TlsError> {
     let pem = read_file(path)?;
     let certificates = certificates(&pem)?;
     let certificate = certificates.first().ok_or(TlsError::MissingCertificate)?;
     let (_, certificate) = X509Certificate::from_der(certificate.as_ref())
         .map_err(|_| TlsError::InvalidCertificate)?;
+    read(&certificate)
+}
+
+fn leaf_not_after(certificate: &X509Certificate) -> Result<std::time::SystemTime, TlsError> {
     let timestamp = certificate.validity().not_after.timestamp();
     if timestamp < 0 {
         return Err(TlsError::InvalidValidity);
@@ -152,14 +161,29 @@ pub fn certificate_not_after(path: &Path) -> Result<std::time::SystemTime, TlsEr
         .ok_or(TlsError::InvalidValidity)
 }
 
+/// Read the leaf certificate expiration from a PEM file without building a
+/// TLS configuration. Used by the read-only monitoring surface.
+pub fn certificate_not_after(path: &Path) -> Result<std::time::SystemTime, TlsError> {
+    with_leaf(path, leaf_not_after)
+}
+
+/// Expiration and DNS names from one read of the leaf certificate, so both
+/// describe the same file version.
+pub fn certificate_not_after_and_names(
+    path: &Path,
+) -> Result<(std::time::SystemTime, Vec<String>), TlsError> {
+    with_leaf(path, |certificate| {
+        Ok((leaf_not_after(certificate)?, leaf_dns_names(certificate)?))
+    })
+}
+
 /// Read the leaf certificate's DNS subject alternative names (lowercase).
 /// Used by ACME renewal to detect a domain-list change.
 pub fn certificate_dns_names(path: &Path) -> Result<Vec<String>, TlsError> {
-    let pem = read_file(path)?;
-    let certificates = certificates(&pem)?;
-    let certificate = certificates.first().ok_or(TlsError::MissingCertificate)?;
-    let (_, certificate) = X509Certificate::from_der(certificate.as_ref())
-        .map_err(|_| TlsError::InvalidCertificate)?;
+    with_leaf(path, leaf_dns_names)
+}
+
+fn leaf_dns_names(certificate: &X509Certificate) -> Result<Vec<String>, TlsError> {
     let names = certificate
         .subject_alternative_name()
         .map_err(|_| TlsError::InvalidCertificate)?
@@ -387,7 +411,7 @@ fn read_file_before_open(path: &Path, before_open: impl FnOnce()) -> Result<Vec<
     {
         use std::os::unix::fs::OpenOptionsExt;
         // A path may become a FIFO after the metadata check. Never wait for its writer.
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
     let file = options.open(path).map_err(|_| TlsError::FileRead)?;
     let opened = file.metadata().map_err(|_| TlsError::FileRead)?;
@@ -555,7 +579,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // Linux: rustix has no mknodat on Apple targets, and rmail ships for Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn replacement_with_fifo_between_metadata_and_open_cannot_block() {
         let directory = tempfile::tempdir().unwrap();
@@ -567,13 +592,16 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let result = read_file_before_open(&worker_path, || {
                 fs::remove_file(&worker_path).unwrap();
-                assert!(
-                    std::process::Command::new("mkfifo")
-                        .arg(&worker_path)
-                        .status()
-                        .unwrap()
-                        .success()
-                );
+                // A system call, not a mkfifo process: a forked child holds copies
+                // of the other tests' descriptors (and their flock locks) until exec.
+                rustix::fs::mknodat(
+                    rustix::fs::CWD,
+                    &worker_path,
+                    rustix::fs::FileType::Fifo,
+                    rustix::fs::Mode::from_raw_mode(0o600),
+                    0,
+                )
+                .unwrap();
                 created_tx.send(()).unwrap();
             });
             result_tx.send(result.err()).unwrap();

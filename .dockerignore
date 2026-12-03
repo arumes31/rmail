@@ -6,12 +6,13 @@
 !crates/**
 !web/
 !web/**
+!LICENSE
 !LICENSES/
 !LICENSES/Unicode-3.0.txt
 !LICENSES/lucide-ISC.txt
 !LICENSES/selawik-OFL-1.1.txt
-!LICENSES/haraka-utils-MIT.txt
-!LICENSES/haraka-MIT.txt
+!about.toml
+!about.hbs
 crates/**/target
 crates/**/target/**
 crates/**/.env

@@ -57,6 +57,7 @@ async fn web_and_adm_documents_are_served_with_a_strict_policy() {
         assert!(policy.contains("default-src 'self'"));
         assert!(policy.contains("script-src 'self'"));
         assert!(policy.contains("frame-ancestors 'none'"));
+        assert!(policy.contains("object-src 'none'"));
         assert!(!policy.contains("unsafe-inline"));
         assert_eq!(response.headers()["x-frame-options"], "DENY");
         assert_eq!(response.headers()["x-content-type-options"], "nosniff");
@@ -104,9 +105,18 @@ async fn admin_script_uses_the_real_session_api_and_keeps_the_token_in_memory() 
     assert!(page.contains("Admin user"));
     assert!(!page.contains("adm-login-token"));
     assert!(!page.contains("type=\"email\""));
-    let script = body_string(get("/assets/web.js").await).await;
-    for forbidden in ["/api/v1/webmail", "innerHTML", "fixtures"] {
-        assert!(!script.contains(forbidden), "web.js uses {forbidden}");
+    let entry = body_string(get("/assets/web.js").await).await;
+    let mut scripts = vec![("web.js".to_string(), entry.clone())];
+    for module in entry.split("from \"/assets/").skip(1) {
+        let name = module[..module.find('?').unwrap()].to_string();
+        let script = body_string(get(&format!("/assets/{name}")).await).await;
+        scripts.push((name, script));
+    }
+    assert!(scripts.len() > 5, "web.js imports its modules");
+    for (name, script) in &scripts {
+        for forbidden in ["/api/v1/webmail", "innerHTML", "fixtures"] {
+            assert!(!script.contains(forbidden), "{name} uses {forbidden}");
+        }
     }
 }
 

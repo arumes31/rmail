@@ -3,7 +3,8 @@
 //! NAMESPACE/ID and SPECIAL-USE folder attributes.
 
 use rmail::imap::{
-    AuthenticatedUser, DeferredLoginResult, ImapLimits, ImapSession, InMemoryAuthenticator,
+    AuthenticatedUser, DeferredLoginResult, FlagUpdate, ImapLimits, ImapSession,
+    InMemoryAuthenticator, Mailbox, StoreMode,
 };
 use rmail::maildir::{Maildir, MaildirLimits};
 use rmail::maildir_mailbox::{MaildirMailbox, MaildirMailboxLimits};
@@ -68,7 +69,9 @@ fn append_fetch_structure_idle_and_folder_roles() {
         nested.contains("\".\" \"Work.2026\"") || nested.contains("\".\" Work.2026"),
         "{nested}"
     );
-    assert!(reply(&mut session, "h3 CREATE A/B\r\n").contains("h3 NO"));
+    // `/` is a plain character with the `.` delimiter (Outlook "Krank/Corona").
+    assert!(reply(&mut session, "h3 CREATE A/B\r\n").contains("h3 OK"));
+    assert!(reply(&mut session, "h4 CREATE A..B\r\n").contains("h4 NO [CANNOT]"));
     assert!(reply(&mut session, "i1 ID (\"name\" \"test\")\r\n").contains("i1 OK"));
 
     assert!(reply(&mut session, "s1 SELECT INBOX\r\n").contains("* 1 EXISTS"));
@@ -286,7 +289,7 @@ fn a_cached_listing_still_reports_new_mail_and_flag_changes() {
     assert!(reply_to(&mut session, "s1 SELECT INBOX\r\n").contains("* 2 EXISTS"));
     // Age the folder so its change token is trusted and the listing cached.
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    for entry in ["new", "cur", "dovecot-uidlist"] {
+    for entry in ["new", "cur", "dovecot-uidlist", "rmail-modseq"] {
         std::fs::File::open(path.join(entry))
             .unwrap()
             .set_modified(old)
@@ -414,4 +417,539 @@ fn list_reports_children_and_rename_moves_subfolders() {
     assert!(reply_to(&mut session, "c5 CREATE New.2025\r\n").contains("c5 OK"));
     assert!(reply_to(&mut session, "r2 RENAME Old New\r\n").contains("r2 NO"));
     assert!(path.join(".Old").is_dir() && path.join(".Old.2025").is_dir());
+}
+
+#[test]
+fn sort_and_thread_read_headers_from_the_maildir() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    let maildir = Maildir::create(&path).unwrap();
+    for message in [
+        "Message-ID: <a@x>\r\nSubject: Lunch\r\nDate: Mon, 3 Feb 2025 10:00:00 +0000\r\nFrom: zoe@x\r\n\r\nhi\r\n",
+        "Message-ID: <b@x>\r\nReferences: <a@x>\r\nSubject: Re: Lunch\r\nDate: Mon, 3 Feb 2025 11:00:00 +0000\r\nFrom: adam@x\r\n\r\nok\r\n",
+        "Message-ID: <c@x>\r\nSubject: Agenda\r\nDate: Sun, 2 Feb 2025 09:00:00 +0000\r\nFrom: mia@x\r\n\r\nlist\r\n",
+    ] {
+        maildir
+            .deliver(message.as_bytes(), MaildirLimits::default())
+            .unwrap();
+    }
+    let mut session = maildir_session(&path);
+    assert!(reply_to(&mut session, "s1 SELECT INBOX\r\n").contains("* 3 EXISTS"));
+    let sorted = reply_to(&mut session, "o1 SORT (DATE) UTF-8 ALL\r\n");
+    assert!(sorted.contains("* SORT 3 1 2\r\n"), "{sorted}");
+    let sorted = reply_to(&mut session, "o2 UID SORT (FROM) UTF-8 ALL\r\n");
+    assert!(sorted.contains("* SORT 2 3 1\r\n"), "{sorted}");
+    let threads = reply_to(&mut session, "t1 THREAD REFERENCES UTF-8 ALL\r\n");
+    assert!(threads.contains("* THREAD (3)(1 2)\r\n"), "{threads}");
+}
+
+/// The number after `key` in `text` (e.g. `HIGHESTMODSEQ `).
+fn number_after(text: &str, key: &str) -> u64 {
+    let at = text.find(key).unwrap_or_else(|| panic!("{key} in {text}")) + key.len();
+    text[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn condstore_and_qresync_see_changes_made_by_any_writer() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    let maildir = Maildir::create(&path).unwrap();
+    for subject in ["one", "two", "three"] {
+        maildir
+            .deliver(
+                format!("Subject: {subject}\r\n\r\n{subject}\r\n").as_bytes(),
+                MaildirLimits::default(),
+            )
+            .unwrap();
+    }
+    let mut session = maildir_session(&path);
+    let caps = reply_to(&mut session, "c1 CAPABILITY\r\n");
+    assert!(caps.contains(" CONDSTORE QRESYNC"), "{caps}");
+    let selected = reply_to(&mut session, "s1 SELECT INBOX (CONDSTORE)\r\n");
+    let start = number_after(&selected, "HIGHESTMODSEQ ");
+    let validity = number_after(&selected, "UIDVALIDITY ");
+
+    // Another writer (webmail, ActiveSync) flags message 2 by renaming it.
+    let mut other = MaildirMailbox::open(&path, MaildirMailboxLimits::default()).unwrap();
+    let flag = |flag: &str| FlagUpdate {
+        mode: StoreMode::Add,
+        flags: vec![flag.to_owned()],
+    };
+    other.store_flags("INBOX", 2, &flag("\\Flagged")).unwrap();
+    let changed = reply_to(
+        &mut session,
+        &format!("f1 UID FETCH 1:* (FLAGS) (CHANGEDSINCE {start})\r\n"),
+    );
+    assert!(
+        changed.contains("UID 2") && changed.contains("\\Flagged"),
+        "{changed}"
+    );
+    assert!(
+        !changed.contains("UID 1 ") && !changed.contains("UID 3 "),
+        "{changed}"
+    );
+    let flagged_at = number_after(&changed, "MODSEQ (");
+    assert!(flagged_at > start, "{changed}");
+    // NOOP reports the external change with its MODSEQ only once.
+    other.store_flags("INBOX", 3, &flag("$Work")).unwrap();
+    let noop = reply_to(&mut session, "n1 NOOP\r\n");
+    assert!(noop.contains("UID 3 MODSEQ ("), "{noop}");
+
+    // Conditional STORE: message 1 is unchanged since `start`, 2 is not.
+    let stored = reply_to(
+        &mut session,
+        &format!("t1 UID STORE 1:2 (UNCHANGEDSINCE {start}) +FLAGS.SILENT (\\Seen)\r\n"),
+    );
+    assert!(
+        stored.contains("FETCH (UID 1 FLAGS (\\Seen) MODSEQ ("),
+        "{stored}"
+    );
+    assert!(stored.contains("t1 OK [MODIFIED 2]"), "{stored}");
+    let search = reply_to(
+        &mut session,
+        &format!("q1 UID SEARCH MODSEQ {flagged_at}\r\n"),
+    );
+    assert!(search.contains("* SEARCH 1 2 3 (MODSEQ "), "{search}");
+    let status = reply_to(&mut session, "q2 STATUS INBOX (HIGHESTMODSEQ)\r\n");
+    let highest = number_after(&status, "HIGHESTMODSEQ ");
+    assert!(highest > flagged_at, "{status}");
+
+    // Another writer expunges message 3.
+    other.store_flags("INBOX", 3, &flag("\\Deleted")).unwrap();
+    other.expunge("INBOX", &[3]).unwrap();
+
+    // A phone reconnects with QRESYNC and its cached state.
+    let mut phone = maildir_session(&path);
+    assert!(reply_to(&mut phone, "e1 ENABLE QRESYNC\r\n").contains("* ENABLED QRESYNC"));
+    let resync = reply_to(
+        &mut phone,
+        &format!("s2 SELECT INBOX (QRESYNC ({validity} {start} 1:3))\r\n"),
+    );
+    assert!(resync.contains("* VANISHED (EARLIER) 3\r\n"), "{resync}");
+    assert!(
+        resync.contains("FETCH (UID 1 FLAGS (\\Seen) MODSEQ"),
+        "{resync}"
+    );
+    assert!(
+        resync.contains("FETCH (UID 2 FLAGS (\\Flagged) MODSEQ"),
+        "{resync}"
+    );
+    let now = number_after(&resync, "HIGHESTMODSEQ ");
+    assert!(now > highest, "{resync}");
+    // Up to date: nothing to report.
+    let quiet = reply_to(
+        &mut phone,
+        &format!("s3 SELECT INBOX (QRESYNC ({validity} {now} 1:3))\r\n"),
+    );
+    assert!(quiet.contains("* OK [CLOSED]"), "{quiet}");
+    assert!(
+        !quiet.contains("VANISHED") && !quiet.contains("FETCH"),
+        "{quiet}"
+    );
+    let vanished = reply_to(
+        &mut phone,
+        &format!("f2 UID FETCH 1:3 (FLAGS) (CHANGEDSINCE {start} VANISHED)\r\n"),
+    );
+    assert!(
+        vanished.contains("* VANISHED (EARLIER) 3\r\n"),
+        "{vanished}"
+    );
+    // VANISHED replaces EXPUNGE once QRESYNC is on.
+    reply_to(&mut phone, "t2 UID STORE 2 +FLAGS.SILENT (\\Deleted)\r\n");
+    let expunged = reply_to(&mut phone, "x1 EXPUNGE\r\n");
+    assert!(expunged.contains("* VANISHED 2\r\n"), "{expunged}");
+    assert!(expunged.contains("x1 OK [HIGHESTMODSEQ "), "{expunged}");
+    assert!(!expunged.contains(" EXPUNGE\r\n"), "{expunged}");
+    // Malformed or out-of-order use is BAD.
+    for bad in [
+        "b1 FETCH 1 (FLAGS) (CHANGEDSINCE 1 VANISHED)\r\n",
+        "b2 UID FETCH 1 (FLAGS) (VANISHED)\r\n",
+        "b3 STORE 1 (UNCHANGEDSINCE x) +FLAGS (\\Seen)\r\n",
+        "b4 SELECT INBOX (QRESYNC (0 1))\r\n",
+        "b5 FETCH 1 (FLAGS) (CHANGEDSINCE 0)\r\n",
+    ] {
+        assert!(reply_to(&mut phone, bad).contains(" BAD "), "{bad}");
+    }
+    let mut plain = maildir_session(&path);
+    let refused = reply_to(
+        &mut plain,
+        &format!("s4 SELECT INBOX (QRESYNC ({validity} 1))\r\n"),
+    );
+    assert!(refused.contains("s4 BAD"), "{refused}");
+}
+
+#[test]
+fn metadata_is_stored_in_the_folder_and_follows_a_rename() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Maildir");
+    Maildir::create(&path).unwrap();
+    let mut session = maildir_session(&path);
+    let caps = reply_to(&mut session, "c1 CAPABILITY\r\n");
+    assert!(caps.contains(" METADATA"), "{caps}");
+    assert!(reply_to(&mut session, "c2 CREATE Work\r\n").contains("c2 OK"));
+    let status = reply_to(&mut session, "h1 STATUS Work (HIGHESTMODSEQ)\r\n");
+    let before = number_after(&status, "HIGHESTMODSEQ ");
+    let set = reply_to(
+        &mut session,
+        "m1 SETMETADATA Work (/private/comment {5+}\r\nhello /shared/vendor/x/a \"1\" /shared/vendor/x/a/b \"2\")\r\n",
+    );
+    assert!(set.contains("m1 OK"), "{set}");
+    let after = number_after(
+        &reply_to(&mut session, "h2 STATUS Work (HIGHESTMODSEQ)\r\n"),
+        "HIGHESTMODSEQ ",
+    );
+    assert!(after > before);
+    assert!(
+        reply_to(
+            &mut session,
+            "m2 SETMETADATA \"\" (/private/vendor/s \"srv\")\r\n"
+        )
+        .contains("m2 OK")
+    );
+    assert!(reply_to(&mut session, "r1 RENAME Work Projects\r\n").contains("r1 OK"));
+    // A fresh session (a restart) still finds them under the new name.
+    let mut later = maildir_session(&path);
+    let got = reply_to(&mut later, "g1 GETMETADATA Projects /private/comment\r\n");
+    assert!(
+        got.contains("* METADATA \"Projects\" (\"/private/comment\" {5}\r\nhello)\r\n"),
+        "{got}"
+    );
+    let depth = reply_to(
+        &mut later,
+        "g2 GETMETADATA (DEPTH 1) Projects (/shared/vendor/x)\r\n",
+    );
+    assert!(
+        depth.contains("/shared/vendor/x/a\"") && !depth.contains("x/a/b"),
+        "{depth}"
+    );
+    let all = reply_to(
+        &mut later,
+        "g3 GETMETADATA (DEPTH infinity MAXSIZE 1) Projects (/shared/vendor /private/comment)\r\n",
+    );
+    assert!(all.contains("x/a/b") && !all.contains("hello"), "{all}");
+    assert!(all.contains("g3 OK [METADATA LONGENTRIES 5]"), "{all}");
+    let server = reply_to(&mut later, "g4 GETMETADATA \"\" /private/vendor/s\r\n");
+    assert!(server.contains("srv"), "{server}");
+    // NIL removes; a missing entry is simply not returned.
+    assert!(
+        reply_to(
+            &mut later,
+            "m3 SETMETADATA Projects (/private/comment NIL)\r\n"
+        )
+        .contains("m3 OK")
+    );
+    let gone = reply_to(&mut later, "g5 GETMETADATA Projects /private/comment\r\n");
+    assert!(
+        !gone.contains("* METADATA") && gone.contains("g5 OK"),
+        "{gone}"
+    );
+    let big = "x".repeat(70_000);
+    let refused = reply_to(
+        &mut later,
+        &format!(
+            "m4 SETMETADATA Projects (/private/big {{{}+}}\r\n{big})\r\n",
+            big.len()
+        ),
+    );
+    assert!(
+        refused.contains("m4 NO [METADATA MAXSIZE 65536]"),
+        "{refused}"
+    );
+    for bad in [
+        "b1 SETMETADATA Projects (/other/x \"1\")\r\n",
+        "b2 GETMETADATA Projects (/private/a*)\r\n",
+        "b3 SETMETADATA Projects ()\r\n",
+    ] {
+        assert!(reply_to(&mut later, bad).contains(" BAD "), "{bad}");
+    }
+    assert!(reply_to(&mut later, "b4 GETMETADATA Nope /private/x\r\n").contains("b4 NO"));
+}
+
+/// A signed-in `UserMailbox` session for `ann@example.test` below `root`.
+fn user_session(root: &std::path::Path) -> ImapSession<UserMailbox, InMemoryAuthenticator> {
+    shared_session(root, Vec::new())
+}
+
+/// [`user_session`] with mailboxes an admin shared with ann.
+fn shared_session(
+    root: &std::path::Path,
+    shared: Vec<String>,
+) -> ImapSession<UserMailbox, InMemoryAuthenticator> {
+    let mailbox = UserMailbox::new(root, MaildirMailboxLimits::default()).unwrap();
+    let mut session =
+        ImapSession::new(mailbox, InMemoryAuthenticator::new(), ImapLimits::default())
+            .unwrap()
+            .with_deferred_auth(true);
+    reply(&mut session, "a1 LOGIN ann secret\r\n");
+    let login = session.take_deferred_login().expect("deferred login");
+    session.set_shared_mailboxes(shared);
+    let done: String = session
+        .complete_deferred_login(
+            login,
+            DeferredLoginResult::Approved(AuthenticatedUser {
+                username: "ann".into(),
+                domain: Some("example.test".into()),
+            }),
+        )
+        .into_iter()
+        .map(|unit| String::from_utf8_lossy(&unit).into_owned())
+        .collect();
+    assert!(done.contains("a1 OK"), "{done}");
+    session
+}
+
+#[test]
+fn shared_mailboxes_are_listed_read_only_with_acl_rights() {
+    let root = tempfile::tempdir().unwrap();
+    let boss = Maildir::create(root.path().join("example.test/boss/Maildir")).unwrap();
+    Maildir::create(root.path().join("example.test/boss/Maildir/.Sent")).unwrap();
+    boss.deliver(
+        b"Subject: memo\r\n\r\nsecret plan\r\n",
+        MaildirLimits::default(),
+    )
+    .unwrap();
+    // ann's own folders named like the old namespace stay hers.
+    Maildir::create(root.path().join("example.test/ann/Maildir/.Shared")).unwrap();
+    Maildir::create(
+        root.path()
+            .join("example.test/ann/Maildir/.Shared.Projects"),
+    )
+    .unwrap();
+    let mut session = shared_session(root.path(), vec!["boss@example.test".into()]);
+    let own = reply(&mut session, "o1 SELECT Shared\r\n");
+    assert!(own.contains("o1 OK [READ-WRITE]"), "{own}");
+    let own = reply(&mut session, "o2 RENAME Shared.Projects Shared.Old\r\n");
+    assert!(own.contains("o2 OK"), "{own}");
+    let listed = reply(&mut session, "o3 LIST \"\" \"Shared*\"\r\n");
+    assert_eq!(listed.matches("\"Shared\"\r\n").count(), 1, "{listed}");
+    assert!(listed.contains("\"Shared.Old\""), "{listed}");
+    let reserved = reply(&mut session, "o4 RENAME Shared.Old #shared.x\r\n");
+    assert!(reserved.contains("o4 NO"), "{reserved}");
+    // An unknown name inside the namespace is not a share.
+    let unknown = reply(&mut session, "o5 SELECT #shared.nobody@x.INBOX\r\n");
+    assert!(unknown.contains("o5 NO [NONEXISTENT]"), "{unknown}");
+    let caps = reply(&mut session, "c1 CAPABILITY\r\n");
+    assert!(
+        caps.contains(" ACL RIGHTS=texk") && caps.contains("LIST-EXTENDED"),
+        "{caps}"
+    );
+    let namespace = reply(&mut session, "n1 NAMESPACE\r\n");
+    assert!(
+        namespace.contains("* NAMESPACE ((\"\" \".\")) ((\"#shared.\" \".\")) NIL"),
+        "{namespace}"
+    );
+    let list = reply(&mut session, "l1 LIST \"\" \"#shared*\"\r\n");
+    assert!(
+        list.contains("(\\Noselect \\HasChildren) \".\" \"#shared\""),
+        "{list}"
+    );
+    assert!(
+        list.contains("\"#shared.boss@example_test.INBOX\""),
+        "{list}"
+    );
+    assert!(
+        list.contains("\"#shared.boss@example_test.Sent\""),
+        "{list}"
+    );
+    let inbox = "#shared.boss@example_test.INBOX";
+    let selected = reply(&mut session, &format!("s1 SELECT {inbox}\r\n"));
+    assert!(
+        selected.contains("* 1 EXISTS") && selected.contains("s1 OK [READ-ONLY]"),
+        "{selected}"
+    );
+    // Reading does not mark the boss's mail \Seen.
+    let body = reply(&mut session, "f1 FETCH 1 (BODY[] FLAGS)\r\n");
+    assert!(
+        body.contains("secret plan") && !body.contains("\\Seen"),
+        "{body}"
+    );
+    assert!(reply(&mut session, "f2 FETCH 1 (FLAGS)\r\n").contains("FLAGS ()"));
+    for (command, refused) in [
+        ("t1 STORE 1 +FLAGS (\\Flagged)\r\n", "t1 NO"),
+        ("m1 MOVE 1 INBOX\r\n", "m1 NO"),
+        ("x1 EXPUNGE\r\n", "x1 NO"),
+        ("c2 CREATE #shared.mine\r\n", "c2 NO"),
+        ("d1 DELETE #shared.boss@example_test.Sent\r\n", "d1 NO"),
+        ("r1 RENAME #shared.boss@example_test.Sent Mine\r\n", "r1 NO"),
+        (
+            "p1 APPEND #shared.boss@example_test.Sent {3+}\r\nx\r\n\r\n",
+            "p1 NO",
+        ),
+        (
+            "m2 SETMETADATA #shared.boss@example_test.Sent (/private/x \"1\")\r\n",
+            "m2 NO",
+        ),
+        ("a2 SETACL INBOX bob lr\r\n", "a2 NO [NOPERM]"),
+        (
+            "a3 GETACL #shared.boss@example_test.Sent\r\n",
+            "a3 NO [NOPERM]",
+        ),
+    ] {
+        let response = reply(&mut session, command);
+        assert!(response.contains(refused), "{command}: {response}");
+    }
+    // Copying out is reading: the copy lands in ann's own INBOX.
+    assert!(reply(&mut session, "y1 COPY 1 INBOX\r\n").contains("y1 OK"));
+    let own = reply(&mut session, "y2 STATUS INBOX (MESSAGES)\r\n");
+    assert!(own.contains("MESSAGES 1"), "{own}");
+    let boss_files: Vec<_> = std::fs::read_dir(root.path().join("example.test/boss/Maildir/new"))
+        .unwrap()
+        .chain(std::fs::read_dir(root.path().join("example.test/boss/Maildir/cur")).unwrap())
+        .collect();
+    assert_eq!(boss_files.len(), 1);
+
+    let rights = reply(&mut session, &format!("a4 MYRIGHTS {inbox}\r\n"));
+    assert!(
+        rights.contains(&format!("* MYRIGHTS \"{inbox}\" lr\r\n")),
+        "{rights}"
+    );
+    let rights = reply(&mut session, "a5 MYRIGHTS INBOX\r\n");
+    assert!(
+        rights.contains("* MYRIGHTS \"INBOX\" lrswipkxtecda"),
+        "{rights}"
+    );
+    let acl = reply(&mut session, "a6 GETACL INBOX\r\n");
+    assert!(
+        acl.contains("* ACL \"INBOX\" \"ann\" lrswipkxtecda"),
+        "{acl}"
+    );
+    let list_rights = reply(&mut session, "a7 LISTRIGHTS INBOX bob\r\n");
+    assert!(
+        list_rights.contains("* LISTRIGHTS \"INBOX\" \"bob\" \"\""),
+        "{list_rights}"
+    );
+    assert!(reply(&mut session, "a8 MYRIGHTS Nope\r\n").contains("a8 NO [NONEXISTENT]"));
+
+    // LIST-EXTENDED with LIST-STATUS.
+    reply(&mut session, "w0 CREATE Work\r\n");
+    reply(&mut session, "w1 CREATE Work.Sub\r\n");
+    reply(&mut session, "w1b UNSUBSCRIBE Work\r\n");
+    reply(&mut session, "w2 SUBSCRIBE Work.Sub\r\n");
+    reply(&mut session, "w3 SUBSCRIBE Gone\r\n");
+    let extended = reply(
+        &mut session,
+        "w4 LIST (SUBSCRIBED RECURSIVEMATCH) \"\" (\"*\") RETURN (STATUS (MESSAGES))\r\n",
+    );
+    assert!(
+        extended.contains("(\\NonExistent \\Subscribed) \".\" \"Gone\""),
+        "{extended}"
+    );
+    assert!(
+        extended.contains("\"Work\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"),
+        "{extended}"
+    );
+    assert!(
+        extended.contains("\\Subscribed \\HasNoChildren) \".\" \"Work.Sub\""),
+        "{extended}"
+    );
+    assert!(
+        extended.contains("* STATUS \"Work.Sub\" (MESSAGES 0)"),
+        "{extended}"
+    );
+    assert!(!extended.contains("STATUS \"Gone\""), "{extended}");
+    let marked = reply(
+        &mut session,
+        "w5 LIST \"\" \"Work*\" RETURN (SUBSCRIBED)\r\n",
+    );
+    assert!(marked.contains("\\Subscribed"), "{marked}");
+    assert!(reply(&mut session, "w6 LIST (RECURSIVEMATCH) \"\" \"*\"\r\n").contains("w6 BAD"));
+    // The owner's private annotations stay private; quota is the owner's.
+    let mut owner = MaildirMailbox::open(
+        root.path().join("example.test/boss/Maildir"),
+        MaildirMailboxLimits::default(),
+    )
+    .unwrap();
+    owner
+        .set_metadata(
+            Some("INBOX"),
+            &[
+                ("/private/comment".into(), Some(b"mine".to_vec())),
+                ("/shared/comment".into(), Some(b"team".to_vec())),
+            ],
+        )
+        .unwrap();
+    let notes = reply(
+        &mut session,
+        &format!("g1 GETMETADATA {inbox} (/private/comment /shared/comment)\r\n"),
+    );
+    assert!(notes.contains("team") && !notes.contains("mine"), "{notes}");
+    let quota = reply(&mut session, &format!("q1 GETQUOTAROOT {inbox}\r\n"));
+    assert!(
+        quota.contains(&format!("* QUOTAROOT \"{inbox}\"\r\n")),
+        "{quota}"
+    );
+    // RFC 6154 with LIST-EXTENDED: role folders only (ann has none yet).
+    reply(&mut session, "w8 CREATE Sent\r\n");
+    let roles = reply(
+        &mut session,
+        "w7 LIST (SPECIAL-USE) \"\" \"*\" RETURN (SPECIAL-USE)\r\n",
+    );
+    assert!(
+        roles.contains("(\\Sent \\HasNoChildren) \".\" \"Sent\""),
+        "{roles}"
+    );
+    assert!(
+        !roles.contains("\"INBOX\"") && !roles.contains("Work"),
+        "{roles}"
+    );
+}
+
+#[test]
+fn quota_reports_the_operator_limits_and_status_sizes() {
+    let root = tempfile::tempdir().unwrap();
+    rmail::maildir_sink::install_store_quota(
+        root.path(),
+        std::sync::Arc::new(rmail::quota_report::QuotaConfig {
+            users: vec![("ann@example.test".into(), 10 * 1024 * 1024)],
+            domains: vec![("example.test".into(), 100 * 1024 * 1024)],
+            ..Default::default()
+        }),
+    );
+    let mut session = user_session(root.path());
+    let caps = reply(&mut session, "c1 CAPABILITY\r\n");
+    assert!(
+        caps.contains(" QUOTA QUOTA=RES-STORAGE") && !caps.contains("QUOTASET"),
+        "{caps}"
+    );
+    let message = format!("Subject: big\r\n\r\n{}\r\n", "x".repeat(4000));
+    let appended = reply(
+        &mut session,
+        &format!(
+            "p1 APPEND INBOX (\\Deleted) {{{}+}}\r\n{message}\r\n",
+            message.len()
+        ),
+    );
+    assert!(appended.contains("p1 OK"), "{appended}");
+    let roots = reply(&mut session, "q1 GETQUOTAROOT INBOX\r\n");
+    assert!(
+        roots.contains("* QUOTAROOT \"INBOX\" \"User quota\" \"Domain quota\"\r\n"),
+        "{roots}"
+    );
+    assert!(
+        roots.contains("* QUOTA \"User quota\" (STORAGE 4 10240)\r\n"),
+        "{roots}"
+    );
+    assert!(roots.contains("(STORAGE 4 102400)"), "{roots}");
+    let one = reply(&mut session, "q2 GETQUOTA \"Domain quota\"\r\n");
+    assert!(one.contains("* QUOTA \"Domain quota\""), "{one}");
+    assert!(reply(&mut session, "q3 GETQUOTA nope\r\n").contains("q3 NO"));
+    let set = reply(&mut session, "q4 SETQUOTA \"User quota\" (STORAGE 1)\r\n");
+    assert!(set.contains("q4 NO [NOPERM]"), "{set}");
+    assert!(reply(&mut session, "q5 GETQUOTAROOT\r\n").contains("q5 BAD"));
+    let status = reply(
+        &mut session,
+        "s1 STATUS INBOX (MESSAGES SIZE DELETED DELETED-STORAGE)\r\n",
+    );
+    assert!(
+        status.contains(&format!(
+            "MESSAGES 1 SIZE {} DELETED 1 DELETED-STORAGE 4",
+            message.len()
+        )),
+        "{status}"
+    );
 }

@@ -116,15 +116,6 @@ async fn serve() -> Result<(), String> {
             );
         }
     }
-    if let Some(settings) = rmail::dovecot_performance::LiveSettings::from_env()
-        .map_err(|_| "invalid Dovecot high-performance configuration".to_string())?
-    {
-        rmail::dovecot_performance::apply(
-            &settings,
-            &mut rmail::dovecot_performance::ProcessReloadRunner,
-        )
-        .map_err(|_| "cannot apply the Dovecot high-performance configuration".to_string())?;
-    }
     // User writes (IMAP APPEND/COPY, Sent/Drafts copies) obey the delivery quotas.
     if let Some(dir) = std::env::var_os("QUOTA_STORE_DIR") {
         let config = rmail::quota_store::QuotaStore::open(std::path::PathBuf::from(dir))
@@ -145,12 +136,9 @@ async fn serve() -> Result<(), String> {
         smtp_bind: config.smtp_bind,
         imap_bind: config.imap_bind,
         imaps_bind: config.imaps_bind,
-        pop3_bind: config.pop3_bind,
-        pop3s_bind: config.pop3s_bind,
         sieve_bind: config.sieve_bind,
         smtp_enabled: config.smtp_bind.is_some(),
         imap_enabled: config.imap_bind.is_some() || config.imaps_bind.is_some(),
-        pop3_enabled: config.pop3_bind.is_some() || config.pop3s_bind.is_some(),
         sieve_enabled: config.sieve_bind.is_some(),
         disable_clamav: config.rmail.disable_clamav,
         disable_rspamd: config.rmail.disable_rspamd,
@@ -164,6 +152,17 @@ async fn serve() -> Result<(), String> {
         .acquire_timeout(Duration::from_secs(2))
         .connect_lazy(&config.database_url)
         .map_err(|_| "invalid PostgreSQL connection configuration")?;
+    // Background loops over the shared spools run in one instance at a time.
+    let instance_lock = |key| {
+        config
+            .database_url
+            .parse::<PgConnectOptions>()
+            .map(|options| {
+                let key = rmail::instance_lock::spool_key(key, std::path::Path::new(&data_root));
+                rmail::instance_lock::InstanceLock::new(options, key)
+            })
+            .map_err(|_| "invalid PostgreSQL connection configuration")
+    };
     let mut dovecot_pool: Option<sqlx::PgPool> = None;
     let passdb = match &config.dovecot_database_url {
         Some(url) => {
@@ -186,13 +185,11 @@ async fn serve() -> Result<(), String> {
             Some(auth)
         }
         None => {
-            let mail_logins = ["IMAP_BIND", "IMAPS_BIND", "POP3_BIND", "POP3S_BIND"]
+            let mail_logins = ["IMAP_BIND", "IMAPS_BIND"]
                 .iter()
                 .any(|key| std::env::var_os(key).is_some());
             if mail_logins {
-                eprintln!(
-                    "rmail: DOVECOT_DATABASE_URL is not set; IMAP and POP3 logins will be refused"
-                );
+                eprintln!("rmail: DOVECOT_DATABASE_URL is not set; IMAP logins will be refused");
             }
             None
         }
@@ -390,24 +387,6 @@ async fn serve() -> Result<(), String> {
         } else {
             None
         };
-        let pop3_listener = if let Some(address) = config.pop3_bind {
-            Some(
-                tokio::net::TcpListener::bind(address)
-                    .await
-                    .map_err(|_| "cannot bind POP3 listener")?,
-            )
-        } else {
-            None
-        };
-        let pop3s_listener = if let Some(address) = config.pop3s_bind {
-            Some(
-                tokio::net::TcpListener::bind(address)
-                    .await
-                    .map_err(|_| "cannot bind POP3S listener")?,
-            )
-        } else {
-            None
-        };
         let sieve_listener = if let Some(address) = config.sieve_bind {
             Some(
                 tokio::net::TcpListener::bind(address)
@@ -441,6 +420,9 @@ async fn serve() -> Result<(), String> {
         let (stop, _) = tokio::sync::watch::channel(false);
         let (published, certificates) = tokio::sync::watch::channel(initial.server_config.clone());
         let mut services = tokio::task::JoinSet::new();
+        // IMAP/ManageSieve bans hold on every instance of this database.
+        login_audit.share(pool.clone());
+        tokio::spawn(login_audit.clone().sync_loop(stop.subscribe()));
         services.spawn(
             connection_checks
                 .clone()
@@ -490,13 +472,24 @@ async fn serve() -> Result<(), String> {
         );
         services.spawn(trace_writer.run(stop.subscribe()));
         // Sealed secrets (relay passwords, admin TOTP) need a readable key file.
+        // Without one they sit in the database and its backups as plaintext,
+        // so starting without it takes an explicit opt-out (labs and tests).
         if !rmail::secret_box::configured()
             .map_err(|error| format!("RMAIL_SECRET_KEY_FILE is unusable: {error}"))?
         {
-            eprintln!(
-                "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds and relay \
-                 passwords are stored in the database (and its backups) as plaintext"
-            );
+            match std::env::var("RMAIL_ALLOW_PLAINTEXT_SECRETS").as_deref() {
+                Ok("true") => eprintln!(
+                    "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds and relay \
+                     passwords are stored in the database (and its backups) as plaintext"
+                ),
+                Err(_) | Ok("") | Ok("false") => {
+                    return Err("RMAIL_SECRET_KEY_FILE is required (create the key with \
+                         `openssl rand -base64 32`); RMAIL_ALLOW_PLAINTEXT_SECRETS=true starts \
+                         without it, for labs and tests only"
+                        .into());
+                }
+                Ok(_) => return Err("RMAIL_ALLOW_PLAINTEXT_SECRETS must be true or false".into()),
+            }
         }
         // rspamd is the only SPF/DKIM/DMARC checker on the MX path.
         if std::env::var_os("RSPAMD_HOST").is_none_or(|host| host.is_empty()) {
@@ -552,8 +545,10 @@ async fn serve() -> Result<(), String> {
         let mut router = rmail::http_router(pool.clone(), http_settings.clone())
             .merge(rmail::org_settings::public_router(pool.clone()))
             .merge(rmail::admin_ops::public_router(maintenance.clone()));
-        // One failure budget for SMTP AUTH, IMAP, POP3, ManageSieve and the quarantine sign-in.
+        // One failure budget for SMTP AUTH, IMAP, ManageSieve and the quarantine sign-in.
         let auth_throttle = rmail::submit::default_throttle();
+        // Counted in the database too, so the limits hold across instances.
+        auth_throttle.share(pool.clone(), "mail");
         // End-user quarantine page API (mailbox sign-in), rate-limited per client IP.
         let user_guard = std::sync::Arc::new(
             rmail::http_guard::GuardState::new(
@@ -629,7 +624,9 @@ async fn serve() -> Result<(), String> {
                 stop.subscribe(),
             )
             .with_dav_root(layout.root.join("dav"))
-            .with_learner(spam_learner.clone()),
+            .with_learner(spam_learner.clone())
+            .with_sieve(sieve_library.clone())
+            .with_pool(pool.clone()),
         );
         // DAV and ActiveSync take Basic credentials on every request: rate-limit
         // them per client IP, and the guard's client address feeds the
@@ -679,7 +676,8 @@ async fn serve() -> Result<(), String> {
         let device_setup = std::sync::Arc::new(
             rmail::device_setup::DeviceSetup::new(http_settings.clone(), &device_origin)
                 .with_sessions(users.clone())
-                .with_pool(pool.clone()),
+                .with_pool(pool.clone())
+                .with_signing(config.tls.clone()),
         );
         let mut user_router = users
             .clone()
@@ -695,6 +693,39 @@ async fn serve() -> Result<(), String> {
                 ))
                 .router(),
             );
+        }
+        // JMAP (RFC 8620/8621) for the own mailbox: Basic or the webmail session.
+        let jmap_enabled = match std::env::var("JMAP_ENABLED").as_deref() {
+            Err(_) | Ok("") | Ok("false") => false,
+            Ok("true") => true,
+            Ok(_) => return Err("JMAP_ENABLED must be true or false".into()),
+        };
+        if jmap_enabled {
+            // VAPID contact of push POSTs: JMAP_PUSH_CONTACT, else the postmaster.
+            // Only an explicit, invalid JMAP_PUSH_CONTACT stops startup; an
+            // unusable postmaster falls back to postmaster@ the web origin.
+            let jmap = rmail::jmap::JmapState::new(webmail.clone(), &device_origin);
+            let jmap = match std::env::var("JMAP_PUSH_CONTACT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+            {
+                Some(contact) => jmap
+                    .with_push_contact(&contact)
+                    .map_err(|error| format!("JMAP_PUSH_CONTACT: {error}"))?,
+                None => {
+                    let postmaster = rmail::mx::postmaster_address(
+                        |key| std::env::var(key).ok(),
+                        &config.mail_hostname,
+                    );
+                    let fallback = rmail::jmap::JmapState::new(webmail.clone(), &device_origin);
+                    jmap.with_push_contact(&format!("mailto:{postmaster}"))
+                        .unwrap_or(fallback)
+                }
+            };
+            let jmap = std::sync::Arc::new(jmap);
+            // PushSubscription StateChanges (with a database only).
+            jmap.spawn_push();
+            user_router = user_router.merge(jmap.router());
         }
         // Sessions of disabled, deleted or re-keyed mailboxes end within a minute.
         let user_router = users.clone().with_session_check(user_router);
@@ -792,6 +823,8 @@ async fn serve() -> Result<(), String> {
         });
         // Alerting, told below whether a queue worker delivers its mail.
         let alerting_state: Option<std::sync::Arc<rmail::alerting::AlertState>>;
+        // "Test setup", told below which submission services send its test mail.
+        let setup_test: std::sync::Arc<rmail::setup_test::SetupTestState>;
         // Session login for dedicated admin accounts (`rmail admin add`) is
         // always available; ADMIN_API_TOKEN stays an optional machine credential.
         {
@@ -818,6 +851,7 @@ async fn serve() -> Result<(), String> {
                 })
                 .map_err(|_| "invalid admin session configuration")?,
             );
+            store.share_failures(pool.clone());
             let admin_lookup: std::sync::Arc<dyn rmail::admin_session::AdminUserLookup> =
                 std::sync::Arc::new(rmail::admin_users::PgAdminUsers::new(pool.clone()));
             services.spawn(rmail::admin_session::revalidate_periodically(
@@ -911,6 +945,15 @@ async fn serve() -> Result<(), String> {
                 .map(|manager| manager.clone().admin_router(authorizer.clone()));
             let dkim_authorizer = authorizer.clone();
             let gate_authorizer = authorizer.clone();
+            let security = std::sync::Arc::new(rmail::admin_security::SecurityState::new(
+                pool.clone(),
+                gate_authorizer.clone(),
+                security_sessions,
+                security_lookup,
+                admin_allowlist.clone(),
+                login_audit.clone(),
+                auth_throttle.clone(),
+            ));
             // DNS health / wizard plus blocklist monitoring of the server IPs.
             let dns_health = rmail::dns_health::DnsHealthState::from_lookup(
                 |key| std::env::var(key).ok(),
@@ -958,6 +1001,7 @@ async fn serve() -> Result<(), String> {
                         mail_rules: mail_rules.clone(),
                         sender_lists: sender_lists.clone(),
                         sieve: sieve_library.clone(),
+                        security: security.clone(),
                     }),
                     dnsbl,
                 }),
@@ -1068,7 +1112,15 @@ async fn serve() -> Result<(), String> {
                 )
                 .router(),
             );
-            let admin_router = admin_router.merge(dns_health.router());
+            setup_test = std::sync::Arc::new(rmail::setup_test::SetupTestState::new(
+                dns_health.clone(),
+                gate_authorizer.clone(),
+                http_settings.certificate_file.clone(),
+                Some(pool.clone()),
+            ));
+            let admin_router = admin_router
+                .merge(dns_health.router())
+                .merge(setup_test.clone().router());
             // Alerting: rule checks every minute; alert mail goes through the
             // queue spool and leaves on the next queue poll.
             let alert_mailer: std::sync::Arc<
@@ -1184,19 +1236,9 @@ async fn serve() -> Result<(), String> {
                 ))
                 .router(),
             );
-            let security = std::sync::Arc::new(rmail::admin_security::SecurityState::new(
-                pool.clone(),
-                gate_authorizer.clone(),
-                security_sessions,
-                security_lookup,
-                admin_allowlist.clone(),
-                login_audit.clone(),
-                auth_throttle.clone(),
-            ));
-            tokio::spawn({
-                let security = security.clone();
-                async move { security.load().await }
-            });
+            // Applied at startup, then re-read: other instances change it too.
+            // Detached: the startup load waits for the database, not for shutdown.
+            tokio::spawn(security.clone().refresh_loop(stop.subscribe()));
             let admin_router = admin_router.merge(security.router());
             let admin_router = rmail::admin_api::with_auth_scoped(
                 admin_router,
@@ -1243,6 +1285,7 @@ async fn serve() -> Result<(), String> {
                 certificates.clone(),
                 spam_learner.clone(),
                 Some(auth_throttle.clone()),
+                Some(pool.clone()),
                 stop.subscribe(),
             ));
         }
@@ -1260,38 +1303,7 @@ async fn serve() -> Result<(), String> {
                 certificates.clone(),
                 spam_learner.clone(),
                 Some(auth_throttle.clone()),
-                stop.subscribe(),
-            ));
-        }
-        if let Some(listener) = pop3_listener {
-            services.spawn(rmail::pop3::serve(
-                listener,
-                false,
-                config.auth_require_tls,
-                passdb.clone(),
-                Some(layout.mail.clone()),
-                Some(login_audit.clone()),
-                home_lookup.clone(),
-                Some(dovecot_stats.clone()),
-                Some(connections.clone()),
-                certificates.clone(),
-                Some(auth_throttle.clone()),
-                stop.subscribe(),
-            ));
-        }
-        if let Some(listener) = pop3s_listener {
-            services.spawn(rmail::pop3::serve(
-                listener,
-                true,
-                config.auth_require_tls,
-                passdb.clone(),
-                Some(layout.mail.clone()),
-                Some(login_audit.clone()),
-                home_lookup.clone(),
-                Some(dovecot_stats.clone()),
-                Some(connections.clone()),
-                certificates.clone(),
-                Some(auth_throttle.clone()),
+                Some(pool.clone()),
                 stop.subscribe(),
             ));
         }
@@ -1304,7 +1316,7 @@ async fn serve() -> Result<(), String> {
                 Some(dovecot_stats.clone()),
                 passdb.clone(),
                 sieve_library.clone(),
-                // Same per-IP blocking as IMAP/POP3, same account throttle as SMTP AUTH.
+                // Same per-IP blocking as IMAP, same account throttle as SMTP AUTH.
                 Some(login_audit.clone()),
                 Some(auth_throttle.clone()),
             ));
@@ -1512,6 +1524,7 @@ async fn serve() -> Result<(), String> {
                         mx_filter.clone(),
                         store.clone(),
                         Some(quarantine_store.clone()),
+                        Some(instance_lock(rmail::instance_lock::SCAN_RETRY)?),
                         stop.subscribe(),
                     ));
                     Some(store)
@@ -1630,6 +1643,7 @@ async fn serve() -> Result<(), String> {
                 webmail.enable_sending(submit.clone());
                 activesync.enable_sending(submit.clone());
                 dav.enable_sending(submit.clone());
+                setup_test.enable_sending(submit.clone());
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);
                     session.auth_requires_tls = config.auth_require_tls;
@@ -1663,6 +1677,7 @@ async fn serve() -> Result<(), String> {
                 service
                     .with_stats(stats_recorder.clone())
                     .with_trace(Some(tracer.clone()))
+                    .with_instance_lock(instance_lock(rmail::instance_lock::QUEUE_WORKER)?)
                     .serve(stop.subscribe()),
             );
         }
@@ -1761,6 +1776,7 @@ struct ComponentReloads {
     mail_rules: std::sync::Arc<rmail::mail_rules::MailRules>,
     sender_lists: std::sync::Arc<rmail::sender_lists::SenderLists>,
     sieve: Option<std::sync::Arc<rmail::sieve_store::SieveLibrary>>,
+    security: std::sync::Arc<rmail::admin_security::SecurityState>,
 }
 
 /// rmail-internal components an admin can reload. The DNS resolver and the
@@ -1785,6 +1801,7 @@ fn component_reloads(parts: ComponentReloads) -> Vec<rmail::admin_ops::Reload> {
                 parts.spam_settings.invalidate();
                 parts.mail_rules.invalidate();
                 parts.sender_lists.invalidate();
+                parts.security.reload().await?;
                 Ok("Settings reloaded from the database.".to_owned())
             })
         }),
@@ -1838,7 +1855,7 @@ async fn healthcheck(target: Option<&str>) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, pop3, pop3s, sieve, clamav, rspamd, redis, cron, p0f"
+            "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, sieve, clamav, rspamd, redis, cron, p0f"
         )),
     }
 }
@@ -2126,8 +2143,6 @@ const PORT_CHECKS: &[PortCheck] = &[
     ),
     ("imap", &["IMAP_BIND"], "127.0.0.1:143", Some(b"* OK")),
     ("imaps", &["IMAPS_BIND"], "127.0.0.1:993", None),
-    ("pop3", &["POP3_BIND"], "127.0.0.1:110", Some(b"+OK")),
-    ("pop3s", &["POP3S_BIND"], "127.0.0.1:995", None),
     (
         "sieve",
         &["SIEVE_BIND", "MANAGESIEVE_BIND"],

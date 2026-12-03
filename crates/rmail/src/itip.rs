@@ -678,7 +678,7 @@ fn master_text(ics: &str) -> String {
 }
 
 /// Unescaped VEVENT value for display.
-fn shown(ics: &str, key: &str) -> String {
+pub(crate) fn shown(ics: &str, key: &str) -> String {
     crate::pim::lines(&master_text(ics))
         .into_iter()
         .find(|(name, _, _)| name == key)
@@ -688,7 +688,7 @@ fn shown(ics: &str, key: &str) -> String {
 
 /// DTSTART for people: `2026-11-19 10:00 UTC`, `2026-11-19 10:00 (Europe/Vienna)`
 /// or `2026-11-19` for a whole day; anything else as written.
-fn when(ics: &str) -> String {
+pub(crate) fn when(ics: &str) -> String {
     let Some((_, params, value)) = crate::pim::lines(&master_text(ics))
         .into_iter()
         .find(|(name, _, _)| name == "DTSTART")
@@ -1249,7 +1249,7 @@ fn count_before(
 /// starting `start`: the same time of day, and for a simple weekly /
 /// monthly / yearly rule the same weekday (or one of BYDAY) / day / date.
 /// Other BY* rules are not expanded.
-fn fits_rule(rule: &str, start: &str, rid: &str) -> bool {
+pub(crate) fn fits_rule(rule: &str, start: &str, rid: &str) -> bool {
     let value = |key: &str| {
         rule.split(';').find_map(|p| {
             let (k, v) = p.split_once('=')?;

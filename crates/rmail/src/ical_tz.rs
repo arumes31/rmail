@@ -161,6 +161,17 @@ pub fn local_value(at: Timestamp, tzid: Option<&str>) -> Option<String> {
     Some(at.to_zoned(tz).strftime(LOCAL).to_string())
 }
 
+/// A local DATE-TIME (`20261102T090000`) in `tz` as an instant.
+pub fn instant_in(value: &str, tz: &TimeZone) -> Option<Timestamp> {
+    let civil = DateTime::strptime(LOCAL, value.trim()).ok()?;
+    civil.to_zoned(tz.clone()).ok().map(|z| z.timestamp())
+}
+
+/// `at` as a local DATE-TIME (`20261102T090000`) in `tz`.
+pub fn local_in(at: Timestamp, tz: &TimeZone) -> String {
+    at.to_zoned(tz.clone()).strftime(LOCAL).to_string()
+}
+
 /// A local value `20261102T090000` moved by `seconds`.
 pub fn shift_local(value: &str, seconds: i64) -> Option<String> {
     let civil = DateTime::strptime(LOCAL, value.trim()).ok()?;
@@ -292,9 +303,286 @@ pub fn vtimezone(name: &str, at: Timestamp) -> Option<String> {
     ))
 }
 
+/// The zone a calendar's TZID names: a tz database (or Windows) name, else
+/// the calendar's own VTIMEZONE with that TZID, read as a yearly rule.
+/// shortcut: a VTIMEZONE whose newest STANDARD/DAYLIGHT rules are not
+/// BYMONTH + nth/last BYDAY gives None (times then read as UTC).
+pub fn file_zone(text: &str, tzid: &str) -> Option<TimeZone> {
+    if let Some(tz) = zone(tzid) {
+        return Some(tz);
+    }
+    // (DAYLIGHT?, DTSTART, TZOFFSETTO, RRULE) of each observance.
+    let mut observances: Vec<(bool, String, String, String)> = Vec::new();
+    let (mut inside, mut current) = (false, None);
+    for line in text.lines().map(str::trim_end) {
+        let (head, value) = line.split_once(':').unwrap_or((line, ""));
+        let name = head.split(';').next().unwrap_or("").to_ascii_uppercase();
+        match (name.as_str(), value.to_ascii_uppercase().as_str()) {
+            ("BEGIN", "VTIMEZONE") => inside = false,
+            ("TZID", _) if current.is_none() => inside = value.trim() == tzid,
+            ("END", "VTIMEZONE") if inside => break,
+            ("BEGIN", kind @ ("STANDARD" | "DAYLIGHT")) if inside => {
+                current = Some((
+                    kind == "DAYLIGHT",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ));
+            }
+            ("END", "STANDARD" | "DAYLIGHT") => observances.extend(current.take()),
+            ("DTSTART", _) => current
+                .iter_mut()
+                .for_each(|c| c.1 = value.trim().to_owned()),
+            ("TZOFFSETTO", _) => current
+                .iter_mut()
+                .for_each(|c| c.2 = value.trim().to_owned()),
+            ("RRULE", _) => current
+                .iter_mut()
+                .for_each(|c| c.3 = value.to_ascii_uppercase()),
+            _ => {}
+        }
+    }
+    let newest = |daylight: bool| {
+        observances
+            .iter()
+            .filter(|o| o.0 == daylight)
+            .max_by(|a, b| a.1.cmp(&b.1))
+    };
+    let offset = |value: &str| {
+        let (sign, digits) = match value.split_at_checked(1)? {
+            ("-", rest) => (-1, rest),
+            ("+", rest) => (1, rest),
+            _ => return None,
+        };
+        let num = |r: std::ops::Range<usize>| digits.get(r)?.parse::<i32>().ok();
+        let seconds = num(0..2)? * 3600 + num(2..4)? * 60 + num(4..6).unwrap_or(0);
+        Some(sign * seconds)
+    };
+    let standard = newest(false)?;
+    let std_offset = offset(&standard.2)?;
+    let Some(daylight) = newest(true).filter(|_| !standard.3.is_empty()) else {
+        return Offset::from_seconds(std_offset).ok().map(TimeZone::fixed);
+    };
+    // POSIX `Mm.w.d/time`: the change's month, week (5 = last), weekday, wall time.
+    let posix_rule = |(_, start, _, rule): &(bool, String, String, String)| {
+        let part = |key: &str| {
+            rule.split(';').find_map(|p| {
+                p.split_once('=')
+                    .filter(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_owned())
+            })
+        };
+        let month: u8 = part("BYMONTH")?.parse().ok()?;
+        let by_day = part("BYDAY")?;
+        let (nth, day) = by_day.split_at_checked(by_day.len().checked_sub(2)?)?;
+        let week = match nth.trim_start_matches('+') {
+            "-1" => 5,
+            n => n.parse::<u8>().ok().filter(|n| (1..=4).contains(n))?,
+        };
+        let day = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"]
+            .iter()
+            .position(|d| *d == day)?;
+        let time = start.get(9..15)?;
+        Some(format!(
+            "M{month}.{week}.{day}/{}:{}:{}",
+            &time[..2],
+            &time[2..4],
+            &time[4..]
+        ))
+    };
+    let posix_offset = |seconds: i32| {
+        let s = -seconds;
+        let sign = if s < 0 { "-" } else { "" };
+        let s = s.abs();
+        format!("{sign}{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    };
+    let posix = format!(
+        "STD{}DST{},{},{}",
+        posix_offset(std_offset),
+        posix_offset(offset(&daylight.2)?),
+        posix_rule(daylight)?,
+        posix_rule(standard)?
+    );
+    TimeZone::posix(&posix).ok()
+}
+
+/// Byte ranges of a TIME_ZONE_INFORMATION's names (StandardName, DaylightName).
+const NAMES: [std::ops::Range<usize>; 2] = [4..68, 88..152];
+
+/// The ActiveSync TimeZone (TIME_ZONE_INFORMATION, MS-ASDTYPE 2.6.4) of
+/// `tz` with the rules in force in the year from `at`: the bias, and the
+/// yearly standard/daylight changes when there are two of them.
+pub fn eas_timezone(tz: &TimeZone, at: Timestamp) -> [u8; 172] {
+    let mut out = [0u8; 172];
+    let year = SignedDuration::from_hours(24 * 366);
+    let changes: Vec<_> = tz
+        .following(at)
+        .take_while(|t| at.checked_add(year).is_ok_and(|end| t.timestamp() < end))
+        .take(2)
+        .collect();
+    let minutes = |offset: Offset| offset.seconds() / 60;
+    let mut bias = -minutes(tz.to_offset(at));
+    if let [a, b] = &changes[..]
+        && a.dst().is_dst() != b.dst().is_dst()
+    {
+        let (daylight, standard) = if a.dst().is_dst() { (a, b) } else { (b, a) };
+        bias = -minutes(standard.offset());
+        let dst_bias = -(minutes(daylight.offset()) - minutes(standard.offset()));
+        out[168..172].copy_from_slice(&dst_bias.to_le_bytes());
+        for (change, at) in [(standard, 68), (daylight, 152)] {
+            let before = tz.to_offset(change.timestamp() - SignedDuration::from_secs(1));
+            let (month, nth, day, time) = rule(before.to_datetime(change.timestamp()));
+            let week = if nth < 0 { 5 } else { nth };
+            let fields = [
+                0,
+                i16::from(month),
+                i16::from(day.to_sunday_zero_offset()),
+                i16::from(week),
+                i16::from(time.hour()),
+                i16::from(time.minute()),
+                i16::from(time.second()),
+                0,
+            ];
+            for (i, field) in fields.iter().enumerate() {
+                out[at + 2 * i..at + 2 * i + 2].copy_from_slice(&field.to_le_bytes());
+            }
+        }
+    }
+    out[..4].copy_from_slice(&bias.to_le_bytes());
+    // The Windows name where there is one (Outlook shows it), else the IANA one.
+    let iana = tz.iana_name().unwrap_or("");
+    let name = WINDOWS
+        .iter()
+        .find(|(_, i)| *i == iana)
+        .map_or(iana, |(windows, _)| windows);
+    let units: Vec<u16> = name.encode_utf16().take(31).collect();
+    for range in NAMES {
+        for (i, unit) in units.iter().enumerate() {
+            out[range.start + 2 * i..range.start + 2 * i + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// The IANA zone of a phone's ActiveSync TimeZone around `at`: by its
+/// StandardName, else the zone in common use with the same bias and rules,
+/// else a whole-hour fixed offset. None for UTC and unknown rules.
+pub fn zone_of_eas(blob: &[u8], at: Timestamp) -> Option<String> {
+    if blob.len() != 172 {
+        return None;
+    }
+    let units: Vec<u16> = blob[NAMES[0].clone()]
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|u| *u != 0)
+        .collect();
+    let name = String::from_utf16_lossy(&units);
+    // The name counts when the blob agrees on bias and on having DST
+    // (tzdb also has fixed-offset names such as `EST`).
+    let agrees = |tz: &TimeZone| {
+        let own = eas_timezone(tz, at);
+        own[..4] == blob[..4] && (own[154] == 0) == (blob[154] == 0)
+    };
+    if let Some(iana) = zone(name.trim())
+        .filter(agrees)
+        .and_then(|tz| tz.iana_name().map(str::to_owned))
+    {
+        return Some(iana).filter(|z| z != "Etc/UTC" && z != "UTC");
+    }
+    // Bias, dates (their wYear left out) and biases: the rules without names.
+    let rules = |b: &[u8]| {
+        let mut r = b.to_vec();
+        for range in [NAMES[0].clone(), NAMES[1].clone(), 68..70, 152..154] {
+            r[range].fill(0);
+        }
+        r
+    };
+    let wanted = rules(blob);
+    if wanted.iter().all(|b| *b == 0) {
+        return None;
+    }
+    if let Some((_, iana)) = WINDOWS.iter().find(|(_, iana)| {
+        TimeZone::get(iana).is_ok_and(|tz| rules(&eas_timezone(&tz, at)) == wanted)
+    }) {
+        return Some((*iana).to_owned());
+    }
+    let bias = i32::from_le_bytes(blob[..4].try_into().ok()?);
+    let no_dst = blob[154..156] == [0, 0];
+    (no_dst && bias % 60 == 0 && bias != 0).then(|| format!("Etc/GMT{:+}", bias / 60))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eas_timezones_both_ways() {
+        let winter = instant("20261102T090000Z", None).unwrap();
+        let vienna = eas_timezone(&zone("Europe/Vienna").unwrap(), winter);
+        assert_eq!(i32::from_le_bytes(vienna[..4].try_into().unwrap()), -60);
+        assert_eq!(i32::from_le_bytes(vienna[168..].try_into().unwrap()), -60);
+        // Last Sunday of October at 03:00, of March at 02:00.
+        assert_eq!(&vienna[70..80], &[10, 0, 0, 0, 5, 0, 3, 0, 0, 0]);
+        assert_eq!(&vienna[154..164], &[3, 0, 0, 0, 5, 0, 2, 0, 0, 0]);
+        assert_eq!(
+            zone_of_eas(&vienna, winter).as_deref(),
+            Some("Europe/Vienna")
+        );
+        // Without the name: found by its rules (the first such zone).
+        let mut bare = vienna;
+        bare[4..68].fill(0);
+        bare[88..152].fill(0);
+        assert_eq!(zone_of_eas(&bare, winter).as_deref(), Some("Europe/Berlin"));
+        let la = eas_timezone(&zone("America/Los_Angeles").unwrap(), winter);
+        assert_eq!(i32::from_le_bytes(la[..4].try_into().unwrap()), 480);
+        assert_eq!(
+            zone_of_eas(&la, winter).as_deref(),
+            Some("America/Los_Angeles")
+        );
+        // A name the rules contradict (fixed-offset `EST`) is not taken.
+        let mut misnamed = la;
+        misnamed[4..68].fill(0);
+        for (i, unit) in "EST".encode_utf16().enumerate() {
+            misnamed[4 + 2 * i..6 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            zone_of_eas(&misnamed, winter).as_deref(),
+            Some("America/Los_Angeles")
+        );
+        let tokyo = eas_timezone(&zone("Asia/Tokyo").unwrap(), winter);
+        assert_eq!(i32::from_le_bytes(tokyo[..4].try_into().unwrap()), -540);
+        assert!(tokyo[68..88].iter().all(|b| *b == 0));
+        assert_eq!(zone_of_eas(&[0; 172], winter), None);
+        assert_eq!(zone_of_eas(&[0; 10], winter), None);
+        let mut fixed = [0u8; 172];
+        fixed[..4].copy_from_slice(&120i32.to_le_bytes());
+        assert_eq!(zone_of_eas(&fixed, winter).as_deref(), Some("Etc/GMT+2"));
+    }
+
+    #[test]
+    fn zones_from_vtimezone_blocks() {
+        let at = instant("20261102T090000Z", None).unwrap();
+        let block = vtimezone("Europe/Vienna", at)
+            .unwrap()
+            .replace("TZID:Europe/Vienna", "TZID:Custom Zone");
+        let text = format!("BEGIN:VCALENDAR\r\n{block}END:VCALENDAR\r\n");
+        let tz = file_zone(&text, "Custom Zone").unwrap();
+        let summer = DateTime::constant(2026, 7, 2, 9, 0, 0, 0)
+            .to_zoned(tz.clone())
+            .unwrap();
+        assert_eq!(utc_value(summer.timestamp()), "20260702T070000Z");
+        let winter = DateTime::constant(2026, 11, 2, 9, 0, 0, 0)
+            .to_zoned(tz)
+            .unwrap();
+        assert_eq!(utc_value(winter.timestamp()), "20261102T080000Z");
+        let tokyo = vtimezone("Asia/Tokyo", at)
+            .unwrap()
+            .replace("TZID:Asia/Tokyo", "TZID:Japan Time");
+        let tz = file_zone(&tokyo, "Japan Time").unwrap();
+        assert_eq!(tz.to_offset(at).seconds(), 9 * 3600);
+        assert!(file_zone(&text, "Other Zone").is_none());
+        assert!(file_zone("", "Europe/Vienna").is_some());
+    }
 
     #[test]
     fn instants_in_zones() {

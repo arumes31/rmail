@@ -358,32 +358,46 @@ fn quote(value: &str) -> String {
 
 /// Addresses a migration may not reach unless private targets are allowed:
 /// loopback, RFC 1918, link-local, CGNAT, ULA, unspecified, multicast,
-/// broadcast and `0.0.0.0/8` (IPv4-mapped IPv6 is judged as IPv4).
+/// broadcast, `0.0.0.0/8`, benchmarking `198.18.0.0/15` and reserved
+/// `240.0.0.0/4`. IPv6 forms that carry an IPv4 address (mapped, compatible,
+/// NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) are judged by that address; the
+/// local-use NAT64 prefix `64:ff9b:1::/48` is refused whole (where its IPv4
+/// sits depends on the operator's prefix length, RFC 6052).
 fn forbidden_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    let v4 = |v4: std::net::Ipv4Addr| {
+    use std::net::{IpAddr, Ipv4Addr};
+    let v4 = |v4: Ipv4Addr| {
         let [a, b, ..] = v4.octets();
         v4.is_loopback()
             || v4.is_private()
             || v4.is_link_local()
             || v4.is_unspecified()
             || v4.is_multicast()
-            || v4.is_broadcast()
             || a == 0
+            || a >= 240 // reserved, broadcast included
             || (a == 100 && (b & 0xc0) == 64)
+            || (a == 198 && (b & 0xfe) == 18)
     };
     match ip {
         IpAddr::V4(ip) => v4(ip),
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-            Some(mapped) => v4(mapped),
-            None => {
-                ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip.is_multicast()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local()
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            let embedded =
+                |high: u16, low: u16| v4(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)));
+            if ip.is_loopback() || ip.is_unspecified() {
+                true
+            } else if let Some(mapped) = ip.to_ipv4() {
+                // `::ffff:a.b.c.d` and the deprecated `::a.b.c.d`.
+                v4(mapped)
+            } else if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                embedded(s[6], s[7])
+            } else if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1 {
+                true
+            } else if s[0] == 0x2002 {
+                embedded(s[1], s[2])
+            } else {
+                ip.is_multicast() || ip.is_unique_local() || ip.is_unicast_link_local()
             }
-        },
+        }
     }
 }
 
@@ -991,10 +1005,31 @@ mod tests {
             "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
+            "0.1.2.3",
+            "198.18.0.1",
+            "198.19.255.255",
+            "240.0.0.1",
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::808:808",
+            "2002:7f00:1::1",
+            "2002:c0a8:101::",
         ] {
             assert!(forbidden_ip(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["93.184.216.34", "100.128.0.1", "8.8.8.8", "2001:db8::1"] {
+        for ip in [
+            "93.184.216.34",
+            "100.128.0.1",
+            "8.8.8.8",
+            "2001:db8::1",
+            "198.20.0.1",
+            "198.17.255.255",
+            "64:ff9b::808:808",
+            "2002:808:808::1",
+            "::ffff:8.8.8.8",
+        ] {
             assert!(!forbidden_ip(ip.parse().unwrap()), "{ip}");
         }
     }

@@ -83,7 +83,7 @@
     }
   }
 
-  async function api(path, method = "GET", body) {
+  async function api(path, method = "GET", body, signal, retried = false) {
     const headers = { Accept: "application/json" };
     if (session.token) headers.Authorization = `Bearer ${session.token}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -95,11 +95,18 @@
         body: body === undefined ? undefined : JSON.stringify(body),
         credentials: "same-origin",
         cache: "no-store",
+        signal,
       });
     } catch {
       throw new ApiError(0, "The server could not be reached.", false);
     }
     const data = await response.json().catch(() => null);
+    // Destructive requests need the password proven in the last 5 minutes:
+    // ask once, then send the request again.
+    if (response.status === 403 && data && data.error === "reauth_required" && !retried) {
+      if (await reauthDialog()) return api(path, method, body, signal, true);
+      throw new ApiError(403, t("Not done: confirming with your password was cancelled."), false);
+    }
     if (!response.ok) {
       const message = data && typeof data.error === "string" ? data.error : `HTTP ${response.status}`;
       const failure = new ApiError(response.status, message, response.status === 404 && !(data && data.error));
@@ -107,6 +114,40 @@
       throw failure;
     }
     return data;
+  }
+
+  // Step-up: resolves true once password (and code) are accepted, false on cancel.
+  function reauthDialog() {
+    return new Promise((resolve) => {
+      const wrapper = node("div", "adm-form adm-form--dialog");
+      wrapper.appendChild(node("p", "adm-dialog__text", t("Deleting or wiping data needs your password again (at most every 5 minutes).")));
+      const password = field(wrapper, "Password", input("password", ""));
+      password.autocomplete = "current-password";
+      const code = field(wrapper, "Authenticator code", input("text", ""), "Only when two-factor sign-in is on.");
+      code.inputMode = "numeric";
+      code.maxLength = 6;
+      code.autocomplete = "one-time-code";
+      showDialog({
+        title: "Confirm it's you",
+        body: wrapper,
+        confirmLabel: "Continue",
+        onConfirm: async () => {
+          try {
+            await api("/session/reauth", "POST", { password: password.value, code: code.value.trim() || undefined }, undefined, true);
+            resolve(true);
+            return true;
+          } catch (error) {
+            if (error.status === 401 && !error.codeRequired) toast("The code or password was not accepted.", "error");
+            else if (error.codeRequired) toast("Enter the code from your authenticator app.", "error");
+            else handleError(error);
+            return false;
+          }
+        },
+        onClose: () => resolve(false),
+        stack: true,
+      });
+      password.focus();
+    });
   }
 
   // Shared error path for page loads and actions. 401 always returns to login.
@@ -240,7 +281,7 @@
     "mailflow/deliveryreports": { title: "delivery reports", description: "What happened to the messages a mailbox sent and received.", load: (main) => loadTrace(main, "mailbox") },
     "protection/malware": { title: "malware filter", description: "Virus and spam scanners checking inbound mail. Infected mail is rejected; a configured scanner that does not answer defers mail (451) instead of letting it through.", load: (main) => loadScanners("malware", main) },
     "protection/llmantispam": { title: "LLM antispam", description: "The optional local classifier and LLM second opinion (ANTISPAM_CLASSIFIER_URL, ANTISPAM_LLM_URL). It can only make handling stricter.", load: (main) => loadScanners("classifier", main) },
-    "reporting/logins": { title: "sign-in log", description: "Recent IMAP, POP3 and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).", load: loadLogins },
+    "reporting/logins": { title: "sign-in log", description: "Recent IMAP and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).", load: loadLogins },
     "reporting/traffic": { title: "mail traffic", description: "Messages in and out per hour and day, reject and virus rates, and the busiest senders and recipients (from the message trace, last 30 days).", load: loadTraffic },
     "reporting/alerts": { title: "alerting", description: "Notices by webhook and mail when the queue backs up, disk space runs low, the certificate is about to expire or a scanner stops answering.", load: loadAlerts },
     "servers/dns": { title: "DNS health", description: "The DNS records each accepted domain needs, compared with what other mail servers see, a health score, and the blocklist status of the server IPs.", load: loadDnsHealth },
@@ -684,7 +725,7 @@
       ];
     });
     add("reporting/logins", "Sign-ins (24 h)", data.sign_ins, (logins) => [t("{count} successful", { count: logins.success }), t("{count} failed", { count: logins.failure })]);
-    add("servers/connections", "Open connections", data.connections, (connections) => [String(connections.open), t("IMAP, POP3, SMTP and others")]);
+    add("servers/connections", "Open connections", data.connections, (connections) => [String(connections.open), t("IMAP, SMTP and others")]);
     add("servers/maintenance", "Maintenance", data.maintenance, (maintenance) => [t(maintenance.enabled ? "on" : "off"), maintenance.message || "", maintenance.enabled ? "warn" : ""]);
     const grid = node("div", "adm-metrics");
     for (const [route, label, value, hint, level] of tiles) {
@@ -705,7 +746,7 @@
       node(
         "div",
         "adm-form__intro",
-        t("While maintenance mode is on, the MX and submission ports answer every new connection with 421 4.3.2 and the message below, so senders retry later and nothing is lost. IMAP, POP3, the webmail and the admin center keep working; the webmail shows the message as a banner.")
+        t("While maintenance mode is on, the MX and submission ports answer every new connection with 421 4.3.2 and the message below, so senders retry later and nothing is lost. IMAP, the webmail and the admin center keep working; the webmail shows the message as a banner.")
       )
     );
     const part = node("div", "adm-form__section");
@@ -2128,7 +2169,7 @@
   function signOutEverywhere(address) {
     showConfirm(
       "Sign out everywhere?",
-      t("All webmail sessions of {address} end now (also passkey sign-ins). Not covered: mail apps using IMAP, POP3, SMTP, CalDAV/CardDAV or ActiveSync with a saved password keep working until the password is changed.", { address }),
+      t("All webmail sessions of {address} end now (also passkey sign-ins). Not covered: mail apps using IMAP, SMTP, CalDAV/CardDAV or ActiveSync with a saved password keep working until the password is changed.", { address }),
       "Sign out everywhere",
       async () => {
         try {
@@ -2489,7 +2530,7 @@
         if (domainSession()) return adminOnly(pane);
         const data = await api("/logins").catch(() => null);
         const records = ((data && data.records) || []).filter((r) => String(r.user).toLowerCase() === address);
-        note(pane, "IMAP, POP3 and ManageSieve sign-ins since the last restart.");
+        note(pane, "IMAP and ManageSieve sign-ins since the last restart.");
         if (!records.length) return;
         pane.appendChild(buildTable(
           [{ key: "at", label: "Time" }, { key: "service", label: "Service" }, { key: "peer", label: "Client IP" }, { key: "outcome", label: "Result", status: true }],
@@ -2529,7 +2570,7 @@
         if (detail.can_open.length) detailSection(pane, "this mailbox can open", detail.can_open.map((name) => ["", name]));
       }],
       ["App passwords", async (pane) => {
-        note(pane, "Extra passwords for mail apps (IMAP, POP3, SMTP, calendars and contacts, ActiveSync). They never open the webmail. Revoking one stops only the app that uses it.");
+        note(pane, "Extra passwords for mail apps (IMAP, SMTP, calendars and contacts, ActiveSync). They never open the webmail. Revoking one stops only the app that uses it.");
         if (box.redirect_only) return note(pane, "Forward-only addresses have no mailbox to sign in to.");
         const data = await api(`${path}/app-passwords`);
         const list = data.app_passwords || [];
@@ -3042,7 +3083,7 @@
     const blocked = await api("/logins/blocked").catch(() => ({ blocked: [] }));
     const panel = section("blocked addresses");
     const list = blocked.blocked || [];
-    if (!list.length) panel.appendChild(node("div", "adm-listempty", t("No address is blocked. Repeated failed IMAP, POP3 or ManageSieve sign-ins block an address; the limits are under permissions > security.")));
+    if (!list.length) panel.appendChild(node("div", "adm-listempty", t("No address is blocked. Repeated failed IMAP or ManageSieve sign-ins block an address; the limits are under permissions > security.")));
     for (const entry of list) {
       const line = node("div", "adm-blocked");
       line.append(document.createTextNode(`${entry.ip} until ${new Date(entry.until * 1000).toLocaleString()} `));
@@ -3403,6 +3444,107 @@
     return box;
   }
 
+  const SETUP_STATE = { pass: "ok", warn: "warning", fail: "failed" };
+  const MESSAGE_STATE = { pending: "pending", queued: "pending", deferred: "deferred", delivered: "delivered", failed: "failed" };
+
+  // "Test setup": DNS, DKIM signature, certificate and an optional real test
+  // message; the results replace `host`, the message state is polled ~2 minutes.
+  function setupTestDialog(domain, host) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    wrapper.appendChild(node("p", "adm-hint", t("Checks {domain} with what this server sees itself; nothing is sent to outside checking services.", { domain })));
+    const sendTo = field(wrapper, "Send a test message to", input("email", ""), "Optional: an address outside this server. The message is real mail; at most 5 per hour.");
+    const from = field(wrapper, "Sender", input("email", ""), "Optional: an existing mailbox of the domain. Default: its postmaster address.");
+    showDialog({
+      title: "Test setup",
+      body: wrapper,
+      confirmLabel: "Run test",
+      onConfirm: async () => {
+        const controller = discardSetupTest();
+        const run = setupRun.generation;
+        const current = () => run === setupRun.generation && host.isConnected;
+        host.replaceChildren(node("div", "adm-listempty", t("Testing...")));
+        let result;
+        try {
+          result = await api("/setup-test", "POST", { domain, send_to: sendTo.value.trim() || undefined, from: from.value.trim() || undefined }, controller.signal);
+        } catch (error) {
+          // A discarded run (newer run, other domain) shows nothing.
+          if (!current()) return true;
+          host.replaceChildren();
+          handleError(error);
+          return error.status === 401;
+        }
+        if (!current()) return true;
+        const box = section("setup test");
+        const rows = result.checks.map((check) => ({
+          check: t(check.id),
+          state: SETUP_STATE[check.status] || check.status,
+          detail: check.detail,
+          fix: check.status === "pass" ? "" : t(check.hint || DNS_FIXES[check.id] || ""),
+        }));
+        const columns = [
+          { key: "check", label: "Check", width: "14%" },
+          { key: "state", label: "State", width: "10%", status: true },
+          { key: "detail", label: "Finding" },
+          { key: "fix", label: "How to fix" },
+        ];
+        const tableHost = node("div");
+        tableHost.appendChild(buildTable(columns, rows));
+        box.appendChild(tableHost);
+        host.replaceChildren(box);
+        if (result.message) pollSetupMessage(result.message.id, rows, columns, tableHost, controller, current);
+        return true;
+      },
+    });
+  }
+
+  // The latest setup run; a newer run or another domain discards the old one
+  // and aborts its requests.
+  const setupRun = { generation: 0, controller: null };
+  function discardSetupTest() {
+    setupRun.generation += 1;
+    setupRun.controller?.abort();
+    setupRun.controller = new AbortController();
+    return setupRun.controller;
+  }
+
+  async function pollSetupMessage(id, rows, columns, tableHost, controller, current) {
+    const row = { check: t("Delivery"), state: "pending", detail: t("Waiting for the delivery result..."), fix: "" };
+    rows.push(row);
+    const draw = () => tableHost.replaceChildren(buildTable(columns, rows));
+    draw();
+    let done = false;
+    // At the deadline the in-flight request is aborted too.
+    const deadline = window.setTimeout(() => controller.abort(), 120000);
+    while (current() && !controller.signal.aborted) {
+      try {
+        const status = await api(`/setup-test/message/${encodeURIComponent(id)}`, "GET", undefined, controller.signal);
+        if (!current()) break;
+        row.state = MESSAGE_STATE[status.state] || status.state;
+        const parts = [status.response, status.host ? t("via {host}", { host: status.host }) : ""].filter(Boolean);
+        row.detail = parts.join(" ") || t("Waiting for the delivery result...");
+        row.fix = status.state === "failed" || status.state === "deferred" ? t("Check the sender mailbox, sending limits and outbound rules, then the message trace for the delivery attempt.") : "";
+        draw();
+        if (status.done) {
+          done = true;
+          break;
+        }
+      } catch (error) {
+        if (!current()) break;
+        if (error.status === 401) {
+          window.clearTimeout(deadline);
+          return handleError(error);
+        }
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 5000));
+    }
+    window.clearTimeout(deadline);
+    // Stopped by the deadline (not discarded) before a final state.
+    if (current() && !done) {
+      row.detail = `${row.detail} ${t("Automatic updates stopped after 2 minutes; see the message trace.")}`;
+      draw();
+    }
+  }
+
   async function loadDnsHealth(main) {
     const data = await api("/domains");
     const domains = (data.domains || []).map((d) => d.name);
@@ -3436,8 +3578,17 @@
           results.replaceChildren(node("div", "adm-listempty", error.message));
         }
       };
-      choice.addEventListener("change", show);
-      main.append(toolbar([{ label: "Check again", icon: "Refresh", run: show }]), form, results);
+      // Full admins only: the route is closed to domain admins and a viewer's POST ends its session view.
+      const setupBox = node("div");
+      // Another domain drops the old test results (and stops their polling).
+      choice.addEventListener("change", () => {
+        discardSetupTest();
+        setupBox.replaceChildren();
+        show();
+      });
+      const actions = [{ label: "Check again", icon: "Refresh", run: show }];
+      if (session.role !== "viewer" && !domainSession()) actions.push({ label: "Test setup", icon: "CheckMark", run: () => setupTestDialog(choice.value, setupBox) });
+      main.append(toolbar(actions), form, setupBox, results);
       show();
     }
     main.appendChild(await blocklistPanel());
@@ -3717,7 +3868,7 @@
     const lockForm = node("div", "adm-form");
     const attempts = field(lockForm, "Failed attempts", input("number", settings.lockout.attempts), "3 to 100, counted per client address.");
     const windowSecs = field(lockForm, "Within (seconds)", input("number", settings.lockout.window_secs), "60 to 86400.");
-    const banSecs = field(lockForm, "Block for (seconds)", input("number", settings.lockout.ban_secs), "60 to 604800. Applies to IMAP, POP3 and ManageSieve.");
+    const banSecs = field(lockForm, "Block for (seconds)", input("number", settings.lockout.ban_secs), "60 to 604800. Applies to IMAP and ManageSieve.");
     lockForm.appendChild(node("div", "adm-field__help", t("SMTP, webmail, calendar and ActiveSync sign-ins pause for the window after the same number of failures (now {attempts} in {window} s). Admin sign-ins have their own fixed limit.", { attempts: settings.throttle.attempts, window: settings.throttle.window_secs })));
     const lockActions = node("div", "adm-form__actions");
     lockActions.appendChild(button("Save", "mt-btn mt-btn--primary", () => save({
@@ -5423,14 +5574,27 @@
     }
   }
 
-  function showDialog({ title, body, confirmLabel, danger, onConfirm }) {
+  // onClose hooks of open dialogs: a dialog that replaces them still settles them.
+  const dialogCloseHooks = [];
+
+  // `stack` opens on top of the current dialog (password step-up) instead of replacing it.
+  function showDialog({ title, body, confirmLabel, danger, onConfirm, onClose, stack }) {
     const host = el("adm-dialog-host");
-    host.textContent = "";
+    if (!stack) {
+      for (const hook of dialogCloseHooks.splice(0)) hook();
+      host.textContent = "";
+    }
+    if (onClose) dialogCloseHooks.push(onClose);
     // Focus goes back to the control that opened the dialog.
     const opener = document.activeElement;
     const closeDialog = () => {
       if (!host.contains(dialog)) return;
-      host.textContent = "";
+      if (onClose) {
+        dialogCloseHooks.splice(dialogCloseHooks.indexOf(onClose), 1);
+        onClose();
+      }
+      if (stack) backdrop.remove();
+      else host.textContent = "";
       if (opener?.isConnected) opener.focus();
     };
     const backdrop = node("div", "mt-dialog-backdrop");
@@ -5585,7 +5749,11 @@
       twoFactorDialog();
       return;
     }
-    if (!domainSession()) refreshAlerts();
+    if (!domainSession()) {
+      refreshAlerts();
+      // /version needs the monitoring token; the admin API has the version too.
+      api("/system").then((system) => (el("adm-footer-version").textContent = system.version || "")).catch(() => {});
+    }
     render();
   }
 
@@ -5843,10 +6011,6 @@
   function init() {
     bindGlobal();
     state.route = routeFromHash();
-    fetch("/version", { cache: "no-store" })
-      .then((response) => (response.ok ? response.text() : ""))
-      .then((version) => (el("adm-footer-version").textContent = version.trim()))
-      .catch(() => {});
     showLogin("");
   }
 

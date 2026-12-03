@@ -643,7 +643,7 @@ fn parse_chunk_size(line: &[u8]) -> Result<usize, ClientError> {
     Ok(size)
 }
 
-fn parse_decimal(bytes: &[u8]) -> Result<usize, ClientError> {
+pub(crate) fn parse_decimal(bytes: &[u8]) -> Result<usize, ClientError> {
     if bytes.is_empty() {
         return Err(ClientError::Protocol);
     }
@@ -664,7 +664,7 @@ fn split_list(value: &[u8]) -> impl Iterator<Item = &[u8]> {
     value.split(|&byte| byte == b',').map(trim_ows)
 }
 
-fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+pub(crate) fn trim_ows(mut bytes: &[u8]) -> &[u8] {
     while let [first, rest @ ..] = bytes {
         if *first == b' ' || *first == b'\t' {
             bytes = rest;
@@ -682,7 +682,7 @@ fn trim_ows(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn is_token_byte(byte: u8) -> bool {
+pub(crate) fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,

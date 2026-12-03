@@ -1,5 +1,5 @@
 #!/bin/sh
-# Device test lab (compose.device.yaml): rmail for phones and mail clients on
+# Device test lab (lab/compose.device.yaml): rmail for phones and mail clients on
 # the LAN, with synthetic data only and outbound delivery off.
 #
 #   RMAIL_DEVICE_HOST=mail-lab.local \
@@ -8,7 +8,7 @@
 #   scripts/device-lab.sh down    # stops the lab and deletes its volumes
 set -eu
 cd "$(dirname "$0")/.."
-COMPOSE="docker compose -f compose.device.yaml --env-file .device.env"
+COMPOSE="docker compose --project-directory . -f lab/compose.device.yaml ${RMAIL_DEVICE_OVERLAY:+-f $RMAIL_DEVICE_OVERLAY} --env-file .device.env"
 
 case "${1:-}" in
 up)
@@ -32,7 +32,7 @@ up)
   echo "$RMAIL_DEVICE_ADMIN_PASSWORD" | $COMPOSE run --rm -T \
     -e MIGRATION_DATABASE_URL="postgresql://rmail_migrator:${RMAIL_LAB_MIGRATOR_PASSWORD}@postgres:5432/rmail" \
     migrate admin add labadmin >/dev/null 2>&1 || true
-  NET="rmail-device_device"
+  NET="${COMPOSE_PROJECT_NAME:-rmail-device}_device"
   curl_api() {
     docker run --rm --network "$NET" curlimages/curl:8.14.1 -sk "$@"
   }

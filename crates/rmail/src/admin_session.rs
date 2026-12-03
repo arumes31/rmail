@@ -47,6 +47,8 @@ pub const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const REVALIDATE_INTERVAL: Duration = Duration::from_secs(60);
 /// A session unused this long ends, independent of its absolute TTL.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Destructive admin requests need the password (and code) proven this recently.
+pub const STEP_UP_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 /// One admin account as returned by `rmail.admin_user_lookup`.
 #[derive(Clone, PartialEq, Eq)]
@@ -84,7 +86,8 @@ pub trait AdminUserLookup: Send + Sync {
     fn totp(&self, _username: &str) -> TotpFuture<'_> {
         Box::pin(async { Ok(None) })
     }
-    /// Store (`Some`) or clear (`None`) the two-factor secret.
+    /// Store (`Some`, only while none is set: `Ok(false)` otherwise) or
+    /// clear (`None`) the two-factor secret.
     fn set_totp(&self, _username: &str, _secret: Option<String>) -> SetTotpFuture<'_> {
         Box::pin(async { Err(()) })
     }
@@ -235,6 +238,9 @@ impl std::fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
+/// Sessions per admin account (all accountless sessions count as one).
+const MAX_SESSIONS_PER_ACCOUNT: usize = 10;
+
 struct Session {
     role: Role,
     expires_at: u64,
@@ -245,6 +251,8 @@ struct Session {
     /// Signed in with a password alone while MFA is required: only
     /// [`SessionStore::recheck`] (whoami, TOTP and passkey enrolment) accepts it.
     enroll_only: bool,
+    /// Last sign-in or re-authentication (see [`STEP_UP_WINDOW`]).
+    verified_at: u64,
 }
 
 impl Session {
@@ -282,6 +290,12 @@ impl SessionStore {
             }),
             require_mfa: std::sync::atomic::AtomicBool::new(limits.require_mfa),
         })
+    }
+
+    /// Count sign-in failures in the database too, so the limits hold
+    /// across instances ([`crate::failure_throttle::FailureThrottle::share`]).
+    pub fn share_failures(&self, pool: sqlx::PgPool) {
+        self.failures.share(pool, "admin");
     }
 
     /// Whether password-only sign-ins are limited to enrolling a second factor.
@@ -323,7 +337,8 @@ impl SessionStore {
         // the await, so concurrent guesses cannot all pass.
         let keys = crate::failure_throttle::LoginKeys::new(client, &username);
         self.failures
-            .reserve_login(&keys, now_ms)
+            .reserve_login_shared(&keys, now_ms)
+            .await
             .map_err(throttle_error)?;
         let release = || self.failures.release_login(&keys);
         match verify_admin(lookup, &username, password).await {
@@ -410,6 +425,19 @@ impl SessionStore {
     ) -> Result<(String, Role, u64), SessionError> {
         let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
         state.sessions.retain(|_, session| session.live(now_ms));
+        // One account cannot fill the store: its oldest session makes room.
+        let account = user.as_ref().map(|identity| identity.id);
+        let own: Vec<_> = state
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.user.as_ref().map(|identity| identity.id) == account)
+            .map(|(key, session)| (session.expires_at, *key))
+            .collect();
+        if own.len() >= MAX_SESSIONS_PER_ACCOUNT
+            && let Some((_, oldest)) = own.into_iter().min()
+        {
+            state.sessions.remove(&oldest);
+        }
         if state.sessions.len() >= self.limits.max_sessions {
             return Err(SessionError::StoreFull);
         }
@@ -424,6 +452,7 @@ impl SessionStore {
                 checked_at: now_ms,
                 last_seen: now_ms,
                 enroll_only,
+                verified_at: now_ms,
             },
         );
         Ok((encoded, role, expires_at))
@@ -470,6 +499,21 @@ impl SessionStore {
         code: Option<&str>,
         now_ms: u64,
     ) -> Result<(), SessionError> {
+        self.confirm_factors_with_code(lookup, username, password, code, now_ms)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::confirm_factors`]; `Ok(true)` when a two-factor code was
+    /// checked, `Ok(false)` when the account had no second factor.
+    async fn confirm_factors_with_code(
+        &self,
+        lookup: &dyn AdminUserLookup,
+        username: &str,
+        password: Option<&[u8]>,
+        code: Option<&str>,
+        now_ms: u64,
+    ) -> Result<bool, SessionError> {
         let password = password
             .filter(|password| !password.is_empty() && password.len() <= MAX_PASSWORD_BYTES)
             .ok_or(SessionError::InvalidPassword)?;
@@ -484,8 +528,8 @@ impl SessionStore {
             Ok(None) => return Err(SessionError::InvalidCredentials),
             Err(error) => return release(error),
         }
-        match lookup.totp(username).await {
-            Ok(None) => {}
+        let checked_code = match lookup.totp(username).await {
+            Ok(None) => false,
             Ok(Some(secret)) => {
                 // The password was right: asking for the code is no failure.
                 let Some(code) = code.filter(|code| !code.is_empty()) else {
@@ -495,15 +539,15 @@ impl SessionStore {
                     return Err(SessionError::InvalidCredentials);
                 };
                 match lookup.totp_accept(username, step).await {
-                    Ok(true) => {}
+                    Ok(true) => true,
                     Ok(false) => return Err(SessionError::InvalidCredentials),
                     Err(()) => return release(SessionError::Verifier),
                 }
             }
             Err(()) => return release(SessionError::Verifier),
-        }
+        };
         self.clear_failures(&key);
-        Ok(())
+        Ok(checked_code)
     }
 
     /// Count a passkey sign-in attempt per client against the login
@@ -560,6 +604,29 @@ impl SessionStore {
         }
         session.last_seen = session.last_seen.max(now_ms);
         Ok(session.role)
+    }
+
+    /// `Some(true)` when the request's session proved its factors within
+    /// [`STEP_UP_WINDOW`], `Some(false)` when it did not, `None` when the
+    /// bearer is no session (a machine API token: no one to ask).
+    pub fn recently_verified(&self, headers: &HeaderMap, now_ms: u64) -> Option<bool> {
+        let token = bearer(headers)?;
+        let state = self.state.lock().ok()?;
+        let session = state.sessions.get(&hash(token))?;
+        Some(now_ms.saturating_sub(session.verified_at) < STEP_UP_WINDOW.as_millis() as u64)
+    }
+
+    /// Mark the request's session as just re-authenticated.
+    fn mark_verified(&self, headers: &HeaderMap, now_ms: u64) -> Result<(), SessionError> {
+        let token = bearer(headers).ok_or(SessionError::Unauthorized)?;
+        let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
+        let session = state
+            .sessions
+            .get_mut(&hash(token))
+            .filter(|session| session.live(now_ms))
+            .ok_or(SessionError::Unauthorized)?;
+        session.verified_at = now_ms;
+        Ok(())
     }
 
     /// True for a live session restricted to enrolling a second factor.
@@ -880,6 +947,7 @@ impl SessionWebState {
             .route("/api/v1/admin/session", post(login))
             .route("/api/v1/admin/session", get(whoami))
             .route("/api/v1/admin/session", delete(logout))
+            .route("/api/v1/admin/session/reauth", post(reauth))
             .route(
                 "/api/v1/admin/session/totp",
                 get(totp_status).post(totp_enable).delete(totp_disable),
@@ -957,6 +1025,58 @@ async fn whoami(State(state): State<Arc<SessionWebState>>, headers: HeaderMap) -
         }))
         .into_response(),
         Err(error) => error_response(error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReauthRequest {
+    password: String,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Step-up: re-prove password (and code) before destructive requests.
+async fn reauth(
+    State(state): State<Arc<SessionWebState>>,
+    headers: HeaderMap,
+    Json(request): Json<ReauthRequest>,
+) -> Response {
+    let (_, username) = match session_user(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(error) => return error_response(error),
+    };
+    let password = zeroize::Zeroizing::new(request.password);
+    let now = unix_ms();
+    let confirmed = state
+        .store
+        .confirm_factors(
+            state.lookup.as_ref(),
+            &username,
+            Some(password.as_bytes()),
+            request.code.as_deref(),
+            now,
+        )
+        .await
+        .and_then(|()| state.store.mark_verified(&headers, now));
+    match confirmed {
+        Ok(()) => Json(json!({"verified": true})).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+/// Requests that destroy data or lock users out: DELETE (except signing
+/// out), emptying a mailbox, wiping a device and flushing Redis.
+pub fn needs_step_up(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/admin/") else {
+        return false;
+    };
+    match *method {
+        axum::http::Method::DELETE => rest != "session",
+        axum::http::Method::POST => {
+            rest.ends_with("/empty") || rest == "mobile/devices/wipe" || rest == "redis/flush"
+        }
+        _ => false,
     }
 }
 
@@ -1089,7 +1209,13 @@ async fn totp_enable(
             .await;
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => error_response(SessionError::Verifier),
+        // Another request enrolled a factor since the check above.
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "two-factor sign-in is already on; turn it off first" })),
+        )
+            .into_response(),
+        Err(()) => error_response(SessionError::Verifier),
     }
 }
 
@@ -1105,27 +1231,23 @@ async fn totp_disable(
         Err(error) => return error_response(error),
     };
     let password = request.password.map(zeroize::Zeroizing::new);
-    if let Err(error) =
-        confirm_password(&state, &username, password.as_ref().map(|p| p.as_bytes())).await
+    // Both factors under one throttle reservation: a right password must not
+    // reset the counter that limits code guesses.
+    match state
+        .store
+        .confirm_factors_with_code(
+            state.lookup.as_ref(),
+            &username,
+            password.as_ref().map(|p| p.as_bytes()),
+            request.code.as_deref(),
+            unix_ms(),
+        )
+        .await
     {
-        return error_response(error);
-    }
-    let secret = match state.lookup.totp(&username).await {
-        Ok(Some(secret)) => secret,
-        Ok(None) => return StatusCode::NO_CONTENT.into_response(),
-        Err(()) => return error_response(SessionError::Verifier),
-    };
-    let Some(step) = crate::totp::verify_step(
-        &secret,
-        request.code.as_deref().unwrap_or(""),
-        unix_ms() / 1000,
-    ) else {
-        return error_response(SessionError::InvalidCredentials);
-    };
-    match state.lookup.totp_accept(&username, step).await {
         Ok(true) => {}
-        Ok(false) => return error_response(SessionError::InvalidCredentials),
-        Err(()) => return error_response(SessionError::Verifier),
+        // No factor when the password was checked: never clear one enrolled since.
+        Ok(false) => return StatusCode::NO_CONTENT.into_response(),
+        Err(error) => return error_response(error),
     }
     match state.lookup.set_totp(&username, None).await {
         Ok(true) => {
@@ -2038,6 +2160,33 @@ mod tests {
         assert_eq!(Role::from_stored("admin"), Role::Admin);
     }
 
+    #[test]
+    fn one_admin_account_cannot_fill_the_session_store() {
+        let store = SessionStore::new(SessionLimits {
+            max_sessions: MAX_SESSIONS_PER_ACCOUNT + 1,
+            ..SessionLimits::default()
+        })
+        .unwrap();
+        let (first, _, _) = store.grant(Role::Admin, None, 0).unwrap();
+        for now in 1..=MAX_SESSIONS_PER_ACCOUNT as u64 {
+            store.grant(Role::Admin, None, now).unwrap();
+        }
+        assert_eq!(store.len(), MAX_SESSIONS_PER_ACCOUNT, "the oldest ended");
+        assert!(
+            store
+                .authorize(&bearer_headers(&first), Role::Viewer, 20)
+                .is_err()
+        );
+        let other = AdminIdentity {
+            id: 7,
+            username: "other".into(),
+            role: Role::Admin,
+            domains: Vec::new(),
+            fingerprint: [0; 32],
+        };
+        assert!(store.grant(Role::Admin, Some(other), 20).is_ok());
+    }
+
     #[tokio::test]
     async fn totp_enable_refuses_to_replace_an_enrolled_secret() {
         let (store, lookup) = store(SessionLimits::default());
@@ -2063,6 +2212,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(lookup.totp.lock().unwrap().as_deref(), Some(ENROLLED));
+    }
+
+    #[tokio::test]
+    async fn totp_disable_counts_wrong_codes_after_a_right_password() {
+        let (store, lookup) = store(SessionLimits::default());
+        let (token, _, _) = store
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, unix_ms(), None)
+            .await
+            .unwrap();
+        const ENROLLED: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        *lookup.totp.lock().unwrap() = Some(ENROLLED.into());
+        let app = Arc::new(SessionWebState::new(store, lookup.clone())).router();
+        // Never a valid code, whatever the clock says.
+        let body = json!({ "code": "wrong!", "password": "correct horse battery" });
+        let mut last = StatusCode::OK;
+        for _ in 0..=SessionLimits::default().max_failures {
+            let request = Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/admin/session/totp")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            last = app.clone().oneshot(request).await.unwrap().status();
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(lookup.totp.lock().unwrap().as_deref(), Some(ENROLLED));
     }
 
@@ -2151,5 +2327,52 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), status, "{body}");
         }
+    }
+
+    #[test]
+    fn destructive_requests_need_a_recent_step_up() {
+        use axum::http::Method;
+        assert!(needs_step_up(
+            &Method::DELETE,
+            "/api/v1/admin/mailboxes/a@b.test"
+        ));
+        assert!(needs_step_up(&Method::DELETE, "/api/v1/admin/session/totp"));
+        assert!(!needs_step_up(&Method::DELETE, "/api/v1/admin/session"));
+        assert!(needs_step_up(
+            &Method::POST,
+            "/api/v1/admin/mailboxes/a@b.test/empty"
+        ));
+        assert!(needs_step_up(
+            &Method::POST,
+            "/api/v1/admin/mobile/devices/wipe"
+        ));
+        assert!(needs_step_up(&Method::POST, "/api/v1/admin/redis/flush"));
+        assert!(!needs_step_up(&Method::POST, "/api/v1/admin/mailboxes"));
+        assert!(!needs_step_up(&Method::GET, "/api/v1/admin/mailboxes"));
+        assert!(!needs_step_up(
+            &Method::DELETE,
+            "/api/v1/user/app-passwords/1"
+        ));
+
+        let store = SessionStore::new(SessionLimits::default()).unwrap();
+        let (token, _, _) = store.grant(Role::Admin, None, 1_000).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        // Signing in counts as a check; it expires after the window.
+        assert_eq!(store.recently_verified(&headers, 61_000), Some(true));
+        let late = 1_000 + STEP_UP_WINDOW.as_millis() as u64;
+        assert_eq!(store.recently_verified(&headers, late), Some(false));
+        store.mark_verified(&headers, late).unwrap();
+        assert_eq!(store.recently_verified(&headers, late + 1), Some(true));
+        // Not a session (machine token): nothing to step up.
+        let other = "0".repeat(64);
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {other}").parse().unwrap(),
+        );
+        assert_eq!(store.recently_verified(&headers, late), None);
     }
 }

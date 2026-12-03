@@ -312,6 +312,7 @@ async fn login_passdb_postgres_contract() {
         tls_rx,
         None,
         None,
+        None,
         stop_rx,
     ));
     let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -399,83 +400,6 @@ async fn login_passdb_postgres_contract() {
     );
     assert_eq!(
         stats.open_connections(rmail::dovecot_stats::Service::Imap),
-        0
-    );
-
-    // The same SQL passdb and Maildir root drive the POP3 listener.
-    let pop_auth =
-        rmail::login_passdb::PassdbAuth::new(dovecot.clone(), policy(Some("example.test"), false))
-            .expect("pop3 passdb handle");
-    let pop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let pop_address = pop_listener.local_addr().unwrap();
-    let (pop_stop_tx, pop_stop_rx) = tokio::sync::watch::channel(false);
-    let (_pop_tls_tx, pop_tls_rx) = tokio::sync::watch::channel(test_tls());
-    let pop_server = tokio::spawn(rmail::pop3::serve(
-        pop_listener,
-        false,
-        false,
-        Some(pop_auth),
-        Some(mail_root.clone()),
-        None,
-        None,
-        Some(stats.clone()),
-        None,
-        pop_tls_rx,
-        None,
-        pop_stop_rx,
-    ));
-    let mut pop = tokio::net::TcpStream::connect(pop_address).await.unwrap();
-    let greeting = read_until(&mut pop, "\r\n").await;
-    assert!(greeting.starts_with("+OK"), "{greeting}");
-    {
-        use tokio::io::AsyncWriteExt;
-        pop.write_all(b"USER alice\r\n").await.unwrap();
-    }
-    let response = read_until(&mut pop, "\r\n").await;
-    assert_eq!(response, "+OK user accepted\r\n");
-    {
-        use tokio::io::AsyncWriteExt;
-        pop.write_all(b"PASS Rmail-synthetic-login-42\r\n")
-            .await
-            .unwrap();
-    }
-    let response = read_until(&mut pop, "\r\n").await;
-    assert!(
-        response.starts_with("+OK maildrop has 0 messages"),
-        "{response}"
-    );
-    {
-        use tokio::io::AsyncWriteExt;
-        pop.write_all(b"QUIT\r\n").await.unwrap();
-    }
-    let response = read_until(&mut pop, "\r\n").await;
-    assert!(response.starts_with("+OK"), "{response}");
-    drop(pop);
-    pop_stop_tx.send_replace(true);
-    let _ = pop_server.await;
-    assert_eq!(
-        stats.get(
-            rmail::dovecot_stats::Service::Pop3,
-            rmail::dovecot_stats::Counter::Connections
-        ),
-        1
-    );
-    assert_eq!(
-        stats.get(
-            rmail::dovecot_stats::Service::Pop3,
-            rmail::dovecot_stats::Counter::Logins
-        ),
-        1
-    );
-    assert_eq!(
-        stats.get(
-            rmail::dovecot_stats::Service::Pop3,
-            rmail::dovecot_stats::Counter::AuthSuccess
-        ),
-        1
-    );
-    assert_eq!(
-        stats.open_connections(rmail::dovecot_stats::Service::Pop3),
         0
     );
 

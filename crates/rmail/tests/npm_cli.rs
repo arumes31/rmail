@@ -54,6 +54,7 @@ fn command(source: &Path, target: &Path, enabled: bool) -> (Command, SocketAddr)
     let address = listener.local_addr().unwrap();
     command
         .arg("serve")
+        .env("RMAIL_ALLOW_PLAINTEXT_SECRETS", "true")
         // Unprivileged test users cannot create the default /data.
         .env("RMAIL_DATA_DIR", target.with_file_name("data"))
         .env("DATABASE_URL", "postgresql://lab:synthetic@127.0.0.1:1/lab")

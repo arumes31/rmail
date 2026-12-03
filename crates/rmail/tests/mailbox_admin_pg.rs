@@ -295,7 +295,7 @@ async fn user_call(
 }
 
 /// Migration 50 app passwords: shown once, accepted by mail-client sign-ins
-/// (SMTP/DAV/ActiveSync grants, IMAP/POP3 passdb), never by the default
+/// (SMTP/DAV/ActiveSync grants, IMAP passdb), never by the default
 /// (webmail) sign-in, at most five, gone at once when revoked.
 /// Expects `ann@native.test` with password `correct horse battery`.
 async fn app_passwords_contract(

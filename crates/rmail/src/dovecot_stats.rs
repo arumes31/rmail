@@ -1,12 +1,9 @@
 //! Bounded Dovecot-style service statistics.
 //!
-//! Fixed, label-free counters and connection gauges for IMAP, POP3, LMTP and
+//! Fixed, label-free counters and connection gauges for IMAP, LMTP and
 //! ManageSieve, plus auth/delivery totals. The snapshot renders a small,
 //! deterministic `name=value` document suitable for a stats socket or
 //! monitoring scrape. It performs no I/O and stores no message content.
-//!
-//! A real Dovecot stats socket and high-performance mode are not implemented;
-//! this is the bounded counter surface.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,18 +11,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
     Imap,
-    Pop3,
     Lmtp,
     Sieve,
 }
 
 impl Service {
-    pub const ALL: [Self; 4] = [Self::Imap, Self::Pop3, Self::Lmtp, Self::Sieve];
+    pub const ALL: [Self; 3] = [Self::Imap, Self::Lmtp, Self::Sieve];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Imap => "imap",
-            Self::Pop3 => "pop3",
             Self::Lmtp => "lmtp",
             Self::Sieve => "sieve",
         }
@@ -34,9 +29,8 @@ impl Service {
     fn index(self) -> usize {
         match self {
             Self::Imap => 0,
-            Self::Pop3 => 1,
-            Self::Lmtp => 2,
-            Self::Sieve => 3,
+            Self::Lmtp => 1,
+            Self::Sieve => 2,
         }
     }
 }
@@ -79,11 +73,11 @@ impl Counter {
 
 pub struct DovecotStats {
     /// Per-service cumulative counters.
-    counters: [[AtomicU64; Counter::COUNT]; 4],
+    counters: [[AtomicU64; Counter::COUNT]; 3],
     /// Per-service currently open connections.
-    open: [AtomicU64; 4],
+    open: [AtomicU64; 3],
     /// Per-service peak open connections.
-    peak: [AtomicU64; 4],
+    peak: [AtomicU64; 3],
 }
 
 impl Default for DovecotStats {
@@ -209,7 +203,6 @@ impl std::fmt::Debug for DovecotStats {
         formatter
             .debug_struct("DovecotStats")
             .field("imap_open", &self.open_connections(Service::Imap))
-            .field("pop3_open", &self.open_connections(Service::Pop3))
             .field("lmtp_open", &self.open_connections(Service::Lmtp))
             .field("sieve_open", &self.open_connections(Service::Sieve))
             .finish()
@@ -250,13 +243,13 @@ mod tests {
         assert_eq!(stats.increment(Service::Imap, Counter::Logins, 2), 2);
         assert_eq!(stats.increment(Service::Imap, Counter::Logins, 3), 5);
         assert_eq!(stats.get(Service::Imap, Counter::Logins), 5);
-        assert_eq!(stats.get(Service::Pop3, Counter::Logins), 0);
+        assert_eq!(stats.get(Service::Lmtp, Counter::Logins), 0);
         assert_eq!(
-            stats.increment(Service::Pop3, Counter::Delivered, u64::MAX),
+            stats.increment(Service::Lmtp, Counter::Delivered, u64::MAX),
             u64::MAX
         );
         assert_eq!(
-            stats.increment(Service::Pop3, Counter::Delivered, 1),
+            stats.increment(Service::Lmtp, Counter::Delivered, 1),
             u64::MAX
         );
     }
@@ -274,9 +267,9 @@ mod tests {
         stats.connection_closed(Service::Imap);
         stats.connection_closed(Service::Imap);
         assert_eq!(stats.open_connections(Service::Imap), 0);
-        stats.connection_opened(Service::Pop3);
-        assert_eq!(stats.peak_connections(Service::Pop3), 1);
-        assert_eq!(stats.open_connections(Service::Pop3), 1);
+        stats.connection_opened(Service::Lmtp);
+        assert_eq!(stats.peak_connections(Service::Lmtp), 1);
+        assert_eq!(stats.open_connections(Service::Lmtp), 1);
         assert_eq!(stats.get(Service::Imap, Counter::Connections), 2);
     }
 
@@ -294,7 +287,7 @@ mod tests {
         assert!(rendered.contains("imap_logins=1\n"), "{rendered}");
         assert!(rendered.contains("imap_auth_failure=1\n"), "{rendered}");
         assert!(rendered.contains("lmtp_delivered=4\n"), "{rendered}");
-        assert!(rendered.contains("pop3_connections=0\n"), "{rendered}");
+        assert!(rendered.contains("sieve_connections=0\n"), "{rendered}");
         assert!(rendered.contains("sieve_rejected=0\n"), "{rendered}");
         let lines = rendered.lines().count();
         assert_eq!(lines, Service::ALL.len() * 9);
@@ -307,13 +300,13 @@ mod tests {
         let stats = DovecotStats::new();
         stats.record_login(Service::Imap, AuthOutcome::Success);
         stats.record_login(Service::Imap, AuthOutcome::Failure);
-        stats.record_login(Service::Pop3, AuthOutcome::Unavailable);
+        stats.record_login(Service::Lmtp, AuthOutcome::Unavailable);
         assert_eq!(stats.get(Service::Imap, Counter::Logins), 2);
         assert_eq!(stats.get(Service::Imap, Counter::AuthSuccess), 1);
         assert_eq!(stats.get(Service::Imap, Counter::AuthFailure), 1);
-        assert_eq!(stats.get(Service::Pop3, Counter::Logins), 1);
-        assert_eq!(stats.get(Service::Pop3, Counter::Deferred), 1);
-        assert_eq!(stats.get(Service::Pop3, Counter::AuthFailure), 0);
+        assert_eq!(stats.get(Service::Lmtp, Counter::Logins), 1);
+        assert_eq!(stats.get(Service::Lmtp, Counter::Deferred), 1);
+        assert_eq!(stats.get(Service::Lmtp, Counter::AuthFailure), 0);
     }
 
     #[test]

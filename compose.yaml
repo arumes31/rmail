@@ -1,0 +1,433 @@
+# Example production stack: rmail, PostgreSQL, rspamd, Redis, ClamAV and a
+# daily database dump. Copy it next to your checkout and adjust as needed.
+#
+#   cp rmail.compose.env.example rmail.compose.env   # fill in, chmod 600
+#   mkdir -p data backups/files backups/db certs postgres
+#   chown 10001:10001 data backups/files              # = RMAIL_UID:RMAIL_GID
+#   chown 999:999 backups/db                          # pg-backup (image's postgres uid)
+#   openssl rand -base64 32 > secret.key              # sealing key, see below
+#   chown 10001:10001 secret.key && chmod 400 secret.key
+#   cp /path/to/fullchain.pem /path/to/privkey.pem certs/
+#   docker compose -f compose.yaml --env-file rmail.compose.env up -d --build
+#
+# rmail.compose.env is read only by compose for interpolation; each secret is
+# handed only to the service that needs it.
+#
+# Host layout (relative to this file unless overridden in rmail.compose.env):
+#   ./data          rmail data, mounted as /data (mailboxes under /data/domains)
+#   ./postgres      PostgreSQL data
+#   ./backups/files file backups (admin center and BACKUP_INTERVAL_HOURS, /backups)
+#   ./backups/db    daily database dumps (never mounted into rmail)
+#   ./certs         TLS certificate and key, read-only, reloaded on change
+#   ./secret.key    RMAIL_SECRET_KEY: encrypts admin TOTP seeds and relay
+#                   passwords in the database. rmail refuses a key file that
+#                   group or others can access. It is in no backup: copy it
+#                   (and rmail.compose.env) off the host separately, or the
+#                   sealed values in every database dump are lost with it.
+#
+# All backups stay on this host. Copy ./backups (and the key + env file)
+# off-host with separate credentials, e.g. restic or age + rclone from cron.
+name: rmail
+
+# Rotated container logs for every service.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  postgres:
+    image: postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc
+    environment:
+      POSTGRES_DB: rmail
+      POSTGRES_USER: rmail_bootstrap
+      POSTGRES_PASSWORD: "${RMAIL_DB_PASSWORD:?}"
+      RMAIL_LAB_MIGRATOR_PASSWORD: "${RMAIL_MIGRATOR_PASSWORD:?}"
+      RMAIL_LAB_APP_PASSWORD: "${RMAIL_APP_PASSWORD:?}"
+      RMAIL_LAB_DOVECOT_PASSWORD: "${RMAIL_DOVECOT_PASSWORD:?}"
+      RMAIL_LAB_BACKUP_PASSWORD: "${RMAIL_BACKUP_PASSWORD:?}"
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    healthcheck:
+      # TCP: during first-start init the server listens on its socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U rmail_bootstrap -d rmail"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - "${RMAIL_PG_DATA:-./postgres}:/var/lib/postgresql"
+      # Creates the migrator, app, Dovecot and backup roles on a fresh PGDATA only.
+      - ./lab/postgres-init.sh:/docker-entrypoint-initdb.d/10-rmail-roles.sh:ro
+    networks: [back]
+    # The entrypoint fixes PGDATA ownership and drops to the postgres user.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    shm_size: 256mb
+    mem_limit: 2g
+    pids_limit: 512
+    logging: *logging
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  # One-shot schema migration as the schema owner; rmail starts after it.
+  migrate:
+    image: rmail:latest
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    command: ["migrate"]
+    environment:
+      MIGRATION_DATABASE_URL: "postgresql://rmail_migrator:${RMAIL_MIGRATOR_PASSWORD:?}@postgres:5432/rmail"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    networks: [back]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    logging: *logging
+    restart: "no"
+
+  rmail:
+    image: rmail:latest
+    pull_policy: never
+    command: ["serve"]
+    user: "${RMAIL_UID:-10001}:${RMAIL_GID:-10001}"
+    environment:
+      DATABASE_URL: "postgresql://rmail_app:${RMAIL_APP_PASSWORD:?}@postgres:5432/rmail"
+      DOVECOT_DATABASE_URL: "postgresql://rmail_dovecot:${RMAIL_DOVECOT_PASSWORD:?}@postgres:5432/rmail"
+      MAIL_HOSTNAME: "${MAIL_HOSTNAME:?}"
+      # Passkey origin; empty means https://<MAIL_HOSTNAME>.
+      WEBAUTHN_ORIGIN: "${WEBAUTHN_ORIGIN:-}"
+      RMAIL_DATA_DIR: /data
+      RMAIL_MAIL_DIR: /data/domains
+      # fullchain.pem holds the leaf certificate and the chain.
+      TLS_CERT_FILE: /certs/fullchain.pem
+      TLS_KEY_FILE: /certs/privkey.pem
+      # DKIM keys: <dir>/<domain>/private and <dir>/<domain>/selector.
+      DKIM_KEY_DIR: /data/domains
+      # Sender Rewriting Scheme for forwarded mail; empty disables it.
+      SRS_SECRET: "${SRS_SECRET:-}"
+      SMTP_BIND: "0.0.0.0:25"
+      SMTPS_BIND: "0.0.0.0:465"
+      SUBMISSION_BIND: "0.0.0.0:587"
+      IMAP_BIND: "0.0.0.0:143"
+      IMAPS_BIND: "0.0.0.0:993"
+      MANAGESIEVE_BIND: "0.0.0.0:4190"
+      HTTP_BIND: "0.0.0.0:8443"
+      HEALTH_BIND: "127.0.0.1:8081"
+      RSPAMD_HOST: rspamd
+      # Plain controller password for spam learning; rspamd only gets its hash.
+      RSPAMD_PASSWORD: "${RSPAMD_PASSWORD:?}"
+      CLAMAV_HOST: clamav
+      OUTBOUND_QUEUE_ENABLED: "true"
+      # Resolver for MX lookups, FCrDNS, MTA-STS and DNS health; the queue
+      # does not start without it. Prefer a DNSSEC-validating resolver.
+      OUTBOUND_DNS_SERVER: "${OUTBOUND_DNS_SERVER:?}"
+      # Connection-time IP blocklists (rejects listed senders at MAIL), for
+      # example zen.spamhaus.org. Spamhaus answers only resolvers that query
+      # it directly: use a local recursive resolver, not a public forwarder.
+      MX_DNSBL_ZONES: "${MX_DNSBL_ZONES:-}"
+      # The reverse proxy's address (as rmail sees it), so rate limits and
+      # login throttling see real client IPs instead of one proxy IP.
+      HTTP_TRUSTED_PROXIES: "${HTTP_TRUSTED_PROXIES:?}"
+      # Admins without TOTP or a passkey may only enrol one until they do.
+      # Empty: on, switchable in the admin center; true: always on.
+      ADMIN_REQUIRE_MFA: "${ADMIN_REQUIRE_MFA:-}"
+      # off ignores the admin IP allowlist (escape hatch after a lockout).
+      ADMIN_IP_ALLOWLIST: "${ADMIN_IP_ALLOWLIST:-}"
+      RMAIL_SECRET_KEY_FILE: /run/secrets/rmail-secret-key
+      # Message trace keeps sender/recipient/status for 30 days; subjects too
+      # only when this is true.
+      MESSAGE_TRACE_SUBJECTS: "${MESSAGE_TRACE_SUBJECTS:-false}"
+      SIEVE_STORE_DIR: /data/sieve
+      BACKUP_DIR: /backups
+      # File backup (mail, DKIM keys, DAV, Sieve, quarantine) when the newest
+      # one is this many hours old; BACKUP_KEEP (default 7) are kept.
+      BACKUP_INTERVAL_HOURS: "${BACKUP_INTERVAL_HOURS:-24}"
+      # The healthcheck fails below this much free space on /data (or <1%
+      # free inodes).
+      MIN_FREE_BYTES: "${MIN_FREE_BYTES:-2147483648}"
+      # Admin copy of sending-limit notices (one address, or off).
+      LIMIT_NOTICE_ADMIN: "${LIMIT_NOTICE_ADMIN:?}"
+      # Optional settings: uncomment only when set in rmail.compose.env
+      # (an empty value is an error for these).
+      # ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?}"
+      # BACKUP_KEEP: "${BACKUP_KEEP:?}"
+      # HEARTBEAT_URL: "${HEARTBEAT_URL:?}"
+      # postmaster@/abuse@ of every hosted domain, and the bare postmaster
+      # (empty: OUTBOUND_POSTMASTER, then postmaster@MAIL_HOSTNAME).
+      POSTMASTER_ADDRESS: "${POSTMASTER_ADDRESS:-}"
+      OUTBOUND_POSTMASTER: "${OUTBOUND_POSTMASTER:-}"
+      # LMTP is off here; to enable it add LMTP_BIND (private address) and
+      # optionally LMTP_ALLOW=<cidr list> to this environment block.
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rspamd:
+        condition: service_started
+      clamav:
+        condition: service_healthy
+    ports:
+      - "25:25"
+      - "465:465"
+      - "587:587"
+      - "143:143"
+      - "993:993"
+      - "4190:4190"
+      # Web (webmail, admin, ActiveSync, DAV) for a reverse proxy in front.
+      - "${RMAIL_HTTP_PUBLISH:-127.0.0.1:8443}:8443"
+    volumes:
+      - "${RMAIL_DATA:-./data}:/data"
+      # Read-write: the scheduled file backups write here. Push copies
+      # off-host; a compromise of this host reaches these backups too.
+      - "${RMAIL_BACKUPS:-./backups}/files:/backups"
+      # A directory mount, so a renewal that replaces the files is picked up.
+      - "${RMAIL_CERTS:-./certs}:/certs:ro"
+    secrets: [rmail-secret-key]
+    # Server ports, free space and inodes on /data (mail and queue), and with
+    # scheduled file backups a last good one at most interval + 2 h old.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          rmail healthcheck && rmail healthcheck disk &&
+          { [ -z "$$BACKUP_INTERVAL_HOURS" ] ||
+          find /backups/.last-ok -mmin -$$(( ($$BACKUP_INTERVAL_HOURS + 2) * 60 )) | grep -q .; }
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    # rmail writes only to /data, /backups and /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    networks: [back, front]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    # Threads count too (tokio blocking pool, archive scanners).
+    pids_limit: 2048
+    logging: *logging
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  # One-shot legacy import; never started by `up` (profile "tools"):
+  #   docker compose -f compose.yaml --env-file rmail.compose.env \
+  #     --profile tools run --rm import import-legacy-users /data/users.db
+  import:
+    image: rmail-import:latest
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: import
+    profiles: ["tools"]
+    user: "${RMAIL_UID:-10001}:${RMAIL_GID:-10001}"
+    environment:
+      DATABASE_URL: "postgresql://rmail_app:${RMAIL_APP_PASSWORD:?}@postgres:5432/rmail"
+      MIGRATION_DATABASE_URL: "postgresql://rmail_migrator:${RMAIL_MIGRATOR_PASSWORD:?}@postgres:5432/rmail"
+      # Imported quarantine is stamped with the server's authserv-id.
+      MAIL_HOSTNAME: "${MAIL_HOSTNAME:?}"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - "${RMAIL_DATA:-./data}:/data"
+    networks: [back]
+    read_only: true
+    # SQLite temp files for sorting large legacy tables.
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    logging: *logging
+    restart: "no"
+
+  # Spam scoring, SPF/DKIM/DMARC checks and greylisting for inbound mail.
+  rspamd:
+    image: rspamd/rspamd:3.13@sha256:f20e9228ea498c258afb61d7260f6e0a5f7c7068c676daee0d6572267ce2d96c
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      # Exposed to the config templates as env.CONTROLLER_PASSWORD_HASH.
+      RSPAMD_CONTROLLER_PASSWORD_HASH: "${RSPAMD_PASSWORD_HASH:?}"
+      RSPAMD_REDIS_PASSWORD: "${REDIS_PASSWORD:?}"
+    volumes:
+      # Includes ratelimit.conf (outbound cap per authenticated user).
+      - ./lab/rspamd/local.d:/etc/rspamd/local.d:ro
+      # Password-protected controller and Redis in place of the lab ones.
+      - ./lab/rspamd/prod/worker-controller.inc:/etc/rspamd/local.d/worker-controller.inc:ro
+      - ./lab/rspamd/prod/redis.conf:/etc/rspamd/local.d/redis.conf:ro
+      - rspamd-data:/var/lib/rspamd
+    # front: DNS lookups (SPF, DKIM, DMARC, RBLs) need egress.
+    networks: [back, front]
+    # The image runs as 11333; it writes only to /var/lib/rspamd, /run and /tmp.
+    read_only: true
+    tmpfs:
+      - /run:size=16m
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    pids_limit: 256
+    logging: *logging
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    # noeviction: Bayes tokens are never silently dropped; at the memory cap
+    # writes fail (and rspamd logs it) instead. Watch used_memory.
+    entrypoint: ["sh", "-c", "exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction --requirepass \"$$REDIS_PASSWORD\""]
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?}"
+    # REDISCLI_AUTH keeps the password off the command line.
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - redis-data:/data
+    networks: [back]
+    # The entrypoint chowns /data and drops to the redis user.
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 768m
+    pids_limit: 64
+    logging: *logging
+    restart: unless-stopped
+
+  # Virus scanning; freshclam keeps the signatures current (needs egress).
+  clamav:
+    image: clamav/clamav:1.4@sha256:cbc30de94b6e9b33ac14136ff45306cee02a1f9ae522394a3cc5b9215d1affe9
+    # ClamAV streams up to 25 MB by default; mail may be 50 MiB (SMTP SIZE).
+    # AlertExceedsMax reports files over the scan limits (zip bombs, huge
+    # archives) instead of passing them as clean; AlertEncryptedArchive does
+    # the same for password-protected archives. rmail rejects both (554), so
+    # senders of encrypted ZIPs get a bounce. Encrypted PDFs still pass
+    # (AlertEncryptedDoc stays off: password-protected invoices are common).
+    entrypoint:
+      - sh
+      - -c
+      - >
+        for kv in 'StreamMaxLength 64M' 'MaxFileSize 64M' 'MaxScanSize 128M'
+        'AlertExceedsMax yes' 'AlertEncryptedArchive yes'; do
+        grep -q "^$${kv%% *} " /etc/clamav/clamd.conf || echo "$$kv" >> /etc/clamav/clamd.conf;
+        done;
+        exec /init
+    environment:
+      CLAMAV_NO_MILTERD: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 300s
+    volumes:
+      - clamav-data:/var/lib/clamav
+    # front: freshclam downloads signatures.
+    networks: [back, front]
+    # Not read-only: the entrypoint edits clamd.conf. /init starts as root,
+    # chowns its directories and drops to the clamav user.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    # A signature reload briefly holds two databases in memory.
+    mem_limit: 3g
+    pids_limit: 256
+    logging: *logging
+    restart: unless-stopped
+
+  # Daily PostgreSQL dump (kept 14 days) as the read-only rmail_backup role.
+  # Runs as uid 999 (the image's postgres user), so backups/db must be owned
+  # by 999:999 (chown -R on existing installs). Files are 0600. With BACKUP_AGE_RECIPIENT set, dumps are encrypted with
+  # age and the run fails instead of writing plaintext when age is missing;
+  # mount a static age binary then (see the commented volume below).
+  pg-backup:
+    image: postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc
+    # Not root: with every capability dropped, root could not write a
+    # directory it does not own anyway.
+    user: "999:999"
+    entrypoint: ["bash", "-c"]
+    command:
+      - >
+        set -o pipefail;
+        umask 077;
+        while true; do
+          f=/backups/rmail-db-$$(date -u +%Y%m%d-%H%M%S).dump;
+          ok=0;
+          if [ -n "$$BACKUP_AGE_RECIPIENT" ]; then
+            f="$$f.age";
+            if command -v age >/dev/null; then
+              ( pg_dump -Fc -h postgres -U rmail_backup -d rmail | age -r "$$BACKUP_AGE_RECIPIENT" -o "$$f.tmp" ) && mv "$$f.tmp" "$$f" && ok=1;
+            else
+              echo "dump FAILED: BACKUP_AGE_RECIPIENT is set but age is not installed";
+            fi;
+          else
+            pg_dump -Fc -h postgres -U rmail_backup -d rmail -f "$$f.tmp" && mv "$$f.tmp" "$$f" && ok=1;
+          fi;
+          if [ "$$ok" = 1 ]; then
+            echo "dump ok $$f";
+            touch /backups/.last-ok;
+            find /backups -name 'rmail-db-*.dump*' -mtime +14 -delete;
+          else
+            rm -f "$$f.tmp";
+            echo "dump FAILED; older dumps are kept";
+          fi;
+          sleep 86400;
+        done
+    environment:
+      PGPASSWORD: "${RMAIL_BACKUP_PASSWORD:?}"
+      BACKUP_AGE_RECIPIENT: "${BACKUP_AGE_RECIPIENT:-}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Unhealthy when the last good dump is older than 26 hours: alert on it
+    # (docker events, or a monitor that checks container health).
+    healthcheck:
+      test: ["CMD-SHELL", "find /backups/.last-ok -mmin -1560 | grep -q ."]
+      interval: 5m
+      timeout: 10s
+      retries: 1
+      start_period: 30m
+    volumes:
+      - "${RMAIL_BACKUPS:-./backups}/db:/backups"
+      # - /usr/local/bin/age:/usr/local/bin/age:ro   # static age binary from the host
+    networks: [back]
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 64
+    logging: *logging
+    restart: unless-stopped
+
+secrets:
+  # Bind-mounted with its host owner and mode: owned by RMAIL_UID, mode 400.
+  rmail-secret-key:
+    file: "${RMAIL_SECRET_KEY:-./secret.key}"
+
+networks:
+  # Database and Redis have no route to the outside.
+  back:
+    internal: true
+  front: {}
+
+volumes:
+  rspamd-data:
+  redis-data:
+  clamav-data:

@@ -37,6 +37,11 @@
     "Admin user": "Admin-Benutzer",
     Password: "Kennwort",
     "Authenticator code": "Authenticator-Code",
+    "Confirm it's you": "Bestätigen Sie, dass Sie es sind",
+    "Deleting or wiping data needs your password again (at most every 5 minutes).": "Zum Löschen von Daten wird Ihr Kennwort erneut benötigt (höchstens alle 5 Minuten).",
+    "Only when two-factor sign-in is on.": "Nur bei aktiver Zwei-Faktor-Anmeldung.",
+    "Not done: confirming with your password was cancelled.": "Nicht ausgeführt: Die Bestätigung mit dem Kennwort wurde abgebrochen.",
+    "Enter the code from your authenticator app.": "Geben Sie den Code aus Ihrer Authenticator-App ein.",
     "Sign in": "Anmelden",
     "Sign in with a passkey": "Mit einem Passkey anmelden",
     "Your session has ended. Sign in again.": "Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an.",
@@ -172,8 +177,8 @@
       "Viren- und Spamscanner für eingehende E-Mails. Infizierte E-Mails werden abgewiesen; antwortet ein konfigurierter Scanner nicht, wird die Annahme verschoben (451), statt die E-Mail durchzulassen.",
     "The optional local classifier and LLM second opinion (ANTISPAM_CLASSIFIER_URL, ANTISPAM_LLM_URL). It can only make handling stricter.":
       "Der optionale lokale Klassifikator und die LLM-Zweitmeinung (ANTISPAM_CLASSIFIER_URL, ANTISPAM_LLM_URL). Sie können die Behandlung nur verschärfen.",
-    "Recent IMAP, POP3 and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).":
-      "Letzte IMAP-, POP3- und ManageSieve-Anmeldungen und Fehlversuche (im Speicher seit dem letzten Neustart).",
+    "Recent IMAP and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).":
+      "Letzte IMAP- und ManageSieve-Anmeldungen und Fehlversuche (im Speicher seit dem letzten Neustart).",
     "Messages, spam and delivery results per day.": "Nachrichten, Spam und Zustellergebnisse pro Tag.",
     "Whether automatic replies (out of office) and automatic forwarding may go to each outside domain. * is the default for all others; a forward that is not allowed stays in the inbox.":
       "Ob automatische Antworten (Abwesenheit) und automatische Weiterleitungen an externe Domänen gehen dürfen. * ist die Vorgabe für alle anderen; eine nicht erlaubte Weiterleitung bleibt im Posteingang.",
@@ -243,15 +248,15 @@
     "{delivered} delivered, {spam} spam, {rejected} rejected": "{delivered} zugestellt, {spam} Spam, {rejected} abgewiesen",
     "{count} successful": "{count} erfolgreich",
     "{count} failed": "{count} fehlgeschlagen",
-    "IMAP, POP3, SMTP and others": "IMAP, POP3, SMTP und weitere",
+    "IMAP, SMTP and others": "IMAP, SMTP und weitere",
     on: "an",
     off: "aus",
     "Maintenance mode is on: inbound SMTP answers 421 (try again later).": "Wartungsmodus ist an: eingehendes SMTP antwortet mit 421 (später erneut versuchen).",
     Manage: "Verwalten",
     // Maintenance page
     "maintenance mode": "Wartungsmodus",
-    "While maintenance mode is on, the MX and submission ports answer every new connection with 421 4.3.2 and the message below, so senders retry later and nothing is lost. IMAP, POP3, the webmail and the admin center keep working; the webmail shows the message as a banner.":
-      "Solange der Wartungsmodus an ist, beantworten MX- und Submission-Port jede neue Verbindung mit 421 4.3.2 und der Nachricht unten. Absender versuchen es später erneut, nichts geht verloren. IMAP, POP3, Webmail und Admin Center arbeiten weiter; das Webmail zeigt die Nachricht als Banner.",
+    "While maintenance mode is on, the MX and submission ports answer every new connection with 421 4.3.2 and the message below, so senders retry later and nothing is lost. IMAP, the webmail and the admin center keep working; the webmail shows the message as a banner.":
+      "Solange der Wartungsmodus an ist, beantworten MX- und Submission-Port jede neue Verbindung mit 421 4.3.2 und der Nachricht unten. Absender versuchen es später erneut, nichts geht verloren. IMAP, Webmail und Admin Center arbeiten weiter; das Webmail zeigt die Nachricht als Banner.",
     "Maintenance mode on": "Wartungsmodus an",
     Message: "Nachricht",
     "One line, at most 200 characters. SMTP clients see it only when it is plain ASCII; otherwise a standard text.":
@@ -358,8 +363,8 @@
     "Add to group": "Zu Gruppe hinzufügen",
     "Sign out everywhere": "Überall abmelden",
     "Sign out everywhere?": "Überall abmelden?",
-    "All webmail sessions of {address} end now (also passkey sign-ins). Not covered: mail apps using IMAP, POP3, SMTP, CalDAV/CardDAV or ActiveSync with a saved password keep working until the password is changed.":
-      "Alle Webmail-Sitzungen von {address} enden sofort (auch Passkey-Anmeldungen). Nicht abgedeckt: Mail-Apps mit gespeichertem Passwort über IMAP, POP3, SMTP, CalDAV/CardDAV oder ActiveSync arbeiten weiter, bis das Passwort geändert wird.",
+    "All webmail sessions of {address} end now (also passkey sign-ins). Not covered: mail apps using IMAP, SMTP, CalDAV/CardDAV or ActiveSync with a saved password keep working until the password is changed.":
+      "Alle Webmail-Sitzungen von {address} enden sofort (auch Passkey-Anmeldungen). Nicht abgedeckt: Mail-Apps mit gespeichertem Passwort über IMAP, SMTP, CalDAV/CardDAV oder ActiveSync arbeiten weiter, bis das Passwort geändert wird.",
     "{count} session(s) ended.": "{count} Sitzung(en) beendet.",
     "Back to mailboxes": "Zurück zu den Postfächern",
     "Open details": "Details öffnen",
@@ -418,7 +423,7 @@
     "No phone or tablet syncs this mailbox over ActiveSync.": "Kein Telefon oder Tablet synchronisiert dieses Postfach über ActiveSync.",
     Device: "Gerät",
     "Last sync": "Letzte Synchronisierung",
-    "IMAP, POP3 and ManageSieve sign-ins since the last restart.": "IMAP-, POP3- und ManageSieve-Anmeldungen seit dem letzten Neustart.",
+    "IMAP and ManageSieve sign-ins since the last restart.": "IMAP- und ManageSieve-Anmeldungen seit dem letzten Neustart.",
     Time: "Zeit",
     Service: "Dienst",
     "Client IP": "Client-IP",
@@ -489,6 +494,33 @@
     blocklists: "Blocklisten",
     Blocklists: "Blocklisten",
     "Blocklist monitoring needs OUTBOUND_DNS_SERVER.": "Die Blocklisten-Überwachung braucht OUTBOUND_DNS_SERVER.",
+    // Test setup (DNS health page)
+    "Test setup": "Einrichtung testen",
+    "Checks {domain} with what this server sees itself; nothing is sent to outside checking services.":
+      "Prüft {domain} mit dem, was dieser Server selbst sieht; nichts wird an externe Prüfdienste gesendet.",
+    "Send a test message to": "Testnachricht senden an",
+    "Optional: an address outside this server. The message is real mail; at most 5 per hour.":
+      "Optional: eine Adresse außerhalb dieses Servers. Die Nachricht ist echte Mail; höchstens 5 pro Stunde.",
+    "Optional: an existing mailbox of the domain. Default: its postmaster address.":
+      "Optional: ein vorhandenes Postfach der Domäne. Standard: ihre Postmaster-Adresse.",
+    "Run test": "Test starten",
+    "The check could not run or decide; read the finding and check again later.":
+      "Die Prüfung konnte nicht laufen oder nicht entscheiden; den Befund lesen und später erneut prüfen.",
+    "Testing...": "Wird getestet...",
+    "setup test": "Einrichtungstest",
+    "DKIM signature": "DKIM-Signatur",
+    "Test message": "Testnachricht",
+    Delivery: "Zustellung",
+    "Waiting for the delivery result...": "Warten auf das Zustellergebnis...",
+    "via {host}": "über {host}",
+    "Automatic updates stopped after 2 minutes; see the message trace.":
+      "Automatische Aktualisierung nach 2 Minuten beendet; siehe Nachrichtenverfolgung.",
+    "Publish the DKIM TXT record exactly as shown on the DKIM page, or activate the key whose record is published.":
+      "Den DKIM-TXT-Eintrag genau wie auf der DKIM-Seite angezeigt veröffentlichen oder den Schlüssel aktivieren, dessen Eintrag veröffentlicht ist.",
+    "Get or renew a certificate that covers the mail hostname (ACME, or upload on the certificates page).":
+      "Ein Zertifikat beschaffen oder erneuern, das den Mail-Hostnamen abdeckt (ACME oder Hochladen auf der Zertifikatsseite).",
+    "Check the sender mailbox, sending limits and outbound rules, then the message trace for the delivery attempt.":
+      "Absenderpostfach, Sendelimits und ausgehende Regeln prüfen, dann die Nachrichtenverfolgung für den Zustellversuch.",
     "The first check is running.": "Die erste Prüfung läuft.",
     "Not checked yet.": "Noch nicht geprüft.",
     "Last check {time}; IPs from {source}.": "Letzte Prüfung {time}; IPs aus {source}.",
@@ -547,8 +579,8 @@
     "A read-only token can only read (GET requests).": "Ein Nur-Lesen-Token kann nur lesen (GET-Anfragen).",
     "Last used": "Zuletzt verwendet",
     Owner: "Besitzer",
-    "No address is blocked. Repeated failed IMAP, POP3 or ManageSieve sign-ins block an address; the limits are under permissions > security.":
-      "Keine Adresse ist gesperrt. Wiederholt fehlgeschlagene IMAP-, POP3- oder ManageSieve-Anmeldungen sperren eine Adresse; die Grenzen stehen unter Berechtigungen > Sicherheit.",
+    "No address is blocked. Repeated failed IMAP or ManageSieve sign-ins block an address; the limits are under permissions > security.":
+      "Keine Adresse ist gesperrt. Wiederholt fehlgeschlagene IMAP- oder ManageSieve-Anmeldungen sperren eine Adresse; die Grenzen stehen unter Berechtigungen > Sicherheit.",
     "two-factor sign-in": "Zwei-Faktor-Anmeldung",
     "Require two-factor sign-in for admin accounts": "Zwei-Faktor-Anmeldung für Admin-Konten verlangen",
     "ADMIN_REQUIRE_MFA=true in the server environment keeps this on.":
@@ -570,7 +602,7 @@
     "Within (seconds)": "Innerhalb von (Sekunden)",
     "60 to 86400.": "60 bis 86400.",
     "Block for (seconds)": "Sperren für (Sekunden)",
-    "60 to 604800. Applies to IMAP, POP3 and ManageSieve.": "60 bis 604800. Gilt für IMAP, POP3 und ManageSieve.",
+    "60 to 604800. Applies to IMAP and ManageSieve.": "60 bis 604800. Gilt für IMAP und ManageSieve.",
     "SMTP, webmail, calendar and ActiveSync sign-ins pause for the window after the same number of failures (now {attempts} in {window} s). Admin sign-ins have their own fixed limit.":
       "SMTP-, Webmail-, Kalender- und ActiveSync-Anmeldungen pausieren nach ebenso vielen Fehlversuchen für das Zeitfenster (derzeit {attempts} in {window} s). Admin-Anmeldungen haben eine eigene feste Grenze.",
     "Lockout settings saved.": "Sperreinstellungen gespeichert.",
@@ -598,8 +630,8 @@
     Target: "Ziel",
     "No audit entries match.": "Keine passenden Protokolleinträge.",
     "App passwords": "App-Kennwörter",
-    "Extra passwords for mail apps (IMAP, POP3, SMTP, calendars and contacts, ActiveSync). They never open the webmail. Revoking one stops only the app that uses it.":
-      "Zusätzliche Kennwörter für Mail-Apps (IMAP, POP3, SMTP, Kalender und Kontakte, ActiveSync). Sie öffnen nie das Webmail. Ein Widerruf stoppt nur die App, die es verwendet.",
+    "Extra passwords for mail apps (IMAP, SMTP, calendars and contacts, ActiveSync). They never open the webmail. Revoking one stops only the app that uses it.":
+      "Zusätzliche Kennwörter für Mail-Apps (IMAP, SMTP, Kalender und Kontakte, ActiveSync). Sie öffnen nie das Webmail. Ein Widerruf stoppt nur die App, die es verwendet.",
     "Forward-only addresses have no mailbox to sign in to.": "Reine Weiterleitungsadressen haben kein Postfach zum Anmelden.",
     "{name} - created {created}, last used {used}": "{name} - erstellt {created}, zuletzt verwendet {used}",
     Revoke: "Widerrufen",

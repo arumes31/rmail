@@ -225,6 +225,20 @@ fn apply_folder(
     budget: &mut usize,
     summary: &mut Summary,
 ) -> Result<(), MailboxError> {
+    // The bindings read at the start of the run still hold: a folder (or a
+    // parent it inherits from) renamed over or recreated meanwhile is skipped.
+    let mut path = folder;
+    loop {
+        if let Some(&bound) = validity.get(path)
+            && mailbox.uid_validity(path)? != Some(bound)
+        {
+            return Ok(());
+        }
+        match path.rsplit_once('.') {
+            Some((parent, _)) => path = parent,
+            None => break,
+        }
+    }
     if let Some(days) = effective(policies, validity, folder, Kind::Retention) {
         let uids = older_than(mailbox, folder, days, last_stop(folder), now, *budget)?;
         if !uids.is_empty() {
