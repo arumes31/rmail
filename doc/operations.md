@@ -42,7 +42,8 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   file is accessible by group or others. The key is in no backup; keep a copy off the host together with
   `rmail.compose.env`, or the sealed values in every database dump are lost.
 - **Step-up for destructive admin actions**: deleting anything, emptying a
-  mailbox, wiping a mobile device or flushing Redis needs the admin's password
+  mailbox, wiping a mobile device, flushing Redis or signing in as a user
+  (full admin accounts only) needs the admin's password
   (and TOTP code) proven in the last 5 minutes (`POST
   /api/v1/admin/session/reauth`, also open to domain admins); the admin
   center asks for it and retries. API tokens are not asked. App passwords: at most 20 created per mailbox per
@@ -255,6 +256,19 @@ instead of root: run `sudo chown -R 999:999 backups/db` before updating, or
 dumps fail (its healthcheck turns unhealthy). Redis has a healthcheck and
 rspamd waits for it.
 
+The build carries a version, `0.1.<commits on main>+<short sha>`, shown by
+`rmail --version`, `/version`, the admin center footer and system page and
+the webmail settings. `scripts/update.sh` sets it on its own (compose passes
+`RMAIL_BUILD_VERSION` as the `RMAIL_VERSION` build arg); for a hand-made build
+run, in a full clone (not shallow):
+
+```sh
+docker build --build-arg RMAIL_VERSION=$(scripts/version.sh) --target runtime -t rmail:<sha> .
+```
+
+Without the argument the version reads `0.1.0-dev`. Published images carry it
+too, also as the `org.opencontainers.image.version` label.
+
 `scripts/test-update.sh` exercises both paths against a real PostgreSQL in a
 throwaway compose project (needs Docker; removes everything afterwards): a
 successful update, and a broken image whose migration changes the schema and
@@ -447,6 +461,224 @@ folder and item IDs, which rmail's IDs do not match, so it is not imported.
 Most phones start over by themselves after rmail rejects the old sync key; if
 one keeps showing a sync error, remove the account on the phone and add it
 again once.
+
+## Troubleshooting
+
+A short runbook for the usual incidents. Commands assume the compose example
+in the repository root; `dc` stands for
+`docker compose --env-file rmail.compose.env`. First steps every time:
+`dc ps` (health), `dc logs --tail 200 rmail` (startup errors and login audit
+lines), and the admin center overview (tiles for queue, certificate, disk,
+blocklists, scanners).
+
+### Expired certificate
+
+What rmail does: it reloads `TLS_CERT_FILE`/`TLS_KEY_FILE` every
+`TLS_RELOAD_INTERVAL` seconds (with `NPM_CERT_SYNC_ENABLED=true` it copies
+Nginx Proxy Manager's certificate every `NPM_CERT_SYNC_INTERVAL` seconds
+instead). A new file is used only when it is complete and valid now; an
+expired or broken one is rejected and the previous certificate keeps
+serving. At startup there is no previous one: rmail exits with "TLS initial
+material is invalid or unavailable" (`InvalidValidity` in the log for an
+expired certificate). Alerting and the certificates page warn before expiry.
+
+1. See what clients get (SMTP, IMAP, HTTPS):
+
+   ```sh
+   openssl s_client -connect mail.example.com:465 -servername mail.example.com </dev/null 2>/dev/null | openssl x509 -noout -subject -enddate
+   openssl s_client -starttls smtp -connect mail.example.com:25 </dev/null 2>/dev/null | openssl x509 -noout -enddate
+   openssl s_client -connect mail.example.com:993 </dev/null 2>/dev/null | openssl x509 -noout -enddate
+   openssl x509 -in certs/fullchain.pem -noout -enddate -ext subjectAltName
+   ```
+
+2. Renew at the source:
+   - **ACME in rmail**: servers > certificates shows the last attempt and its
+     error; fix the cause (port 80 reachable for HTTP-01, DNS API token for
+     DNS-01) and press "Renew now" (refused within 10 minutes of the last
+     attempt and during failure backoff).
+   - **Nginx Proxy Manager**: renew the certificate in NPM. With
+     `NPM_CERT_SYNC_ENABLED` rmail picks it up within one sync interval;
+     with a host copy job (for example a certsync cron/script), run it and
+     check that `certs/` (`RMAIL_CERTS`) holds the new `fullchain.pem` and
+     `privkey.pem`, readable by uid 10001.
+   - **Files**: copy the new `fullchain.pem` (leaf plus chain) and
+     `privkey.pem` into `certs/`.
+3. Wait one reload interval (or `dc restart rmail`) and repeat step 1.
+
+### rmail does not start
+
+1. `dc logs --tail 100 rmail`: rmail names the setting it refuses
+   (`<NAME> must ...`, missing `RMAIL_SECRET_KEY_FILE`, a key file readable by
+   group/others, TLS material, `cannot bind ...`).
+2. `dc run --rm rmail check-config` validates the environment without
+   network or file access.
+3. `dc ps`: rmail waits for `migrate`; when `migrate` failed, read
+   `dc logs migrate` (database reachable, `MIGRATION_DATABASE_URL`,
+   `RMAIL_MIGRATOR_PASSWORD`).
+4. After an update that does not come up, `scripts/update.sh` rolls back on
+   its own; otherwise start the previous image:
+   `docker tag rmail:previous rmail:latest && dc up -d --no-build rmail`.
+
+### Port already in use
+
+"cannot bind ..." in the log, or `docker compose up` failing with "address
+already in use":
+
+```sh
+sudo ss -ltnp | grep -E ':(25|80|143|443|465|587|993|4190|8080)\b'
+```
+
+Stop the other service (often a host Postfix/Exim on 25, a host Dovecot on
+143/993, or a second rmail stack), or change the published port in
+`compose.yaml`. Inside the container the `*_BIND` variables pick the
+addresses; ports below 1024 work because compose grants rmail
+`NET_BIND_SERVICE`, so keep that `cap_add`.
+
+### Database unreachable
+
+Symptoms: readiness `503`, "database unavailable" answers, `rmail healthcheck
+database` failing, the admin system page showing the database as not
+reachable.
+
+```sh
+dc ps postgres
+dc logs --tail 100 postgres
+dc exec rmail rmail healthcheck database
+dc exec postgres pg_isready -U postgres
+```
+
+Common causes: PostgreSQL out of disk (see below), a changed
+`RMAIL_APP_PASSWORD` in `rmail.compose.env` that no longer matches the role
+(set it back or `ALTER ROLE rmail_app PASSWORD ...`), too many connections
+(the system page lists them). Mail is not lost meanwhile: the MX answers
+`451` and senders retry; accepted mail is in the spool under `/data`.
+
+### Disk full
+
+`rmail healthcheck disk` fails (container unhealthy, alert "free space")
+below `MIN_FREE_BYTES` free on `/data` (compose default 2 GiB) or below 1 %
+free inodes.
+
+```sh
+df -h data backups postgres; df -i data
+du -xsh data/* | sort -h | tail
+docker system df
+```
+
+- `/data`: large mailboxes (quota page), `deleted-mail/` (archived mailboxes,
+  purged after 30 days; delete older ones by hand if needed), the queue
+  spool (see "Queue growing").
+- Backup disk: `backups/files` keeps `BACKUP_KEEP` full copies; lower it or
+  move old ones off the host. `backups/db/pre-update-*.dump` are never pruned.
+- Docker: old images (`docker image prune` removes dangling ones only; keep
+  `rmail:previous`).
+
+Raise `MIN_FREE_BYTES` rather than lower it: it is the margin that keeps
+delivery from failing halfway.
+
+### Queue growing
+
+Admin center: queue (filter by state, domain, age; open a job for its last
+error), overview tile, alert "queue backlog". The queue page's deferred
+reason is the remote server's answer or the local error.
+
+- Many jobs for one domain with `4xx`: the remote side throttles or
+  greylists; they retry on their own. Check that domain's MX with the DNS
+  lookup tool.
+- DNS errors for every domain: `OUTBOUND_DNS_SERVER` is down or wrong; test
+  with `dig @<resolver> mx gmail.com`.
+- Connection timeouts everywhere: outbound port 25 blocked by the provider,
+  or the IP is blocklisted (next section).
+- "Retry" makes a job due now; delete only spam that should not leave.
+  A spam wave from one account fills the queue too: see "Spam wave".
+
+### Outbound IP blocklisted
+
+Blocklist monitoring (servers > DNS health, every 6 hours or "Check now")
+shows a banner and overview tile when a server IP is listed; `rmail
+healthcheck dnsbl` checks from the CLI. "Check not possible" means the
+resolver is refused (Spamhaus refuses public resolvers): use your own
+`OUTBOUND_DNS_SERVER`.
+
+1. Find and stop the cause first: a compromised account (message trace by
+   sender, sending limits, sign-ins), an open form relaying through
+   submission, or a forwarding rule sending spam on.
+2. Request delisting at the list's own lookup page (Spamhaus:
+   check.spamhaus.org; SpamCop expires on its own after 24 h; Barracuda:
+   barracudacentral.org/rbl/removal-request).
+3. Check reverse DNS and DNS health (PTR, SPF, DKIM, DMARC) so the IP looks
+   like a mail server.
+
+### Spam wave / password spraying
+
+- **Inbound spam wave**: the quarantine page and traffic reports show it; add
+  the senders/domains to the block lists, tighten rspamd scores, and set
+  `MX_DNSBL_ZONES` if no IP list is checked yet.
+- **Outbound spam from an account**: in the mailbox, "Sign out everywhere",
+  change the password, revoke app passwords, disable the mailbox if needed;
+  delete its queued spam (queue, filter by sender). Its sending limits and
+  the message trace show the volume.
+- **Password spraying**: failed sign-ins are throttled per client and
+  account (permissions > security: attempts, window, block time) for SMTP,
+  IMAP, webmail, DAV and ActiveSync; the sign-ins page and the login audit
+  lines (`dc logs rmail | grep -i auth`) show the sources. Make sure
+  `HTTP_TRUSTED_PROXIES` is right, or one attacker locks out everyone behind
+  the proxy. Restrict the admin center with the admin IP allowlist and
+  require TOTP/passkeys (`ADMIN_REQUIRE_MFA`). Block persistent source
+  networks at the firewall.
+
+### Restore from backup
+
+Files (mail, DKIM keys, DAV, Sieve, TLS, quarantine) come from the file
+backups in `backups/files/rmail-<time>`; accounts, settings and the queue
+metadata from the PostgreSQL dumps in `backups/db`. File backups are a
+manifest plus hashed objects, so always restore into a new directory first:
+
+```sh
+mkdir restore && sudo chown 10001:10001 restore
+dc run --rm -v "$PWD/restore:/restore" rmail backup restore /backups/rmail-<time> /restore/data
+```
+
+(`rmail backup restore <backup-dir> <new-data-dir>` refuses an existing
+target and checks every hash.)
+
+- **Whole server**: stop the stack (`dc down`), restore the newest database
+  dump (`pg_restore --clean` into the `rmail` database as the owner), move
+  the old `data/` aside, move `restore/data` in its place
+  (`chown -R 10001:10001`), `dc up -d`.
+- **One mailbox**: copy `restore/data/domains/<domain>/<user>/Maildir`
+  over the live one's folders while the mailbox is not in use (or into a
+  new folder such as `.Restored/` with its own `cur/new/tmp`); IMAP and the
+  webmail see the files on the next refresh.
+- **One message**: find it in the restored Maildir (`grep -rl
+  'Message-ID: <...>' restore/data/domains/<domain>/<user>/Maildir`) and
+  copy the file into the live `Maildir/new/` (owner 10001).
+- A mailbox deleted in the admin center within 30 days is still under
+  `data/deleted-mail/`; move its folder back to `data/domains/<domain>/<user>`
+  after re-creating the mailbox.
+
+### DNS records missing
+
+Servers > DNS health (DNS wizard) lists, per domain, the records to publish
+(MX, SPF, DKIM, DMARC, optional autoconfig/autodiscover, PTR) with the live
+value and whether it matches; "Test setup" also verifies a DKIM signature
+against live DNS and can send a real test message. Publish what is marked
+missing at your DNS provider, wait for the TTL, and check again. The PTR
+record is set at the provider of the server's IP, not in the domain's zone.
+
+### Alerts not arriving
+
+1. Reporting > alerting: alerting is off by default; check it is on, the
+   channels are filled in, and press "Send test alert"
+   (`POST /api/v1/admin/alerts/test`).
+2. Mail alerts go through the queue with a null sender: look for them in the
+   queue and message trace; a remote server that refuses null senders or
+   a blocklisted IP stops them.
+3. Webhooks must be `https://` to a public address, answer within 10 s and
+   not redirect.
+4. The container itself dying cannot alert from inside: set `HEARTBEAT_URL`
+   to an external dead-man's switch, and alert on `backups/db/.last-ok` and
+   the container health from the host.
 
 ## Other commands
 
