@@ -35,8 +35,9 @@ and runs as an unprivileged user on a read-only root file system.
 - **Admin center**: domains, mailboxes, aliases, shared mailboxes, quotas,
   DKIM keys, a DNS check, the queue, quarantine, message trace and an audit
   log, with roles, TOTP and passkeys for admins.
-- **Built to run unattended**: TLS reload without restarts, ACME, file and
-  database backups, health checks, and staged updates that roll back on
+- **Built to run unattended**: TLS reload without restarts, ACME, incremental
+  verified file backups (restore a mailbox or a message from the admin
+  center), database backups, health checks, and staged updates that roll back on
   failure.
 
 The full list, protocol by protocol, is in [doc/features.md](doc/features.md).

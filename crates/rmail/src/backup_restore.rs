@@ -283,9 +283,6 @@ pub fn restore(
                     report.restored += 1;
                     bytes += message.entry.bytes;
                     uniques.insert(unique.to_owned());
-                    if let (Some(live), Some(id)) = (ids.as_mut(), id) {
-                        live.insert(id);
-                    }
                 }
                 Err(MaildirError::Conflict) => report.skipped += 1,
                 Err(_) => report.failed += 1,
@@ -309,21 +306,18 @@ fn open_or_create(root: &Path, folder: &str) -> Result<Maildir, MaildirError> {
     let directory = root.join(folder);
     if std::fs::symlink_metadata(&directory).is_err() {
         Maildir::create(root)?;
-        match crate::maildir_mailbox::folder_name_from_dir(folder) {
-            Some(name) => {
-                let mut mailbox = crate::maildir_mailbox::MaildirMailbox::open(
-                    root,
-                    crate::maildir_mailbox::MaildirMailboxLimits::default(),
-                )
-                .map_err(|_| MaildirError::Io)?;
-                let _ = mailbox.create_mailbox(&name);
-            }
-            None => {
-                Maildir::create(&directory)?;
-            }
+        if let Some(name) = crate::maildir_mailbox::folder_name_from_dir(folder)
+            && let Ok(mut mailbox) = crate::maildir_mailbox::MaildirMailbox::open(
+                root,
+                crate::maildir_mailbox::MaildirMailboxLimits::default(),
+            )
+        {
+            let _ = mailbox.create_mailbox(&name);
         }
     }
-    Maildir::open(directory)
+    // Past the subscription limit (or an odd name) the folder is still made,
+    // just not subscribed.
+    Maildir::create(directory)
 }
 
 #[cfg(test)]

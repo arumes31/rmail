@@ -579,7 +579,11 @@ impl BackupWeb {
 
     /// Verify backup `name`, keep the result and alert on a failure.
     fn run_verify(&self, name: &str) {
-        let result = backup::verify(&self.target.join(name));
+        // Repair (set bad objects aside) only while no other process
+        // writes the store.
+        let lock = backup::lock_store(&self.target.join(backup::STORE));
+        let result = backup::verify(&self.target.join(name), lock.is_ok());
+        drop(lock);
         let mut record = json!({ "at": crate::util::unix_now(), "backup": name });
         match result {
             Ok(summary) => {
@@ -742,7 +746,8 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     if let [_, command, backup] = args
         && command == "verify"
     {
-        let summary = backup::verify(Path::new(backup)).map_err(|error| error.to_string())?;
+        let summary =
+            backup::verify(Path::new(backup), false).map_err(|error| error.to_string())?;
         println!(
             "{} objects, {} bytes verified, {} failed",
             summary.objects, summary.bytes, summary.failed
@@ -938,5 +943,107 @@ mod tests {
         );
         assert!(!valid_name("objects") && !valid_name("../x") && !valid_name(".last-ok"));
         assert!(valid_name("rmail-20261102-000000"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browsing_needs_a_full_admin_and_a_restore_drops_the_message() {
+        use crate::admin_session::{Role, SessionAuthorizer, SessionStore};
+        use axum::body::Body;
+        use axum::http::{Request, header};
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let maildir = data.join("mail/example.test/ann/Maildir");
+        for sub in ["cur", "new", "tmp"] {
+            std::fs::create_dir_all(maildir.join(sub)).unwrap();
+        }
+        std::fs::write(
+            maildir.join("cur/1700000001.a.host:2,S"),
+            b"Subject: hi\r\n\r\nx\r\n",
+        )
+        .unwrap();
+        let target = root.path().join("backups");
+        let sessions = Arc::new(SessionStore::new(Default::default()).unwrap());
+        let now = crate::failure_throttle::now_ms();
+        let (admin, _, _) = sessions.grant(Role::Admin, None, now).unwrap();
+        let (viewer, _, _) = sessions.grant(Role::Viewer, None, now).unwrap();
+        let gate: Arc<dyn AdminAuthorizer + Send + Sync> =
+            Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin));
+        let web = Arc::new(BackupWeb::new(data, target.clone(), gate.clone()).unwrap());
+        web.run_backup("rmail-20261101-000000");
+        std::fs::remove_file(maildir.join("cur/1700000001.a.host:2,S")).unwrap();
+        let app = crate::admin_api::with_auth_scoped(web.clone().router(), gate, Some(sessions));
+        let call = |method: &str, uri: &str, token: &str, body: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        let base = "/api/v1/admin/backups/rmail-20261101-000000";
+        assert_eq!(
+            call("GET", "/api/v1/admin/backups", &viewer, "").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call("GET", &format!("{base}/mailboxes"), &viewer, "").await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call("GET", &format!("{base}/mailboxes"), &admin, "").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call("GET", "/api/v1/admin/backups/rmail-1/mailboxes", &admin, "").await,
+            StatusCode::NOT_FOUND
+        );
+        let mailbox = "mail/example.test/ann/Maildir";
+        assert_eq!(
+            call(
+                "GET",
+                &format!("{base}/messages?mailbox={mailbox}"),
+                &admin,
+                ""
+            )
+            .await,
+            StatusCode::OK
+        );
+        let body = format!(
+            r#"{{"mailbox":"{mailbox}","folder":"","messages":["1700000001.a.host:2,S"]}}"#
+        );
+        // A job holds the lock: 409.
+        web.running.store(true, Ordering::Release);
+        let restore = format!("{base}/restore");
+        assert_eq!(
+            call("POST", &restore, &admin, &body).await,
+            StatusCode::CONFLICT
+        );
+        web.running.store(false, Ordering::Release);
+        assert_eq!(
+            call("POST", &restore, &viewer, &body).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call("POST", &restore, &admin, &body).await,
+            StatusCode::ACCEPTED
+        );
+        let restored = maildir.join("cur/1700000001.a.host:2,S");
+        for _ in 0..100 {
+            if restored.is_file() && !web.running.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(restored.is_file());
+        let last = web.last_restore.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            (last["restored"].clone(), last["mailbox"].clone()),
+            (json!(1), json!("ann@example.test"))
+        );
     }
 }

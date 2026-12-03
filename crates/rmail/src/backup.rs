@@ -32,7 +32,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -201,7 +201,10 @@ pub fn lock_store(store: &Path) -> Result<File, BackupError> {
         .truncate(false)
         .open(store.join(".lock"))
         .map_err(|_| BackupError::Io)?;
-    file.try_lock().map_err(|_| BackupError::Busy)?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => BackupError::Busy,
+        std::fs::TryLockError::Error(_) => BackupError::Io,
+    })?;
     Ok(file)
 }
 
@@ -290,10 +293,7 @@ impl Writer<'_> {
     }
 
     fn store(&mut self, source: &Path, remaining: u64) -> Result<(u64, String), BackupError> {
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .store
-            .join(format!(".tmp.{}.{counter}", std::process::id()));
+        let tmp = self.store.join(format!(".tmp.{}", temp_suffix()));
         let outcome = (|| {
             let (bytes, hash) = copy_hash(source, &tmp, remaining)?;
             let object = object_in(self.store, &hash);
@@ -616,7 +616,10 @@ pub struct VerifySummary {
 }
 
 /// Re-read every object `backup` references and check it against the manifest.
-pub fn verify(backup: &Path) -> Result<VerifySummary, BackupError> {
+/// With `repair` (under [`lock_store`]) a bad shared object is renamed to
+/// `<hash>.bad`, so the next backup reads the file again instead of
+/// referencing the damaged copy.
+pub fn verify(backup: &Path, repair: bool) -> Result<VerifySummary, BackupError> {
     let manifest = Manifest::read(backup, BackupLimits::default())?;
     let mut seen = HashSet::new();
     let mut summary = VerifySummary::default();
@@ -636,6 +639,11 @@ pub fn verify(backup: &Path) -> Result<VerifySummary, BackupError> {
             summary.bytes += entry.bytes;
         } else {
             summary.failed += 1;
+            if repair && manifest.version == 2 && object.is_file() {
+                let mut aside = object.clone().into_os_string();
+                aside.push(".bad");
+                let _ = fs::rename(&object, aside);
+            }
         }
     }
     Ok(summary)
@@ -938,12 +946,17 @@ fn require_absent_absolute(path: &Path) -> Result<(), BackupError> {
 
 fn staging_path(target: &Path) -> Result<PathBuf, BackupError> {
     let parent = target.parent().ok_or(BackupError::InvalidPath)?;
+    Ok(parent.join(format!(".rmail-backup.{}.tmp", temp_suffix())))
+}
+
+/// `<pid>.<ns>.<n>`: a restarted container reuses its pid and counter, so the
+/// clock keeps names of an interrupted run from colliding.
+fn temp_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    Ok(parent.join(format!(
-        ".rmail-backup.{}.{}.tmp",
-        std::process::id(),
-        counter
-    )))
+    format!("{}.{nanos}.{counter}", std::process::id())
 }
 
 fn copy_hash(source: &Path, target: &Path, remaining: u64) -> Result<(u64, String), BackupError> {
@@ -1332,7 +1345,7 @@ mod tests {
             fs::read(restored.join("mail/a/Maildir/cur/1:2,S")).unwrap(),
             b"one"
         );
-        assert_eq!(verify(&old).unwrap().failed, 0);
+        assert_eq!(verify(&old, false).unwrap().failed, 0);
         assert_eq!(manifest_totals(&old), Some((1, 6)));
 
         let (_source_root, source) = source();
@@ -1398,7 +1411,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            verify(&backup).unwrap(),
+            verify(&backup, false).unwrap(),
             VerifySummary {
                 objects: 2,
                 bytes: 29,
@@ -1412,8 +1425,24 @@ mod tests {
             .find(|entry| !entry.directory)
             .unwrap();
         fs::write(manifest.object(file), b"Subject: y\r\n\r\nbody\r\n").unwrap();
-        let report = verify(&backup).unwrap();
+        let report = verify(&backup, false).unwrap();
         assert_eq!((report.objects, report.failed), (2, 1));
+        // Without repair the next backup would reference the damaged copy;
+        // with it the file is read and stored again.
+        assert_eq!(verify(&backup, true).unwrap().failed, 1);
+        create(
+            &source,
+            &root.path().join("b2"),
+            &["mail", "queue"],
+            BackupLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(verify(&root.path().join("b2"), false).unwrap().failed, 0);
+        assert_eq!(
+            verify(&backup, false).unwrap().failed,
+            0,
+            "same contents, same object"
+        );
 
         let store = store_for(&backup).unwrap();
         let lock = lock_store(&store).unwrap();
