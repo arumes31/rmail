@@ -451,6 +451,7 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=55).collect::<Vec<_>>());
+        // 56 and 57 are reserved for changes on other branches.
+        assert_eq!(versions, (1..=55).chain([58]).collect::<Vec<_>>());
     }
 }
