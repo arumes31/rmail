@@ -104,6 +104,7 @@ pub mod remote_domains;
 pub mod reputation_store;
 pub mod rmail_http;
 pub mod rspamd;
+pub mod search_index;
 pub mod secret_box;
 pub mod sender_lists;
 pub mod setup_test;
