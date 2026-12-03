@@ -1289,7 +1289,13 @@ async fn create_event(
             "sending invitations is not available",
         );
     }
-    let kinds = resource_kinds(state.pool.as_ref(), &invitees).await;
+    // Only the user's own domain: the event must not reveal other domains' resources.
+    let colleagues: Vec<String> = invitees
+        .iter()
+        .filter(|a| crate::freebusy::same_domain(a, &user))
+        .cloned()
+        .collect();
+    let kinds = resource_kinds(state.pool.as_ref(), &colleagues).await;
     let uid = new_uid();
     let mut ics = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rmail//Web//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\

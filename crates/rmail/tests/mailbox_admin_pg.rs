@@ -1020,6 +1020,45 @@ async fn extras_contract(
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    // A resource flag (migration 0059): set, listed, seen by the directory.
+    let (status, _) = call(
+        router,
+        "POST",
+        mailboxes,
+        Some(r#"{"address":"bob@native.test","resource":"room","capacity":8}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, list) = call(router, "GET", mailboxes, None).await;
+    let bob = list["mailboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["address"] == "bob@native.test")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (bob["resource"].clone(), bob["capacity"].clone()),
+        ("room".into(), 8.into())
+    );
+    let resource_directory = Arc::new(PgDirectory::new(app.clone()));
+    let flags = tokio::task::spawn_blocking(move || {
+        (
+            resource_directory.is_resource("BOB@native.test").unwrap(),
+            resource_directory.is_resource("team@native.test").unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(flags, (true, false));
+    let (status, _) = call(
+        router,
+        "POST",
+        mailboxes,
+        Some(r#"{"address":"bob@native.test","resource":"bus"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     for address in ["bob@native.test", "team@native.test"] {
         let (status, _) = call(router, "DELETE", &format!("{mailboxes}/{address}"), None).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{address}");
@@ -1027,6 +1066,7 @@ async fn extras_contract(
     for sql in [
         "SELECT count(*) FROM rmail.mailbox_shares",
         "SELECT count(*) FROM rmail.alias_expiry",
+        "SELECT count(*) FROM rmail.mailbox_resources",
         "SELECT count(*) FROM rmail.mailbox_last_seen WHERE address = 'bob@native.test'",
     ] {
         let left: i64 = sqlx::query_scalar(sql).fetch_one(app).await.unwrap();

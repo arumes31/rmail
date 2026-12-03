@@ -167,6 +167,19 @@ pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&s
     out
 }
 
+/// The start of the series (or single event) in `text`, the first VEVENT
+/// without RECURRENCE-ID.
+pub fn first_start(text: &str) -> Option<Timestamp> {
+    let events = crate::pim::vevents(text);
+    let event = events.iter().find(|e| e.get("RECURRENCE-ID").is_none())?;
+    let (_, params, value) = event.get("DTSTART")?;
+    let value = value.trim();
+    match tzid(params).filter(|_| !value.ends_with('Z') && value.len() > 8) {
+        Some(id) => crate::ical_tz::instant_in(value, &crate::ical_tz::file_zone(text, id)?),
+        None => crate::ical_tz::instant(value, None),
+    }
+}
+
 /// Sorted, with overlapping periods of the same kind merged.
 fn merged(mut busy: Vec<Busy>) -> Vec<Busy> {
     busy.sort_by_key(|b| (b.tentative, b.start, b.end));

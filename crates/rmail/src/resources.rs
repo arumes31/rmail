@@ -3,7 +3,8 @@
 //! An admin flags a mailbox as a resource (`rmail.mailbox_resources`, kind
 //! room or equipment, optional capacity). When submission queues an iMIP
 //! REQUEST that invites a resource, [`book_submitted`] answers for it:
-//! the slot free (its own calendars, over the next [`HORIZON_DAYS`]) files
+//! the slot free (its own calendars, from now to [`HORIZON_DAYS`] after the
+//! event starts) files
 //! the event in the resource's calendar and REPLYs ACCEPTED; a conflict
 //! REPLYs DECLINED with a COMMENT naming the conflicting time only. An
 //! updated REQUEST moves the booking (or declines and removes it), a CANCEL
@@ -128,7 +129,9 @@ fn request(
     }
     let uid = crate::itip::event_value(&crate::itip::unfold(ics), "UID")?;
     let from = jiff::Timestamp::from_second(i64::try_from(now).ok()?).ok()?;
-    let to = from
+    // From the later of now and the event's start, so a far-off one is checked too.
+    let anchor = crate::freebusy::first_start(ics).map_or(from, |start| start.max(from));
+    let to = anchor
         .checked_add(jiff::SignedDuration::from_hours(24 * HORIZON_DAYS))
         .ok()?;
     let _guard = BOOKINGS
@@ -137,6 +140,12 @@ fn request(
     let path = crate::itip::invite_path(dav_root, resource, ics, &[resource.to_owned()]).ok()?;
     let wanted = crate::freebusy::texts_busy([ics], from, to, None);
     let taken = crate::freebusy::owner_busy(dav_root, resource, from, to, Some(&uid))?;
+    // Free/busy lists are capped: a cut list cannot prove the slot free.
+    if wanted.len() >= crate::freebusy::MAX_PERIODS || taken.len() >= crate::freebusy::MAX_PERIODS {
+        crate::itip::file_invite(&path, ics, resource, "DECLINED").ok()?;
+        let comment = "Too many bookings in this period to check".to_owned();
+        return Some(("DECLINED", Some(comment)));
+    }
     let conflict = wanted.iter().find_map(|w| {
         taken
             .iter()
@@ -397,6 +406,52 @@ ATTENDEE:mailto:bob@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         );
         assert!(book(root, "bob@x.test", &hijack).is_empty());
         assert!(stored(root)[0].contains("ORGANIZER:mailto:team@x.test"));
+    }
+
+    #[test]
+    fn far_future_bookings_are_checked_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Two years ahead, past the horizon from now.
+        let first = request_mail(
+            "f1",
+            "ann@x.test",
+            "20281102T090000Z",
+            "20281102T100000Z",
+            0,
+        );
+        assert!(reply_text(&book(root, "ann@x.test", &first)[0]).contains("PARTSTAT=ACCEPTED"));
+        let second = request_mail(
+            "f2",
+            "bob@x.test",
+            "20281102T093000Z",
+            "20281102T103000Z",
+            0,
+        );
+        assert!(reply_text(&book(root, "bob@x.test", &second)[0]).contains("PARTSTAT=DECLINED"));
+    }
+
+    #[test]
+    fn a_web_calendar_meeting_books_the_room() {
+        // The shape `pim::create_event` writes for a meeting with a room.
+        let event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rmail//Web//EN\r\nBEGIN:VEVENT\r\n\
+UID:w1\r\nDTSTAMP:20261020T000000Z\r\nSUMMARY:Plan\r\nDTSTART:20261102T090000Z\r\nDTEND:20261102T100000Z\r\n\
+ORGANIZER:mailto:ann@x.test\r\n\
+ATTENDEE;CUTYPE=ROOM;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:room@x.test\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let mails = crate::itip::plan(None, Some(event), NOW, |a| a == "ann@x.test");
+        assert_eq!(mails.len(), 1);
+        assert_eq!(mails[0].recipients, ["room@x.test"]);
+        let message = crate::itip::compose(
+            &mails[0].from,
+            &mails[0].recipients,
+            mails[0].method,
+            &mails[0].ics,
+            NOW,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let booked = book(dir.path(), "ann@x.test", &message);
+        assert!(reply_text(&booked[0]).contains("PARTSTAT=ACCEPTED"));
     }
 
     #[test]
