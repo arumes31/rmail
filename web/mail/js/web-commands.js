@@ -557,13 +557,17 @@ function advancedSearch(anchor) {
 // The search syntax, opened by the ? next to the box.
 const SEARCH_HELP = [
   ["from:anna", "Sender"],
-  ["to:bob  cc:bob", "To or Cc"],
+  ["to:bob", "To or Cc"],
+  ["cc:bob", "To or Cc (like to:)"],
   ["subject:\"weekly report\"", "Subject"],
   ["body:invoice", "Message text only"],
   ["has:attachment", "With attachments"],
-  ["is:unread  is:flagged", "Unread or flagged mail"],
-  ["after:2026-01-01  before:2026-02-01", "Arrived on or after / before a day (YYYY-MM-DD)"],
-  ["larger:5M  smaller:200K", "Size (K, M or G)"],
+  ["is:unread", "Unread only"],
+  ["is:flagged", "Flagged only"],
+  ["after:2026-01-01", "Arrived on or after that day (YYYY-MM-DD)"],
+  ["before:2026-02-01", "Arrived before that day"],
+  ["larger:5M", "Larger than (K, M or G)"],
+  ["smaller:200K", "Smaller than (K, M or G)"],
   ["in:Sent", "Search that folder instead"],
   ["\"exact phrase\"", "Words in this order"],
 ];
@@ -581,7 +585,7 @@ function searchHelp(anchor) {
   const list = node("dl", "web-searchhelp");
   for (const [example, meaning] of SEARCH_HELP) list.append(node("dt", "", example), node("dd", "", t(meaning)));
   box.appendChild(list);
-  box.appendChild(node("p", "web-advsearch__hint", t("Combine them freely: every part must match. Plain words are looked for in senders, recipients, subject and text, from the start of a word, ignoring case and accents.")));
+  box.appendChild(node("p", "web-advsearch__hint", t("Combine them with spaces: a message must match every part (there is no OR). Plain words are looked for in senders, recipients, subject and text, from the start of a word, ignoring case and accents.")));
   anchor.setAttribute("aria-expanded", "true");
   const observer = new MutationObserver(() => {
     if (!box.isConnected) {

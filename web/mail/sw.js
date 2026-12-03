@@ -57,7 +57,10 @@ self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windows) => {
-      const open = windows.find((client) => new URL(client.url).pathname.startsWith(PAGE));
+      const open = windows.find((client) => {
+        const path = new URL(client.url).pathname;
+        return path === "/web" || path.startsWith(PAGE);
+      });
       return open ? open.focus() : self.clients.openWindow(PAGE);
     })
   );

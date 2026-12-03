@@ -475,16 +475,17 @@ pub(super) fn unsubscribe_links(header: &str) -> Option<Value> {
     (mailto.is_some() || https.is_some()).then(|| json!({"mailto": mailto, "https": https}))
 }
 
-/// The `https` link of an RFC 8058 one-click unsubscribe the server may POST
-/// to: `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, our own
-/// `Authentication-Results` (authserv-id `authserv`) with `dkim=pass` and
-/// `dmarc=pass`, and a
-/// `DKIM-Signature` of the From domain (or a parent of it) whose `h=` covers
-/// both List-Unsubscribe fields.
-/// shortcut: the recorded dkim=pass does not say which signature passed, so
-/// the covering signature is matched by its tags; record `header.d` and
-/// `header.h` per signature at delivery if this must be exact.
-pub(super) fn one_click_url(raw: &[u8], authserv: &str) -> Option<String> {
+/// An RFC 8058 one-click candidate: the `https` link and the
+/// `DKIM-Signature` fields that would vouch for it, as `(header field
+/// number, d=, s=)`. Needs `List-Unsubscribe-Post:
+/// List-Unsubscribe=One-Click`, our own `Authentication-Results`
+/// (authserv-id `authserv`) with `dkim=pass` and `dmarc=pass`, and
+/// signatures of the From domain (or a parent of it) whose `h=` covers both
+/// List-Unsubscribe fields. Their tags are only claims:
+/// [`verified_one_click`] checks the signatures themselves.
+type Candidate = (String, Vec<(usize, String, String)>);
+
+fn one_click_candidate(raw: &[u8], authserv: &str) -> Option<Candidate> {
     let fields = crate::mime::header_fields(crate::mime::split(raw).0);
     let post = crate::mime::header(&fields, "list-unsubscribe-post")?;
     if !post
@@ -502,23 +503,73 @@ pub(super) fn one_click_url(raw: &[u8], authserv: &str) -> Option<String> {
         return None;
     }
     let from = crate::dkim::from_domain(raw)?;
-    let covered = fields
+    let label = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_';
+    let normalized = crlf(raw);
+    let (headers, _) = crate::dkim::split_message(&normalized)?;
+    let signatures: Vec<(usize, String, String)> = headers
         .iter()
-        .filter(|(name, _)| name == "dkim-signature")
-        .any(|(_, value)| {
-            let domain = crate::dkim::tag_value(value, "d")
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let signed = crate::dkim::tag_value(value, "h")
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let signed: Vec<&str> = signed.split(':').collect();
-            domain.contains('.')
+        .enumerate()
+        .filter_map(|(at, field)| {
+            let (name, value) = field.split_once(':')?;
+            if !name.trim().eq_ignore_ascii_case("dkim-signature") {
+                return None;
+            }
+            let domain = crate::dkim::tag_value(value, "d")?.to_ascii_lowercase();
+            let selector = crate::dkim::tag_value(value, "s")?;
+            let signed = crate::dkim::tag_value(value, "h")?.to_ascii_lowercase();
+            let signed: Vec<&str> = signed.split(':').map(str::trim).collect();
+            (domain.contains('.')
+                && domain.chars().all(label)
+                && !selector.is_empty()
+                && selector.chars().all(label)
                 && (from == domain || from.ends_with(&format!(".{domain}")))
                 && signed.contains(&"list-unsubscribe")
-                && signed.contains(&"list-unsubscribe-post")
-        });
-    covered.then_some(url)
+                && signed.contains(&"list-unsubscribe-post"))
+            .then_some((at, domain, selector))
+        })
+        .collect();
+    (!signatures.is_empty()).then_some((url, signatures))
+}
+
+/// Whether the reader offers one-click (the tags; the POST verifies).
+pub(super) fn one_click_url(raw: &[u8], authserv: &str) -> Option<String> {
+    one_click_candidate(raw, authserv).map(|(url, _)| url)
+}
+
+/// The one-click link, only when one of the candidate signatures verifies
+/// with the key DNS publishes for it. A DNS failure gives `None`: no
+/// one-click for this request.
+pub(super) async fn verified_one_click(
+    raw: &[u8],
+    authserv: &str,
+    resolver: &dyn crate::dns::DnsResolver,
+) -> Option<String> {
+    let (url, signatures) = one_click_candidate(raw, authserv)?;
+    for (at, domain, selector) in signatures {
+        let records = resolver
+            .txt(&format!("{selector}._domainkey.{domain}"))
+            .await
+            .ok()?;
+        if records
+            .iter()
+            .any(|record| crate::dkim::verify_field(raw, at, record).is_ok())
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// The message with bare LF line ends as CRLF, as DKIM hashes it.
+fn crlf(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / 32);
+    for (i, &b) in raw.iter().enumerate() {
+        if b == b'\n' && (i == 0 || raw[i - 1] != b'\r') {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    out
 }
 
 /// One-click unsubscribes per account and hour: each one makes the server
@@ -567,19 +618,37 @@ pub(super) async fn one_click_unsubscribe(
         Err(response) => return response,
     };
     let found = tokio::task::spawn_blocking(move || {
-        let message = load(&mailbox, &request.folder, request.uid)?;
-        one_click_url(&message.raw, &authserv).ok_or_else(|| {
-            reply(
-                StatusCode::BAD_REQUEST,
-                "this message has no verified one-click unsubscribe",
-            )
-        })
+        load(&mailbox, &request.folder, request.uid).map(|message| crlf(&message.raw))
     })
     .await;
-    let url = match found {
-        Ok(Ok(url)) => url,
+    let raw = match found {
+        Ok(Ok(raw)) => raw,
         Ok(Err(response)) => return response,
         Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox unavailable"),
+    };
+    // The signature is checked again here, with the key in DNS: the reader
+    // only looked at its tags.
+    let resolver = std::env::var("OUTBOUND_DNS_SERVER")
+        .ok()
+        .and_then(|value| crate::queue_service::parse_dns_server(&value))
+        .and_then(|server| {
+            crate::dns::UdpTcpResolver::new(crate::dns::ResolverConfig {
+                server,
+                ..Default::default()
+            })
+            .ok()
+        });
+    let Some(resolver) = resolver else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "one-click unsubscribe needs OUTBOUND_DNS_SERVER; use the unsubscribe page instead",
+        );
+    };
+    let Some(url) = verified_one_click(&raw, &authserv, &resolver).await else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "this message has no verified one-click unsubscribe",
+        );
     };
     if !unsubscribe_allowed(&address, crate::util::unix_now()) {
         return reply(

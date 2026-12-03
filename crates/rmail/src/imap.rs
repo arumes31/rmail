@@ -8584,28 +8584,41 @@ fn missing_uids(set: &SequenceSet, max_uid: u32, present: &[u32]) -> String {
     text
 }
 
+/// Attached messages inside attached messages searched with their text.
+const SEARCH_MESSAGE_DEPTH: usize = 3;
+
 /// Lowercase text BODY/TEXT match against: the text parts decoded from
-/// their transfer encoding and charset, after the RFC 2047-decoded header
-/// fields for TEXT. Substring semantics (RFC 9051 6.4.4): "port" finds
-/// "report".
-fn decoded_search_text(raw: &[u8], whole: bool) -> String {
-    let (head, _) = crate::mime::split(raw);
+/// their transfer encoding and charset (attached messages with their
+/// headers and text), after the RFC 2047-decoded header fields for TEXT.
+/// Substring semantics (RFC 9051 6.4.4): "port" finds "report". The flag is
+/// false when not every part was decoded (too many parts or too deep).
+fn decoded_search_text(raw: &[u8], whole: bool) -> (String, bool) {
     let mut text = String::new();
+    let complete = append_search_text(raw, whole, 0, &mut text);
+    (text.to_lowercase(), complete)
+}
+
+fn append_search_text(raw: &[u8], whole: bool, depth: usize, text: &mut String) -> bool {
     if whole {
-        for (name, value) in crate::mime::header_fields(head) {
+        for (name, value) in crate::mime::header_fields(crate::mime::split(raw).0) {
             text.push_str(&name);
             text.push_str(": ");
             text.push_str(&crate::mime::decode_words(&value));
             text.push('\n');
         }
     }
-    for part in crate::mime::text_parts(raw) {
+    let parts = crate::mime::text_parts(raw);
+    let mut complete = parts.len() < crate::mime::MAX_PARTS;
+    for part in parts {
         if part.media_type.is_empty() || part.media_type.starts_with("text/") {
             text.push_str(&part.text());
             text.push('\n');
+        } else if part.media_type == "message/rfc822" {
+            complete &= depth < SEARCH_MESSAGE_DEPTH
+                && append_search_text(&part.body, true, depth + 1, text);
         }
     }
-    text.to_lowercase()
+    complete
 }
 
 fn search_matches(
@@ -8636,7 +8649,13 @@ fn search_matches(
         }
         SearchKey::Body { needle, whole } => {
             let needle = String::from_utf8_lossy(needle).to_lowercase();
-            decoded_search_text(&message.raw, *whole).contains(&needle)
+            let (text, complete) = decoded_search_text(&message.raw, *whole);
+            // Parts left undecoded are still searched as they are stored.
+            text.contains(&needle)
+                || (!complete
+                    && String::from_utf8_lossy(&message.raw)
+                        .to_lowercase()
+                        .contains(&needle))
         }
         SearchKey::Date {
             sent,
@@ -10123,6 +10142,37 @@ mod tests {
         assert!(search("grüße", true));
         assert!(search("report", true));
         assert!(!search("absent", true));
+
+        // An attached message's headers and (encoded) text are body text too.
+        let attached = b"Content-Type: multipart/mixed; boundary=o\r\n\r\n\
+            --o\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+            --o\r\nContent-Type: message/rfc822\r\n\r\n\
+            Subject: Inner\r\nContent-Type: text/plain; charset=utf-8\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\n\
+            UXVhcnRlcmx5IFJlcG9ydCBmw7xyIE3DvG5jaGVu\r\n--o--\r\n";
+        let body = |raw: &[u8], needle: &str| {
+            let message = Message {
+                raw: raw.to_vec(),
+                ..message.clone()
+            };
+            let key = SearchKey::Body {
+                needle: needle.as_bytes().to_vec(),
+                whole: false,
+            };
+            search_matches(&key, &message, 1, 1, 1)
+        };
+        assert!(body(attached, "münchen"));
+        assert!(body(attached, "subject: inner"));
+        // Past the part limit the rest is still searched as stored.
+        let mut many = b"Content-Type: multipart/mixed; boundary=m\r\n\r\n".to_vec();
+        for i in 0..300 {
+            many.extend_from_slice(
+                format!("--m\r\nContent-Type: text/plain\r\n\r\npart{i}\r\n").as_bytes(),
+            );
+        }
+        many.extend_from_slice(b"--m--\r\n");
+        assert!(body(&many, "part299"));
+        assert!(!body(&many, "part300"));
     }
 
     #[test]

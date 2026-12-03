@@ -7,7 +7,7 @@
 use base64::Engine as _;
 
 const MAX_DEPTH: usize = 8;
-const MAX_PARTS: usize = 256;
+pub(crate) const MAX_PARTS: usize = 256;
 
 /// One leaf part with its body decoded from the transfer encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]

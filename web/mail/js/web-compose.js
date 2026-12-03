@@ -282,7 +282,9 @@ export function attachSuggestions(input, search) {
     if (box.hidden) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      active = (active + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+      const down = event.key === "ArrowDown";
+      // Nothing picked yet: down takes the first, up the last.
+      active = active < 0 ? (down ? 0 : items.length - 1) : (active + (down ? 1 : -1) + items.length) % items.length;
       mark();
     } else if (event.key === "Enter" && active >= 0) {
       event.preventDefault();
@@ -450,6 +452,8 @@ export function openCompose(mode, preset) {
         option.value = identity;
         fromSelect.appendChild(option);
       }
+      // An undone send comes back with the identity it was sent as.
+      if (draft.from && data.identities.includes(draft.from)) fromSelect.value = draft.from;
       fromRow.hidden = data.identities.length < 2;
     })
     .catch(() => {
@@ -914,7 +918,7 @@ export function openCompose(mode, preset) {
         }).catch(() => {});
       }
       if (sendAt) toast(t("Scheduled for {time}.", { time: sendAt.toLocaleString(LOCALE) }));
-      else toast(t("Sent."), "", () => undoSend(result.message_id, request.bcc), 10000);
+      else toast(t("Sent."), "", () => undoSend(result.message_id, request.bcc, request.from), 10000);
       dirty = false;
       closeCompose();
       refresh();
@@ -998,7 +1002,7 @@ export function openCompose(mode, preset) {
 }
 
 // Undo of a send: cancel the held message (back to Drafts) and edit it again.
-async function undoSend(messageId, bcc) {
+async function undoSend(messageId, bcc, from) {
   try {
     const list = await api("/mail/scheduled");
     const job = list.scheduled.find((j) => messageId && j.message_id === messageId);
@@ -1011,7 +1015,7 @@ async function undoSend(messageId, bcc) {
     // The compose pane edits shared.current; the reader keeps its message.
     const reading = shared.current;
     shared.current = { ...data, folder: "Drafts", uid: done.uid };
-    openCompose("draft", { bcc: (bcc || []).join(", ") });
+    openCompose("draft", { bcc: (bcc || []).join(", "), from });
     shared.current = reading;
   } catch (error) {
     toast(error.message, "error");

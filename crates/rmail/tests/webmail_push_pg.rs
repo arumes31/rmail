@@ -7,7 +7,9 @@
 
 use std::time::Duration;
 
-use rmail::webmail::push::{MAX_DEVICES, Outcome, claim, record, subscribe, unsubscribe};
+use rmail::webmail::push::{
+    MAX_DEVICES, Outcome, claim, record, registered, subscribe, unsubscribe,
+};
 use sqlx::postgres::PgPoolOptions;
 
 async fn pool(name: &str) -> sqlx::PgPool {
@@ -72,7 +74,9 @@ async fn webmail_push_subscriptions_postgres_contract() {
     record(&app, alice, &endpoint(2), Outcome::Delivered)
         .await
         .unwrap();
+    assert!(registered(&app, alice, &endpoint(3)).await.unwrap());
     unsubscribe(&app, alice, &endpoint(3)).await.unwrap();
+    assert!(!registered(&app, alice, &endpoint(3)).await.unwrap());
     let left: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM rmail.webmail_push_subscriptions WHERE address = $1 AND failures = 0",
     )

@@ -17,6 +17,8 @@ use super::*;
 pub const MAX_DEVICES: i64 = 10;
 /// How often the pass looks at the subscribed INBOXes.
 const POLL: Duration = Duration::from_secs(15);
+/// Push POSTs in flight at once, server-wide.
+const MAX_POSTS: usize = 8;
 /// RFC 8030 TTL: a "new mail" ping older than an hour is not worth showing.
 const TTL_SECONDS: u32 = 3600;
 
@@ -157,6 +159,7 @@ impl WebmailState {
                 state.authserv.as_deref().unwrap_or("localhost")
             );
             let mut vapid = None;
+            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_POSTS));
             // Per address: the INBOX mark last seen (none yet: no push).
             let mut seen: HashMap<String, (u32, u32)> = HashMap::new();
             let mut tick = tokio::time::interval(POLL);
@@ -194,12 +197,22 @@ impl WebmailState {
                     if !new_mail {
                         continue;
                     }
+                    // Each POST in its own task (at most MAX_POSTS at once, each
+                    // bounded by post_https's 10 s): a slow push service never
+                    // delays other accounts or the next pass.
                     for endpoint in claim(&pool, &address).await.unwrap_or_default() {
                         let Some(headers) = push_headers(vapid, &contact, &endpoint) else {
                             continue;
                         };
-                        let answer = crate::alerting::post_https(&endpoint, &headers, b"").await;
-                        let _ = record(&pool, &address, &endpoint, outcome(&answer)).await;
+                        let (pool, address, slots) = (pool.clone(), address.clone(), slots.clone());
+                        tokio::spawn(async move {
+                            let Ok(_slot) = slots.acquire_owned().await else {
+                                return;
+                            };
+                            let answer =
+                                crate::alerting::post_https(&endpoint, &headers, b"").await;
+                            let _ = record(&pool, &address, &endpoint, outcome(&answer)).await;
+                        });
                     }
                 }
             }
@@ -209,18 +222,46 @@ impl WebmailState {
 
 /// `{"key": VAPID public key (base64url) or null}`: what the browser
 /// subscribes with.
+/// With `?endpoint=`, also `"registered"`: whether this account has that
+/// browser's subscription (the settings switch shows on only then).
 pub(super) async fn push_key(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
+    Query(query): Query<PushQuery>,
 ) -> Response {
-    if state.users.signed_in(&headers).is_none() {
+    let Some(address) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
-    }
-    let key = match &state.pool {
-        Some(pool) => crate::jmap::load_vapid(pool).await.ok().map(|v| v.public),
-        None => None,
     };
-    Json(json!({ "key": key })).into_response()
+    let Some(pool) = &state.pool else {
+        return Json(json!({ "key": null, "registered": false })).into_response();
+    };
+    let key = crate::jmap::load_vapid(pool).await.ok().map(|v| v.public);
+    let registered = match &query.endpoint {
+        Some(endpoint) => registered(pool, &address, endpoint).await.unwrap_or(false),
+        None => false,
+    };
+    Json(json!({ "key": key, "registered": registered })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct PushQuery {
+    endpoint: Option<String>,
+}
+
+/// Whether `address` has registered `endpoint`.
+pub async fn registered(
+    pool: &sqlx::PgPool,
+    address: &str,
+    endpoint: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM rmail.webmail_push_subscriptions \
+         WHERE address = $1 AND endpoint = $2)",
+    )
+    .bind(address)
+    .bind(endpoint)
+    .fetch_one(pool)
+    .await
 }
 
 #[derive(Deserialize)]

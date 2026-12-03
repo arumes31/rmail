@@ -429,6 +429,8 @@ const TEXT_EXTENSIONS = new Set(["txt", "log", "md", "json", "xml", "yaml", "yml
 const TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
 const MEDIA_PREVIEW_BYTES = 50 * 1024 * 1024;
 const CSV_ROWS = 500;
+const CSV_COLUMNS = 50;
+const CSV_CELLS = 25000;
 
 // How an attachment is previewed: {kind, blob} or null (download only).
 function previewKind(attachment) {
@@ -443,15 +445,46 @@ function previewKind(attachment) {
   return { kind: kind === "application" ? "pdf" : kind, blob };
 }
 
-// CSV rows (quoted fields, "" escapes; the separator the first line uses most), at most CSV_ROWS.
+// The separator the first record uses most outside quotes: comma, semicolon or tab.
+function csvSeparator(text) {
+  const count = { ",": 0, ";": 0, "\t": 0 };
+  let quoted = false;
+  for (const c of text.slice(0, 64 * 1024)) {
+    if (c === '"') quoted = !quoted;
+    else if (!quoted && c === "\n") break;
+    else if (!quoted && c in count) count[c]++;
+  }
+  return Object.keys(count).reduce((best, c) => (count[c] > count[best] ? c : best), ",");
+}
+
+// CSV rows (quoted fields, "" escapes), at most CSV_ROWS rows, CSV_COLUMNS
+// columns and CSV_CELLS cells; `cut` when the file has more.
 function csvRows(text) {
-  const head = text.split("\n", 1)[0];
-  const sep = [";", "\t"].reduce((best, c) => (head.split(c).length > head.split(best).length ? c : best), ",");
+  const sep = csvSeparator(text);
   const rows = [];
   let row = [];
   let cell = "";
   let quoted = false;
-  for (let i = 0; i < text.length && rows.length < CSV_ROWS; i++) {
+  let cells = 0;
+  let cut = false;
+  const endCell = () => {
+    if (row.length < CSV_COLUMNS) {
+      row.push(cell);
+      cells++;
+    } else cut = true;
+    cell = "";
+  };
+  const endRow = () => {
+    endCell();
+    rows.push(row);
+    row = [];
+  };
+  let i = 0;
+  for (; i < text.length; i++) {
+    if (rows.length >= CSV_ROWS || cells >= CSV_CELLS) {
+      cut = cut || text.slice(i).trim() !== "";
+      break;
+    }
     const c = text[i];
     if (quoted) {
       if (c !== '"') cell += c;
@@ -460,22 +493,16 @@ function csvRows(text) {
         i++;
       } else quoted = false;
     } else if (c === '"') quoted = true;
-    else if (c === sep) {
-      row.push(cell);
-      cell = "";
-    } else if (c === "\n") {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-    } else if (c !== "\r") cell += c;
+    else if (c === sep) endCell();
+    else if (c === "\n") endRow();
+    else if (c !== "\r") cell += c;
   }
-  if ((cell || row.length) && rows.length < CSV_ROWS) rows.push([...row, cell]);
-  return rows;
+  if (i >= text.length && (cell || row.length)) endRow();
+  return { rows, cut };
 }
 
 function csvTable(text) {
-  const rows = csvRows(text);
+  const { rows, cut } = csvRows(text);
   const wrap = node("div", "web-viewer__text");
   const table = node("table", "web-viewer__table");
   rows.forEach((cells, index) => {
@@ -484,7 +511,7 @@ function csvTable(text) {
     table.appendChild(tr);
   });
   wrap.appendChild(table);
-  if (rows.length >= CSV_ROWS) wrap.appendChild(node("p", "web-setting__hint", t("Only the first {count} rows are shown.", { count: CSV_ROWS })));
+  if (cut) wrap.appendChild(node("p", "web-setting__hint", t("Only part of the table is shown: at most {rows} rows and {columns} columns.", { rows: CSV_ROWS, columns: CSV_COLUMNS })));
   return wrap;
 }
 
@@ -643,10 +670,9 @@ export async function openLinkedMessage(uid, folder) {
 // Block: an inbox rule "From contains <address> -> Delete" ahead of the
 // others, then the message (optionally every one from the sender in this
 // folder) to Junk. Unblocking is removing that rule in Settings.
-export async function blockSender(address, uid) {
+export async function blockSender(address, uid, folder = state.folder) {
   if (state.shared) return;
-  // Fixed now: the user may switch folders while this waits.
-  const folder = state.folder;
+  // Fixed now (or the message's own folder): the user may switch folders while this waits.
   let settings;
   try {
     settings = await api("/mail/settings");
@@ -721,7 +747,7 @@ function oneClickUnsubscribe(data) {
       block.type = "button";
       block.addEventListener("click", () => {
         block.closest(".mt-dialog-backdrop").remove();
-        blockSender(data.from_address, data.uid);
+        blockSender(data.from_address, data.uid, folder);
       });
       done.appendChild(block);
     }

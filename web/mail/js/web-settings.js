@@ -24,7 +24,13 @@ async function setPush(on) {
   const base64 = key.replace(/-/g, "+").replace(/_/g, "/");
   const applicationServerKey = Uint8Array.from(atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4)), (c) => c.charCodeAt(0));
   const subscription = current || (await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey }));
-  await api("/mail/push", { method: "POST", body: { endpoint: subscription.endpoint } });
+  try {
+    await api("/mail/push", { method: "POST", body: { endpoint: subscription.endpoint } });
+  } catch (error) {
+    // The server did not take it: no browser subscription nobody pushes to.
+    if (!current) await subscription.unsubscribe().catch(() => {});
+    throw error;
+  }
 }
 
 // ---- settings: out-of-office and inbox rules -------------------------------
@@ -112,10 +118,12 @@ export async function openSettings(startRule) {
     push.type = "checkbox";
     pushRow.append(push, node("span", "web-setting__label", ` ${t("Notify this device of new mail, also when webmail is closed")}`));
     look.appendChild(pushRow);
+    // On only when this browser is subscribed and the server has it for this account.
     navigator.serviceWorker.ready
       .then((registration) => registration.pushManager.getSubscription())
-      .then((subscription) => {
-        push.checked = Boolean(subscription);
+      .then((subscription) => subscription && api(`/mail/push?endpoint=${encodeURIComponent(subscription.endpoint)}`))
+      .then((data) => {
+        push.checked = Boolean(data && data.registered);
       })
       .catch(() => {});
     push.addEventListener("change", async () => {

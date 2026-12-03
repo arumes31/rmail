@@ -11,8 +11,14 @@ pub(super) const SNOOZE_FILE: &str = "rmail-snooze.json";
 /// How far ahead a message can be snoozed.
 const MAX_SNOOZE_SECS: u64 = 366 * 24 * 60 * 60;
 
-/// One read-modify-write of a snooze file at a time (requests and sweep).
-static SNOOZE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One read-modify-write of the account's snooze file at a time, also
+/// across instances sharing `/data`: an exclusive flock on its Maildir
+/// directory, released when the returned handle drops.
+fn lock_account(maildir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let dir = std::fs::File::open(maildir)?;
+    dir.lock()?;
+    Ok(dir)
+}
 
 /// Maildir unique name -> due time (Unix seconds).
 type Snoozes = BTreeMap<String, u64>;
@@ -134,7 +140,8 @@ pub(super) async fn snooze(
             .filter(|(uid, _)| wanted.contains(uid))
             .map(|(_, name)| name)
             .collect();
-        let _guard = SNOOZE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard =
+            lock_account(&maildir).map_err(|_| mailbox_error(MailboxError::Unavailable))?;
         // Recorded first: a crash in between leaves an entry that is dropped,
         // never a message stuck in Snoozed without a time.
         let mut snoozes = load(&maildir);
@@ -164,7 +171,8 @@ pub(super) async fn unsnooze(
         return reply(StatusCode::BAD_REQUEST, "these messages are not snoozed");
     }
     blocking(move || {
-        let _guard = SNOOZE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard =
+            lock_account(&maildir).map_err(|_| mailbox_error(MailboxError::Unavailable))?;
         let wanted: std::collections::HashSet<u32> = request.uids.iter().copied().collect();
         let mut snoozes = load(&maildir);
         for (uid, name) in uniques(&mailbox, SNOOZED).map_err(mailbox_error)? {
@@ -207,7 +215,9 @@ pub(crate) fn sweep_account(
     maildir: &std::path::Path,
     now: u64,
 ) -> usize {
-    let _guard = SNOOZE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(_guard) = lock_account(maildir) else {
+        return 0;
+    };
     let snoozes = load(maildir);
     if snoozes.is_empty() {
         return 0;

@@ -1806,6 +1806,80 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
     }
 
     #[tokio::test]
+    async fn one_click_needs_a_signature_that_verifies_not_just_its_tags() {
+        use crate::dns::{DnsError, MemoryResolver, Record, RecordType};
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let record = {
+            use ring::signature::KeyPair as _;
+            format!("v=DKIM1; k=ed25519; p={}", b64(pair.public_key().as_ref()))
+        };
+        let key = crate::dkim::DkimKey::Ed25519(pair);
+        let head = "From: News <news@mail.shop.example>\r\n\
+            List-Unsubscribe: <https://shop.example/u?id=1>\r\n\
+            List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nSubject: Sale\r\n";
+        let body = "hi\r\n";
+        let auth = "Authentication-Results: mx.example.test;\r\n\tdkim=pass;\r\n\tdmarc=pass\r\n";
+        // A signature by `domain` over `names`, really signed with the key.
+        let sign = |domain: &str, names: &[&str]| {
+            let bh = b64(&sha2::Sha256::digest(crate::dkim::relaxed_body(
+                body.as_bytes(),
+            )));
+            let unsigned = format!(
+                "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d={domain}; s=s1;\r\n\th={}; bh={bh}; b=",
+                names.join(":")
+            );
+            let message = format!("{head}\r\n{body}");
+            let (headers, _) = crate::dkim::split_message(message.as_bytes()).unwrap();
+            let data = crate::dkim::header_hash_input(&headers, names, &unsigned);
+            format!("{unsigned}{}\r\n", b64(&key.sign(&data).unwrap()))
+        };
+        use sha2::Digest as _;
+        let covering = [
+            "from",
+            " list-unsubscribe",
+            "list-unsubscribe-post",
+            "subject",
+        ];
+        let mut dns = MemoryResolver::new();
+        for domain in ["shop.example", "other.example"] {
+            let name = format!("s1._domainkey.{domain}");
+            dns.insert(&name, RecordType::Txt, vec![Record::Txt(record.clone())])
+                .unwrap();
+        }
+        async fn check(raw: String, dns: &MemoryResolver) -> Option<String> {
+            verified_one_click(raw.as_bytes(), "mx.example.test", dns).await
+        }
+        let raw = |signatures: &str| format!("{auth}{signatures}{head}\r\n{body}");
+        let good = sign("shop.example", &covering);
+        assert_eq!(
+            check(raw(&good), &dns).await.as_deref(),
+            Some("https://shop.example/u?id=1")
+        );
+        // A valid signature of another domain plus a forged one claiming the
+        // From domain over both fields: the forged one does not verify.
+        let other = sign("other.example", &["from", "subject"]);
+        let forged = good.replace("b=", "b=AAAA");
+        assert!(
+            check(raw(&format!("{other}{forged}")), &dns)
+                .await
+                .is_none()
+        );
+        // The key cannot be looked up: no one-click this time.
+        let mut down = MemoryResolver::new();
+        down.insert_error(
+            "s1._domainkey.shop.example",
+            RecordType::Txt,
+            DnsError::ServFail,
+        )
+        .unwrap();
+        assert!(check(raw(&good), &down).await.is_none());
+    }
+
+    #[tokio::test]
     async fn one_click_unsubscribe_needs_post_header_dkim_cover_and_a_public_target() {
         let message = |auth: &str, h: &str, d: &str, post: &str| {
             format!(
