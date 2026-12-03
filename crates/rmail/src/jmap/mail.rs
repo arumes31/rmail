@@ -514,22 +514,21 @@ impl Candidate<'_> {
         })
     }
 
-    /// The message's text parts, lowercase. Large messages match on their
+    /// The message's text parts, lowercase (attachments not decoded).
+    /// Messages over [`crate::webmail::SEARCH_READ_BYTES`] match on their
     /// headers only.
     fn text(&mut self) -> &str {
         let (mailbox, folder, message) = (self.mailbox, self.folder, self.message);
         let (budget, spent) = (&mut *self.budget, &mut *self.spent);
         self.text.get_or_insert_with(|| {
-            if message.size > crate::webmail::SEARCH_BODY_BYTES
+            if message.size > crate::webmail::SEARCH_READ_BYTES
                 || !charge(budget, spent, message.size)
             {
                 return String::new();
             }
-            let mut full = message.clone();
-            if mailbox.load_body(folder, &mut full).is_err() {
-                return String::new();
-            }
-            crate::webmail::searchable_text(&crate::mime::parts(&full.raw)).0
+            crate::webmail::search_parts(mailbox, folder, message)
+                .map(|parts| crate::webmail::searchable_text(&parts).0)
+                .unwrap_or_default()
         })
     }
 }

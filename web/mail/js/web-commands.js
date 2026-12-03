@@ -394,7 +394,7 @@ async function runSearch() {
     const where = all ? `all=true${scope === "trash" ? "&trash=true" : ""}` : `folder=${encodeURIComponent(state.folder)}`;
     const data = await api(`/mail/search?${where}&q=${encodeURIComponent(q)}`, { signal: abort.signal });
     if (abort.signal.aborted) return;
-    state.search = { q, all, terms: data.terms || [] };
+    state.search = { q, all, where, terms: data.terms || [], next: data.next };
     state.messages = data.messages;
     state.total = data.total;
     state.offset = 0;
@@ -405,11 +405,44 @@ async function runSearch() {
     el("web-messages").classList.toggle("is-search-all", all);
     el("web-folder-title").textContent = all ? t("All folders") : folderLabel(state.folder);
     renderList();
-    const stopped = data.truncated ? t(" (search stopped early: too much mail)") : "";
-    el("web-folder-count").textContent = t(all ? "{count} found in all folders" : "{count} found", { count: data.total }) + stopped;
+    searchCount();
     if (!state.shared) otherResults(state.search.terms);
   } catch (error) {
     if (!abort.signal.aborted) toast(error.message, "error");
+  } finally {
+    if (searchAbort === abort) searchAbort = null;
+  }
+}
+
+function searchCount() {
+  const { all, next } = state.search;
+  const text = next ? (all ? "{count} found in all folders so far" : "{count} found so far") : all ? "{count} found in all folders" : "{count} found";
+  el("web-folder-count").textContent = t(text, { count: state.messages.length });
+}
+
+// The next page of the search on screen: older mail after the last hit.
+// False when none can start now (nothing more, or a search is running).
+export function searchMore() {
+  if (!state.search?.next || searchAbort) return false;
+  loadMoreResults(state.search);
+  return true;
+}
+
+async function loadMoreResults(search) {
+  const abort = new AbortController();
+  searchAbort = abort;
+  try {
+    const data = await api(`/mail/search?${search.where}&q=${encodeURIComponent(search.q)}&cursor=${encodeURIComponent(search.next)}`, { signal: abort.signal });
+    if (abort.signal.aborted || state.search !== search) return;
+    search.next = data.next;
+    state.messages = state.messages.concat(data.messages);
+    state.total = state.messages.length;
+    renderList();
+    searchCount();
+  } catch (error) {
+    if (abort.signal.aborted) return;
+    toast(error.message, "error");
+    renderList(); // the button again
   } finally {
     if (searchAbort === abort) searchAbort = null;
   }
