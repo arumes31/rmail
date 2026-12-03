@@ -4573,6 +4573,90 @@ iframe.web-viewer__content {
   word-break: break-all;
 }
 
+/* Text, CSV and attached-message previews */
+.web-viewer__text {
+  width: 100%;
+  max-height: calc(100vh - 160px);
+  overflow: auto;
+  font-size: 13px;
+}
+
+.web-viewer__pre {
+  margin: 0;
+  font-family: ui-monospace, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.web-viewer__table {
+  border-collapse: collapse;
+}
+
+.web-viewer__table th,
+.web-viewer__table td {
+  padding: 3px 8px;
+  border: 1px solid var(--mt-border);
+  text-align: left;
+  white-space: pre-wrap;
+}
+
+.web-viewer__fields {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 12px;
+  margin: 0 0 12px;
+}
+
+.web-viewer__fields dt {
+  color: var(--mt-text-secondary);
+}
+
+.web-viewer__fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+audio.web-viewer__content {
+  width: min(480px, 100%);
+}
+
+/* Search syntax (the ? next to the search box) */
+.web-advsearch.web-searchhelp-box {
+  width: 460px;
+}
+
+.web-advsearch__title {
+  margin: 0;
+  font-size: 14px;
+}
+
+.web-searchhelp {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.web-searchhelp dt {
+  font-family: ui-monospace, Consolas, monospace;
+  white-space: pre;
+}
+
+.web-searchhelp dd {
+  margin: 0;
+  color: var(--mt-text-secondary);
+}
+
+.web-search {
+  position: relative;
+}
+
+.web-search .web-suggest {
+  left: 30px;
+  z-index: 30;
+}
+
 /* Print only the open message */
 .web-reading__text.web-print-only {
   display: none;

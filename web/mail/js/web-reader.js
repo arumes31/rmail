@@ -2,7 +2,7 @@
 import { LOCALE, api, el, fold, icon, node, shared, state, t, toast } from "/assets/web-core.js";
 import { findFolder, loadFolders } from "/assets/web-folders.js";
 import { initials, isListed, labelChips, openFolder, renderList } from "/assets/web-list.js";
-import { moveTo, setCommandsEnabled } from "/assets/web-commands.js";
+import { act, moveTo, setCommandsEnabled } from "/assets/web-commands.js";
 import { addressesOf, knownSender, openCompose } from "/assets/web-compose.js";
 import { dialog } from "/assets/web-folderadmin.js";
 import { calAddDays, labelled, showView, when } from "/assets/web-calendar.js";
@@ -177,7 +177,7 @@ function renderMessage(data) {
   if (data.unsubscribe) {
     const unsubscribe = node("button", "mt-btn mt-btn--link", t("Unsubscribe"));
     unsubscribe.type = "button";
-    unsubscribe.addEventListener("click", () => unsubscribeFrom(data.unsubscribe));
+    unsubscribe.addEventListener("click", () => (data.one_click ? oneClickUnsubscribe(data) : unsubscribeFrom(data.unsubscribe)));
     actions.appendChild(unsubscribe);
   }
   const print = node("button", "mt-icon-btn");
@@ -251,6 +251,22 @@ function renderMessage(data) {
 
   if (data.invite) reading.appendChild(renderInvite(data));
 
+  // Snoozed: when it comes back, and a way to bring it back now.
+  if (!state.shared && (data.folder || state.folder) === "Snoozed") {
+    api("/mail/snoozed").then((due) => {
+      const until = due.snoozed && due.snoozed[String(uid)];
+      if (!until) return;
+      const notice = node("div", "web-security");
+      const at = new Date(until * 1000).toLocaleString(LOCALE, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+      notice.append(icon("Clock"), document.createTextNode(` ${t("Snoozed until {time}.", { time: at })} `));
+      const back = node("button", "mt-btn mt-btn--link", t("Unsnooze"));
+      back.type = "button";
+      back.addEventListener("click", () => act("/mail/unsnooze", { folder: "Snoozed", uids: [uid] }, t("Moved to Inbox."), false));
+      notice.appendChild(back);
+      header.after(notice);
+    }).catch(() => {});
+  }
+
   if (data.attachments.length) {
     const box = node("div", "web-attachments");
     for (const attachment of data.attachments) {
@@ -262,7 +278,7 @@ function renderMessage(data) {
       link.appendChild(node("span", "web-attachment__size", formatSize(attachment.size)));
       link.addEventListener("click", () => download(uid, attachment));
       box.appendChild(link);
-      if (PREVIEW_TYPES[String(attachment.type).toLowerCase()]) {
+      if (previewKind(attachment)) {
         const show = node("button", "mt-btn mt-btn--link", t("Preview"));
         show.type = "button";
         show.addEventListener("click", () => preview(data.folder, uid, attachment));
@@ -376,14 +392,114 @@ export async function download(uid, attachment, path) {
 }
 
 // Attachment types shown in the browser; the Blob type comes from here,
-// never from the message. No SVG or HTML: they can run script.
+// never from the message. No SVG or HTML: they can run script. Text, CSV
+// and attached messages are shown as text (textContent), never as HTML.
 const PREVIEW_TYPES = {
   "application/pdf": "application/pdf",
   "image/png": "image/png",
   "image/jpeg": "image/jpeg",
   "image/gif": "image/gif",
   "image/webp": "image/webp",
+  "audio/mpeg": "audio/mpeg",
+  "audio/mp3": "audio/mpeg",
+  "audio/ogg": "audio/ogg",
+  "audio/wav": "audio/wav",
+  "audio/x-wav": "audio/wav",
+  "audio/webm": "audio/webm",
+  "video/mp4": "video/mp4",
+  "video/webm": "video/webm",
+  "video/ogg": "video/ogg",
 };
+// Mail apps often send these as application/octet-stream: go by the name.
+const PREVIEW_EXTENSIONS = {
+  pdf: "application/pdf",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  mp3: "audio/mpeg",
+  ogg: "audio/ogg",
+  wav: "audio/wav",
+  mp4: "video/mp4",
+  webm: "video/webm",
+};
+const TEXT_EXTENSIONS = new Set(["txt", "log", "md", "json", "xml", "yaml", "yml", "ini", "conf", "cfg", "toml", "properties", "js", "mjs", "ts", "py", "rb", "rs", "go", "java", "kt", "c", "h", "cpp", "hpp", "cs", "php", "sh", "ps1", "bat", "sql", "diff", "patch", "tsv"]);
+// Read into memory for a preview: text kinds, then audio and video.
+const TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
+const MEDIA_PREVIEW_BYTES = 50 * 1024 * 1024;
+const CSV_ROWS = 500;
+
+// How an attachment is previewed: {kind, blob} or null (download only).
+function previewKind(attachment) {
+  const type = String(attachment.type || "").toLowerCase();
+  const ext = ((/\.([a-z0-9]+)$/i.exec(attachment.name || "") || [])[1] || "").toLowerCase();
+  if (type === "message/rfc822" || ext === "eml") return { kind: "eml" };
+  if (type === "text/csv" || ext === "csv") return { kind: "csv" };
+  if (type === "text/plain" || TEXT_EXTENSIONS.has(ext)) return { kind: "text" };
+  const blob = PREVIEW_TYPES[type] || PREVIEW_EXTENSIONS[ext];
+  if (!blob) return null;
+  const kind = blob.split("/")[0];
+  return { kind: kind === "application" ? "pdf" : kind, blob };
+}
+
+// CSV rows (quoted fields, "" escapes; the separator the first line uses most), at most CSV_ROWS.
+function csvRows(text) {
+  const head = text.split("\n", 1)[0];
+  const sep = [";", "\t"].reduce((best, c) => (head.split(c).length > head.split(best).length ? c : best), ",");
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < text.length && rows.length < CSV_ROWS; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c !== '"') cell += c;
+      else if (text[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === sep) {
+      row.push(cell);
+      cell = "";
+    } else if (c === "\n") {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = "";
+    } else if (c !== "\r") cell += c;
+  }
+  if ((cell || row.length) && rows.length < CSV_ROWS) rows.push([...row, cell]);
+  return rows;
+}
+
+function csvTable(text) {
+  const rows = csvRows(text);
+  const wrap = node("div", "web-viewer__text");
+  const table = node("table", "web-viewer__table");
+  rows.forEach((cells, index) => {
+    const tr = node("tr");
+    for (const cell of cells) tr.appendChild(node(index ? "td" : "th", "", cell));
+    table.appendChild(tr);
+  });
+  wrap.appendChild(table);
+  if (rows.length >= CSV_ROWS) wrap.appendChild(node("p", "web-setting__hint", t("Only the first {count} rows are shown.", { count: CSV_ROWS })));
+  return wrap;
+}
+
+// An attached message as the server gave it: decoded headers and plain text.
+function attachedMessage(data) {
+  const wrap = node("div", "web-viewer__text");
+  const fields = node("dl", "web-viewer__fields");
+  for (const [label, value] of [[t("From"), data.from], [t("To"), data.to], [t("Cc"), data.cc], [t("Subject"), data.subject], [t("Date"), data.date]]) {
+    if (value) fields.append(node("dt", "", label), node("dd", "", value));
+  }
+  wrap.appendChild(fields);
+  wrap.appendChild(node("pre", "web-viewer__pre", data.text || t("(This message has no text.)")));
+  if (data.attachments && data.attachments.length) wrap.appendChild(node("p", "web-setting__hint", t("Attachments: {names}", { names: data.attachments.join(", ") })));
+  return wrap;
+}
 
 // A large modal with a close button; `onClose` runs however it closes.
 function viewer(title, content, onClose) {
@@ -420,25 +536,47 @@ function viewer(title, content, onClose) {
 }
 
 async function preview(folder, uid, attachment) {
-  const type = PREVIEW_TYPES[String(attachment.type).toLowerCase()];
-  if (!type) return;
+  const what = previewKind(attachment);
+  if (!what) return;
+  const limit = { text: TEXT_PREVIEW_BYTES, csv: TEXT_PREVIEW_BYTES, eml: TEXT_PREVIEW_BYTES, audio: MEDIA_PREVIEW_BYTES, video: MEDIA_PREVIEW_BYTES }[what.kind];
+  if (limit && attachment.size > limit) {
+    toast(t("This file is too large to preview. Download it instead."), "error");
+    return;
+  }
   const token = state.token;
-  let url;
+  const path = `/mail/attachment?folder=${encodeURIComponent(folder)}&uid=${uid}&index=${attachment.index}`;
+  let url = null;
+  let view;
   try {
-    const response = await api(`/mail/attachment?folder=${encodeURIComponent(folder)}&uid=${uid}&index=${attachment.index}`, { raw: true });
-    const bytes = await response.arrayBuffer();
-    if (state.token !== token) return; // signed out meanwhile
-    url = URL.createObjectURL(new Blob([bytes], { type }));
+    if (what.kind === "eml") {
+      view = attachedMessage(await api(`${path}&message=true`));
+    } else {
+      const bytes = await (await api(path, { raw: true })).arrayBuffer();
+      if (state.token !== token) return; // signed out meanwhile
+      if (what.blob) url = URL.createObjectURL(new Blob([bytes], { type: what.blob }));
+      else {
+        const text = new TextDecoder().decode(bytes);
+        view = what.kind === "csv" ? csvTable(text) : node("pre", "web-viewer__text web-viewer__pre", text);
+      }
+    }
   } catch (error) {
     toast(error.message, "error");
     return;
   }
-  const view = document.createElement(type === "application/pdf" ? "iframe" : "img");
-  view.className = "web-viewer__content";
-  if (view.tagName === "IFRAME") view.title = attachment.name;
-  else view.alt = attachment.name;
-  view.src = url;
-  viewer(attachment.name, view, () => URL.revokeObjectURL(url));
+  if (state.token !== token) return;
+  if (url) {
+    const tag = { pdf: "iframe", image: "img", audio: "audio", video: "video" }[what.kind];
+    view = document.createElement(tag);
+    view.className = "web-viewer__content";
+    if (tag === "iframe") view.title = attachment.name;
+    else if (tag === "img") view.alt = attachment.name;
+    else {
+      view.controls = true;
+      view.setAttribute("aria-label", attachment.name);
+    }
+    view.src = url;
+  }
+  viewer(attachment.name, view, () => url && URL.revokeObjectURL(url));
 }
 
 export async function viewSource(message) {
@@ -558,6 +696,35 @@ export async function blockSender(address, uid) {
       toast(error.message, "error");
       return false;
     }
+  });
+}
+
+// RFC 8058 one-click: the server POSTs to the sender's (DKIM-covered) link
+// after the user confirms; then offer to block the sender or move the mail to Junk.
+function oneClickUnsubscribe(data) {
+  const folder = data.folder || state.folder;
+  const sender = data.from_address || data.from || "";
+  const ask = node("p", "", t("Unsubscribe from {sender}? Rmail asks the sender's mailing list server to remove you; no page opens.", { sender }));
+  dialog(t("Unsubscribe"), ask, t("Unsubscribe"), async () => {
+    try {
+      await api("/mail/unsubscribe", { method: "POST", body: { folder, uid: data.uid } });
+    } catch (error) {
+      toast(error.message, "error");
+      return;
+    }
+    const done = node("div");
+    done.appendChild(node("p", "", t("You are unsubscribed. Mail already on its way may still arrive.")));
+    if (data.from_address && !state.shared) {
+      const block = node("button", "mt-btn", t("Block sender"));
+      block.type = "button";
+      block.addEventListener("click", () => {
+        block.closest(".mt-dialog-backdrop").remove();
+        blockSender(data.from_address, data.uid);
+      });
+      done.appendChild(block);
+    }
+    if (folder.toLowerCase() === "junk") toast(t("Unsubscribed."));
+    else dialog(t("Unsubscribed"), done, t("Move to Junk"), () => moveTo("Junk", t("Moved to Junk."), [data.uid], folder));
   });
 }
 

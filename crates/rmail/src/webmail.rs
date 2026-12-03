@@ -35,11 +35,19 @@
 //!                                 "in_reply_to","references","attachments":[{name,type,data,cid}],
 //!                                 "forward":{"folder","uid"}}  adds the original's attachments
 //!                                 "send_at": unix time (send later, up to 30 days),
+//!                                 "undo": true holds it 10 s so the cancel below takes it back,
 //!                                 "draft_uid": the draft deleted once sent
 //! POST /api/v1/user/mail/draft   same body; saved to Drafts -> {"uid"}; "replace_uid"
 //!                                 removes the previous autosave
 //! GET  /api/v1/user/mail/scheduled          the user's scheduled sends
-//! POST /api/v1/user/mail/scheduled/cancel {"id"}  back to Drafts
+//! POST /api/v1/user/mail/scheduled/cancel {"id"}  back to Drafts -> {"uid"} of the draft
+//! POST /api/v1/user/mail/snooze   {"folder","uids":[..],"until"}  to Snoozed until then
+//! POST /api/v1/user/mail/unsnooze {"folder":"Snoozed","uids":[..]}  back to the Inbox now
+//! GET  /api/v1/user/mail/snoozed  {"snoozed":{"<uid>":until}} for the Snoozed folder
+//! POST /api/v1/user/mail/unsubscribe {"folder","uid"}  RFC 8058 one-click POST by the server
+//! GET  /api/v1/user/mail/push     {"key"}  VAPID key for a browser push subscription
+//! POST /api/v1/user/mail/push     {"endpoint"}  "new mail" pushes (no payload) to it
+//! POST /api/v1/user/mail/push/delete {"endpoint"}
 //! GET  /api/v1/user/mail/settings  {"vacation":{..},"rules":[..],"spam_to_junk",
 //!                                   "custom_script":false,"script":".."}
 //! PUT  /api/v1/user/mail/settings  out-of-office + inbox rules -> the user's Sieve script
@@ -103,8 +111,10 @@ mod folders;
 mod invites;
 mod list;
 mod prefs;
+pub mod push;
 mod read;
 mod settings;
+mod snooze;
 pub(crate) use account::identity_list;
 use account::*;
 use actions::*;
@@ -124,10 +134,13 @@ pub(crate) use list::{
     unspaced,
 };
 use prefs::*;
+use push::{push_key, push_subscribe, push_unsubscribe};
 use read::*;
 pub(crate) use read::{listed_attachment, percent_encode};
 use settings::*;
 pub(crate) use settings::{ExternalReply, settings_script, stored_settings};
+use snooze::*;
+pub use snooze::{snooze_loop, sweep_snoozed};
 
 const MAX_PAGE: usize = 200;
 const MAX_UIDS: usize = 1000;
@@ -278,6 +291,12 @@ impl WebmailState {
             .route("/api/v1/user/mail/identities", get(identities))
             .route("/api/v1/user/mail/scheduled", get(scheduled))
             .route("/api/v1/user/mail/scheduled/cancel", post(cancel_scheduled))
+            .route("/api/v1/user/mail/snooze", post(snooze))
+            .route("/api/v1/user/mail/unsnooze", post(unsnooze))
+            .route("/api/v1/user/mail/snoozed", get(snoozed))
+            .route("/api/v1/user/mail/unsubscribe", post(one_click_unsubscribe))
+            .route("/api/v1/user/mail/push", get(push_key).post(push_subscribe))
+            .route("/api/v1/user/mail/push/delete", post(push_unsubscribe))
             .route("/api/v1/user/password", post(change_password))
             .route(
                 "/api/v1/user/app-passwords",
@@ -1689,7 +1708,18 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         assert_eq!(cancel(id_of("due")).await, StatusCode::NOT_FOUND);
         assert_eq!(cancel("../../etc".into()).await, StatusCode::NOT_FOUND);
         assert!(spool.contains(&id_of("his")) && spool.contains(&id_of("due")));
-        assert_eq!(cancel(id_of("mine")).await, StatusCode::OK);
+        let body = json!({ "id": id_of("mine") }).to_string();
+        let (status, reply, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/scheduled/cancel",
+            token,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // "Undo" reopens the draft by this UID.
+        assert!(json_of(&reply)["uid"].as_u64().is_some(), "{reply:?}");
         assert!(!spool.contains(&id_of("mine")));
         // Back in Drafts, and the Sent copy filed when it was scheduled is gone.
         let count = |folder: &str| {
@@ -1698,6 +1728,114 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         };
         assert_eq!(count(".Drafts"), 1);
         assert_eq!(count(".Sent"), 0);
+    }
+
+    #[tokio::test]
+    async fn one_click_unsubscribe_needs_post_header_dkim_cover_and_a_public_target() {
+        let message = |auth: &str, h: &str, d: &str, post: &str| {
+            format!(
+                "Authentication-Results: mx.example.test;\r\n\tdkim={auth}\r\n\
+                 DKIM-Signature: v=1; a=rsa-sha256; d={d}; s=s1;\r\n\th={h}; bh=x; b=y\r\n\
+                 From: News <news@mail.shop.example>\r\n\
+                 List-Unsubscribe: <mailto:u@shop.example>, <https://shop.example/u?id=1>\r\n\
+                 {post}\r\nSubject: Sale\r\n\r\nhi\r\n"
+            )
+            .into_bytes()
+        };
+        let both = "from:subject:list-unsubscribe:list-unsubscribe-post";
+        let post = "List-Unsubscribe-Post: List-Unsubscribe=One-Click";
+        let url = |raw: Vec<u8>| one_click_url(&raw, "mx.example.test");
+        assert_eq!(
+            url(message("pass", both, "shop.example", post)).as_deref(),
+            Some("https://shop.example/u?id=1")
+        );
+        assert!(url(message("fail", both, "shop.example", post)).is_none());
+        assert!(
+            url(message(
+                "pass",
+                "from:list-unsubscribe",
+                "shop.example",
+                post
+            ))
+            .is_none()
+        );
+        assert!(url(message("pass", both, "other.example", post)).is_none());
+        assert!(url(message("pass", both, "example", post)).is_none());
+        assert!(url(message("pass", both, "shop.example", "X-Other: 1")).is_none());
+        // Someone else's Authentication-Results do not count.
+        assert!(one_click_url(&message("pass", both, "shop.example", post), "evil.test").is_none());
+        // Ten an hour per account.
+        for _ in 0..10 {
+            assert!(unsubscribe_allowed("limit@example.test", 1_000));
+        }
+        assert!(!unsubscribe_allowed("limit@example.test", 1_000));
+        assert!(unsubscribe_allowed("limit@example.test", 4_601));
+        // The POST never goes to a private or loopback address.
+        for target in [
+            "https://127.0.0.1/u",
+            "https://169.254.169.254/u",
+            "https://[fe80::1]/u",
+        ] {
+            let sent = crate::alerting::post_https(target, "", b"List-Unsubscribe=One-Click");
+            assert!(sent.await.is_err(), "{target}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snoozed_mail_returns_unread_when_due_and_moved_mail_drops_out() {
+        let (dir, router, token, maildir_path) = setup();
+        let token = Some(token.as_str());
+        let now = crate::util::unix_now();
+        let post = |uri: &'static str, body: String| {
+            let router = router.clone();
+            async move { call(&router, "POST", uri, token, Some(&body)).await }
+        };
+        for bad in [now, now + 400 * 86_400] {
+            let body = json!({"folder": "INBOX", "uids": [1], "until": bad}).to_string();
+            let (status, _, _) = post("/api/v1/user/mail/snooze", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "until {bad}");
+        }
+        let body = json!({"folder": "INBOX", "uids": [1, 2], "until": now + 3600}).to_string();
+        let (status, _, _) = post("/api/v1/user/mail/snooze", body).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed, _) = call(&router, "GET", "/api/v1/user/mail/snoozed", token, None).await;
+        let listed = json_of(&listed)["snoozed"].as_object().unwrap().clone();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(listed.values().all(|at| at == now + 3600));
+        // An IMAP client moves one out of Snoozed: its entry goes.
+        let (_, moved, _) = post(
+            "/api/v1/user/mail/move",
+            json!({"folder": "Snoozed", "uids": [1], "to": "Trash"}).to_string(),
+        )
+        .await;
+        assert_eq!(json_of(&moved)["moved"], 1);
+        let mail_root = dir.path().join("mail");
+        assert_eq!(sweep_snoozed(&mail_root, now + 60), 0, "not due yet");
+        assert_eq!(sweep_snoozed(&mail_root, now + 3600), 1);
+        assert!(!maildir_path.join(SNOOZE_FILE).exists(), "no entries left");
+        let new_or_cur = |folder: &std::path::Path| {
+            ["new", "cur"]
+                .iter()
+                .flat_map(|sub| std::fs::read_dir(folder.join(sub)).unwrap())
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert!(new_or_cur(&maildir_path.join(".Snoozed")).is_empty());
+        // Back in the Inbox, unread (no S flag).
+        let inbox = new_or_cur(&maildir_path);
+        assert_eq!(inbox.len(), 1, "{inbox:?}");
+        assert!(
+            !inbox[0]
+                .rsplit_once(":2,")
+                .is_some_and(|(_, f)| f.contains('S'))
+        );
+        // Unsnooze from elsewhere than Snoozed is refused.
+        let (status, _, _) = post(
+            "/api/v1/user/mail/unsnooze",
+            json!({"folder": "INBOX", "uids": [1]}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2199,6 +2337,14 @@ Content-Transfer-Encoding: base64\r\n\r\n{attachment}--z--\r\n"
         assert_eq!(flags.after, Some(1_767_312_000));
         assert_eq!(parse_search("has:pdf").unwrap().words, ["has:pdf"]);
         assert!(parse_search("before:2028-02-29").is_ok(), "leap day");
+        let more = parse_search(r#"cc:Ann larger:5M smaller:200k in:"Sent""#).unwrap();
+        assert_eq!(more.to, ["ann"]);
+        assert_eq!(more.larger, Some(5 << 20));
+        assert_eq!(more.smaller, Some(200 << 10));
+        assert_eq!(more.folder.as_deref(), Some("Sent"));
+        assert_eq!(parse_search("larger:1234").unwrap().larger, Some(1234));
+        assert!(parse_search("larger:5X").is_err());
+        assert!(parse_search("smaller:").is_err());
         for bad in [
             "",
             "  ",

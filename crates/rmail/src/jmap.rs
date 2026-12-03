@@ -49,6 +49,7 @@ use crate::webmail::WebmailState;
 mod events;
 mod mail;
 mod push;
+pub(crate) use push::{Vapid, load_vapid, push_url, vapid_authorization, vet_url};
 mod submission;
 #[cfg(test)]
 mod tests;

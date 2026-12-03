@@ -6,6 +6,27 @@ import { loadMessages } from "/assets/web-list.js";
 import { dialog } from "/assets/web-folderadmin.js";
 import { labelled } from "/assets/web-calendar.js";
 import { applyTheme } from "/assets/web-shell.js";
+// Turn this browser's push subscription on or off. The server only stores
+// the endpoint; pushes carry no payload, so no encryption keys are sent.
+async function setPush(on) {
+  const registration = await navigator.serviceWorker.ready;
+  const current = await registration.pushManager.getSubscription();
+  if (!on) {
+    if (current) {
+      await api("/mail/push/delete", { method: "POST", body: { endpoint: current.endpoint } });
+      await current.unsubscribe();
+    }
+    return;
+  }
+  if ((await Notification.requestPermission()) !== "granted") throw new Error(t("Notifications are blocked for this site in the browser settings."));
+  const { key } = await api("/mail/push");
+  if (!key) throw new Error(t("Notifications are not available on this server."));
+  const base64 = key.replace(/-/g, "+").replace(/_/g, "/");
+  const applicationServerKey = Uint8Array.from(atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4)), (c) => c.charCodeAt(0));
+  const subscription = current || (await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey }));
+  await api("/mail/push", { method: "POST", body: { endpoint: subscription.endpoint } });
+}
+
 // ---- settings: out-of-office and inbox rules -------------------------------
 
 // `startRule` (optional) opens Settings on Inbox rules with that new rule in the editor.
@@ -83,6 +104,31 @@ export async function openSettings(startRule) {
     notify.type = "button";
     notify.addEventListener("click", () => Notification.requestPermission());
     look.appendChild(notify);
+  }
+  // Web Push (per browser): a content-free "new mail" ping, also with webmail closed.
+  if ("serviceWorker" in navigator && "PushManager" in window && window.Notification) {
+    const pushRow = node("label", "web-setting");
+    const push = node("input");
+    push.type = "checkbox";
+    pushRow.append(push, node("span", "web-setting__label", ` ${t("Notify this device of new mail, also when webmail is closed")}`));
+    look.appendChild(pushRow);
+    navigator.serviceWorker.ready
+      .then((registration) => registration.pushManager.getSubscription())
+      .then((subscription) => {
+        push.checked = Boolean(subscription);
+      })
+      .catch(() => {});
+    push.addEventListener("change", async () => {
+      push.disabled = true;
+      try {
+        await setPush(push.checked);
+      } catch (error) {
+        push.checked = !push.checked;
+        toast(error.message, "error");
+      } finally {
+        push.disabled = false;
+      }
+    });
   }
   look.appendChild(node("p", "web-setting__hint", t("Shortcuts: n new, r reply, a reply all, f forward, e archive, j/k next/previous, / search, Delete delete.")));
   body.appendChild(look);

@@ -396,6 +396,13 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0055_shared_auth_state.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            58,
+            "webmail push subscriptions".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0058_webmail_push_subscriptions.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");

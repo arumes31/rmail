@@ -3848,41 +3848,6 @@ fn header_value<'a>(header: &'a [u8], field: &str) -> Option<&'a [u8]> {
     None
 }
 
-/// ASCII case-insensitive substring test in O(haystack + needle) (KMP), so a
-/// crafted needle cannot force a quadratic scan of a large message.
-fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let lower = |b: &u8| b.to_ascii_lowercase();
-    let needle: Vec<u8> = needle.iter().map(lower).collect();
-    // fail[i]: length of the longest proper border of needle[..=i].
-    let mut fail = vec![0usize; needle.len()];
-    let mut k = 0;
-    for i in 1..needle.len() {
-        while k > 0 && needle[i] != needle[k] {
-            k = fail[k - 1];
-        }
-        if needle[i] == needle[k] {
-            k += 1;
-        }
-        fail[i] = k;
-    }
-    let mut k = 0;
-    for byte in haystack.iter().map(lower) {
-        while k > 0 && byte != needle[k] {
-            k = fail[k - 1];
-        }
-        if byte == needle[k] {
-            k += 1;
-            if k == needle.len() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[derive(Debug, Clone)]
 struct SelectedMailbox {
     name: String,
@@ -8619,6 +8584,30 @@ fn missing_uids(set: &SequenceSet, max_uid: u32, present: &[u32]) -> String {
     text
 }
 
+/// Lowercase text BODY/TEXT match against: the text parts decoded from
+/// their transfer encoding and charset, after the RFC 2047-decoded header
+/// fields for TEXT. Substring semantics (RFC 9051 6.4.4): "port" finds
+/// "report".
+fn decoded_search_text(raw: &[u8], whole: bool) -> String {
+    let (head, _) = crate::mime::split(raw);
+    let mut text = String::new();
+    if whole {
+        for (name, value) in crate::mime::header_fields(head) {
+            text.push_str(&name);
+            text.push_str(": ");
+            text.push_str(&crate::mime::decode_words(&value));
+            text.push('\n');
+        }
+    }
+    for part in crate::mime::text_parts(raw) {
+        if part.media_type.is_empty() || part.media_type.starts_with("text/") {
+            text.push_str(&part.text());
+            text.push('\n');
+        }
+    }
+    text.to_lowercase()
+}
+
 fn search_matches(
     key: &SearchKey,
     message: &Message,
@@ -8646,9 +8635,8 @@ fn search_matches(
                 })
         }
         SearchKey::Body { needle, whole } => {
-            // shortcut: raw bytes, no MIME/transfer decoding; decode parts if clients need it.
-            let (_, body) = crate::mime::split(&message.raw);
-            contains_ci(if *whole { &message.raw } else { body }, needle)
+            let needle = String::from_utf8_lossy(needle).to_lowercase();
+            decoded_search_text(&message.raw, *whole).contains(&needle)
         }
         SearchKey::Date {
             sent,
@@ -10093,13 +10081,48 @@ mod tests {
     }
 
     #[test]
-    fn contains_ci_is_case_insensitive_and_handles_partial_matches() {
-        assert!(contains_ci(b"xxAAAB", b"aab"));
-        assert!(contains_ci(b"abcABD", b"abd"));
-        assert!(contains_ci(b"anything", b""));
-        assert!(!contains_ci(b"aaaa", b"aab"));
-        assert!(!contains_ci(b"ab", b"abc"));
-        assert!(contains_ci(b"abababca", b"ABABCA"));
+    fn body_and_text_search_decode_parts_and_match_substrings() {
+        let raw = b"Subject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe?=\r\n\
+            Content-Type: multipart/alternative; boundary=b\r\n\r\n\
+            --b\r\nContent-Type: text/plain; charset=utf-8\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\n\
+            UXVhcnRlcmx5IFJlcG9ydCBmw7xyIE3DvG5jaGVu\r\n\
+            --b\r\nContent-Type: text/html; charset=iso-8859-1\r\n\
+            Content-Transfer-Encoding: quoted-printable\r\n\r\n\
+            <p>Stra=DFe =\r\nverbunden</p>\r\n\
+            --b--\r\n";
+        let message = Message {
+            uid: 1,
+            flags: Vec::new(),
+            internal_date: String::new(),
+            raw: raw.to_vec(),
+            size: 0,
+            source: None,
+            modseq: 0,
+        };
+        let search = |needle: &str, whole: bool| {
+            search_matches(
+                &SearchKey::Body {
+                    needle: needle.as_bytes().to_vec(),
+                    whole,
+                },
+                &message,
+                1,
+                1,
+                1,
+            )
+        };
+        // Base64 text, case folded, substring inside a word.
+        assert!(search("PORT", false));
+        assert!(search("für münchen", false));
+        // Quoted-printable Latin-1 with a soft line break.
+        assert!(search("straße verbunden", false));
+        // The encoded forms do not match; headers only with TEXT.
+        assert!(!search("UXVhcnRl", false));
+        assert!(!search("grüße", false));
+        assert!(search("grüße", true));
+        assert!(search("report", true));
+        assert!(!search("absent", true));
     }
 
     #[test]

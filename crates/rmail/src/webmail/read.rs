@@ -7,6 +7,45 @@ pub(super) struct MessageQuery {
     pub(super) folder: String,
     pub(super) uid: u32,
     pub(super) index: Option<usize>,
+    /// Attachment: an attached message (`.eml`) as JSON text for its preview.
+    #[serde(default)]
+    pub(super) message: bool,
+}
+
+/// An attached message for the preview: decoded headers and its text (an
+/// HTML-only one as its visible text), never HTML, so nothing can run or
+/// load remote content.
+pub(super) fn attached_message(raw: &[u8]) -> Value {
+    let fields = crate::mime::header_fields(crate::mime::split(raw).0);
+    let field = |name: &str| {
+        crate::mime::header(&fields, name)
+            .map(crate::mime::decode_words)
+            .unwrap_or_default()
+    };
+    let parts = crate::mime::parts(raw);
+    let body = |media_type: &str| {
+        parts
+            .iter()
+            .find(|p| !p.attachment && p.media_type == media_type)
+            .map(crate::mime::Part::text)
+    };
+    let text = body("text/plain")
+        .or_else(|| body("text/html").map(|html| crate::sieve_exec::html_text(&html)))
+        .unwrap_or_default();
+    let attachments: Vec<String> = parts
+        .iter()
+        .filter(|p| listed_attachment(p))
+        .filter_map(|p| p.filename.clone())
+        .collect();
+    json!({
+        "from": field("from"),
+        "to": field("to"),
+        "cc": field("cc"),
+        "subject": field("subject"),
+        "date": field("date"),
+        "text": text.chars().take(MAX_BODY_CHARS).collect::<String>(),
+        "attachments": attachments,
+    })
 }
 
 /// One message with its content loaded, or 404.
@@ -133,6 +172,9 @@ pub(super) async fn message(
             "invite": parts.iter().any(crate::itip::is_invite),
             "auth": auth,
             "unsubscribe": crate::mime::header(&fields, "list-unsubscribe").and_then(unsubscribe_links),
+            // A shared mailbox is read-only: no unsubscribing on its owner's behalf.
+            "one_click": !delegated
+                && authserv.as_deref().and_then(|id| one_click_url(&message.raw, id)).is_some(),
         }))
         .into_response())
     })
@@ -373,6 +415,9 @@ pub(super) async fn attachment(
             .into_iter()
             .nth(index)
             .ok_or_else(|| reply(StatusCode::NOT_FOUND, "no such attachment"))?;
+        if query.message {
+            return Ok(Json(attached_message(&part.body)).into_response());
+        }
         let name: String = part
             .filename
             .unwrap_or_else(|| format!("attachment-{index}"))
@@ -428,6 +473,130 @@ pub(super) fn unsubscribe_links(header: &str) -> Option<Value> {
         slot.get_or_insert_with(|| url.to_string());
     }
     (mailto.is_some() || https.is_some()).then(|| json!({"mailto": mailto, "https": https}))
+}
+
+/// The `https` link of an RFC 8058 one-click unsubscribe the server may POST
+/// to: `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, our own
+/// `Authentication-Results` (authserv-id `authserv`) with `dkim=pass`, and a
+/// `DKIM-Signature` of the From domain (or a parent of it) whose `h=` covers
+/// both List-Unsubscribe fields.
+/// shortcut: the recorded dkim=pass does not say which signature passed, so
+/// the covering signature is matched by its tags; record `header.d` and
+/// `header.h` per signature at delivery if this must be exact.
+pub(super) fn one_click_url(raw: &[u8], authserv: &str) -> Option<String> {
+    let fields = crate::mime::header_fields(crate::mime::split(raw).0);
+    let post = crate::mime::header(&fields, "list-unsubscribe-post")?;
+    if !post
+        .trim()
+        .eq_ignore_ascii_case("List-Unsubscribe=One-Click")
+    {
+        return None;
+    }
+    let links = unsubscribe_links(crate::mime::header(&fields, "list-unsubscribe")?)?;
+    let url = links["https"].as_str()?.to_owned();
+    let [_, dkim, _] = crate::itip::own_auth(raw, authserv)?;
+    if dkim.as_deref() != Some("pass") {
+        return None;
+    }
+    let from = crate::dkim::from_domain(raw)?;
+    let covered = fields
+        .iter()
+        .filter(|(name, _)| name == "dkim-signature")
+        .any(|(_, value)| {
+            let domain = crate::dkim::tag_value(value, "d")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let signed = crate::dkim::tag_value(value, "h")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let signed: Vec<&str> = signed.split(':').collect();
+            domain.contains('.')
+                && (from == domain || from.ends_with(&format!(".{domain}")))
+                && signed.contains(&"list-unsubscribe")
+                && signed.contains(&"list-unsubscribe-post")
+        });
+    covered.then_some(url)
+}
+
+/// One-click unsubscribes per account and hour: each one makes the server
+/// POST to a URL a sender chose.
+const UNSUBSCRIBES_PER_HOUR: u32 = 10;
+static UNSUBSCRIBES: std::sync::Mutex<BTreeMap<String, (u64, u32)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Count one unsubscribe of `address` at `now`; false over the hourly limit.
+pub(super) fn unsubscribe_allowed(address: &str, now: u64) -> bool {
+    let mut counts = UNSUBSCRIBES.lock().unwrap_or_else(|e| e.into_inner());
+    counts.retain(|_, (start, _)| now < *start + 3600);
+    let (_, used) = counts
+        .entry(address.to_ascii_lowercase())
+        .or_insert((now, 0));
+    *used += 1;
+    *used <= UNSUBSCRIBES_PER_HOUR
+}
+
+#[derive(Deserialize)]
+pub(super) struct UnsubscribeRequest {
+    folder: String,
+    uid: u32,
+}
+
+/// RFC 8058: the server POSTs `List-Unsubscribe=One-Click` to the message's
+/// verified link (https, public addresses only, no redirects followed, no
+/// cookies, 10 s, only the status line read). The link comes from the
+/// stored message, never from the browser.
+pub(super) async fn one_click_unsubscribe(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<UnsubscribeRequest>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(authserv) = state.authserv.clone() else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "one-click unsubscribe is not available",
+        );
+    };
+    let mailbox = match state.open_address(&address) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let found = tokio::task::spawn_blocking(move || {
+        let message = load(&mailbox, &request.folder, request.uid)?;
+        one_click_url(&message.raw, &authserv).ok_or_else(|| {
+            reply(
+                StatusCode::BAD_REQUEST,
+                "this message has no verified one-click unsubscribe",
+            )
+        })
+    })
+    .await;
+    let url = match found {
+        Ok(Ok(url)) => url,
+        Ok(Err(response)) => return response,
+        Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox unavailable"),
+    };
+    if !unsubscribe_allowed(&address, crate::util::unix_now()) {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many unsubscribes in the last hour; try again later",
+        );
+    }
+    let headers =
+        "User-Agent: rmail-webmail\r\nContent-Type: application/x-www-form-urlencoded\r\n";
+    match crate::alerting::post_https(&url, headers, b"List-Unsubscribe=One-Click").await {
+        Ok(200..=299) => Json(json!({ "unsubscribed": true })).into_response(),
+        Ok(code) => reply(
+            StatusCode::BAD_GATEWAY,
+            &format!("the sender's server answered {code}; use its unsubscribe page instead"),
+        ),
+        Err(_) => reply(
+            StatusCode::BAD_GATEWAY,
+            "the sender's server could not be reached; use its unsubscribe page instead",
+        ),
+    }
 }
 
 /// "View source" shows at most this much of the raw message.

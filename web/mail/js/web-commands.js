@@ -4,7 +4,7 @@ import { signOut } from "/assets/web-signin.js";
 import { findFolder, folderIcon, folderLabel, loadFolders } from "/assets/web-folders.js";
 import { clearChecked, hasKeyword, isListed, labelChips, labelChoices, loadMessages, openFolder, quickFilterMenu, renderList, showChecked } from "/assets/web-list.js";
 import { blockSender, clearReading, createTaskFrom, downloadEml, viewSource } from "/assets/web-reader.js";
-import { openCompose } from "/assets/web-compose.js";
+import { attachSuggestions, morningIn, nextMonday, openCompose, timeMenu } from "/assets/web-compose.js";
 import { openSettings } from "/assets/web-settings.js";
 import { folderMenu, newFolder } from "/assets/web-folderadmin.js";
 import { calDay, calOpt, calState, loadContacts, openCalendar } from "/assets/web-calendar.js";
@@ -303,6 +303,12 @@ export function moreMenu(anchor, at) {
     if (sender.toLowerCase() !== state.address.toLowerCase()) entries.push([t("Block sender"), () => blockSender(sender, message.uid)]);
   }
   if (!bulk && !state.shared) entries.push([t("Create task…"), () => createTaskFrom(message)]);
+  // Snooze only in the own mailbox; the menu needs the anchor of this one.
+  if (!state.shared && state.folder === "Snoozed") {
+    entries.push([t("Unsnooze"), () => act("/mail/unsnooze", { folder: state.folder, uids: selection() }, t("Moved to Inbox."), false)]);
+  } else if (!state.shared) {
+    entries.push([t("Snooze…"), () => snoozeMenu(anchor)]);
+  }
   // The message open in the reading pane (a right-clicked row is opened first).
   const open = !bulk && shared.current && shared.current.uid === message.uid ? shared.current : null;
   if (open) {
@@ -333,6 +339,21 @@ export function moreMenu(anchor, at) {
   placeMenu(menu, anchor, at, 220);
 }
 
+
+// Snooze: to the Snoozed folder until a picked time, then back in the Inbox, unread.
+function snoozeMenu(anchor) {
+  const uids = selection();
+  const folder = state.folder;
+  const entries = [
+    [t("Later today"), new Date(Date.now() + 3 * 3600000)],
+    [t("Tomorrow 8:00"), morningIn(1)],
+    [t("Next week"), nextMonday()],
+  ];
+  timeMenu(anchor, entries, { title: t("Snooze until"), action: t("Snooze"), days: 366 }, (date) => {
+    const until = Math.floor(date.getTime() / 1000);
+    act("/mail/snooze", { folder, uids, until }, t("Snoozed until {time}.", { time: date.toLocaleString(LOCALE) }), false);
+  });
+}
 
 // Where Enter searches, picked from a menu like the others on the page.
 // "All folders" leaves Trash and Junk out; the third scope takes them in.
@@ -469,10 +490,19 @@ function advancedSearch(anchor) {
   };
   const from = field(t("From"), "text");
   const to = field(t("To"), "text");
+  const cc = field(t("Cc"), "text");
   const subject = field(t("Subject"), "text");
   const words = field(t("Has words"), "text");
   const after = field(t("Date from"), "date");
   const before = field(t("Date to"), "date");
+  const larger = field(t("Larger than (e.g. 5M)"), "text");
+  const smaller = field(t("Smaller than (e.g. 200K)"), "text");
+  const folder = node("select", "mt-input");
+  folder.appendChild(Object.assign(node("option", "", t("Any (see Search in)")), { value: "" }));
+  for (const f of state.folders || []) folder.appendChild(Object.assign(node("option", "", folderLabel(f.name)), { value: f.name }));
+  const folderRow = node("label", "web-advsearch__row");
+  folderRow.append(node("span", "", t("In folder")), folder);
+  form.appendChild(folderRow);
   const attachment = field(t("Has attachment"), "checkbox");
   const unread = field(t("Unread only"), "checkbox");
   const flagged = field(t("Flagged only"), "checkbox");
@@ -482,7 +512,7 @@ function advancedSearch(anchor) {
   const scopeRow = node("label", "web-advsearch__row");
   scopeRow.append(node("span", "", t("Search in:")), scope);
   form.appendChild(scopeRow);
-  form.appendChild(node("p", "web-advsearch__hint", t("Or type operators in the box: from: to: subject: body: has:attachment is:unread is:flagged after: before: (YYYY-MM-DD) and \"phrases\". Words match from their start, ignoring case and accents. Dates are the day the mail arrived. Text attachments are searched too, PDFs are not.")));
+  form.appendChild(node("p", "web-advsearch__hint", t("Or type operators in the box; the ? button lists them. Words match from their start, ignoring case and accents. Text attachments are searched too, PDFs are not.")));
   const go = node("button", "mt-btn mt-btn--primary", t("Search"));
   go.type = "submit";
   form.appendChild(go);
@@ -490,7 +520,7 @@ function advancedSearch(anchor) {
     event.preventDefault();
     const quote = (value) => (/\s/.test(value) ? `"${value.replace(/"/g, "")}"` : value.replace(/"/g, ""));
     const parts = [];
-    for (const [key, input] of [["from", from], ["to", to], ["subject", subject]]) {
+    for (const [key, input] of [["from", from], ["to", to], ["cc", cc], ["subject", subject], ["larger", larger], ["smaller", smaller], ["in", folder]]) {
       if (input.value.trim()) parts.push(`${key}:${quote(input.value.trim())}`);
     }
     if (words.value.trim()) parts.push(words.value.trim());
@@ -519,6 +549,46 @@ function advancedSearch(anchor) {
   observer.observe(document.body, { childList: true });
   placeMenu(form, anchor.closest(".web-search"), null, 340);
   from.focus();
+}
+
+// The search syntax, opened by the ? next to the box.
+const SEARCH_HELP = [
+  ["from:anna", "Sender"],
+  ["to:bob  cc:bob", "To or Cc"],
+  ["subject:\"weekly report\"", "Subject"],
+  ["body:invoice", "Message text only"],
+  ["has:attachment", "With attachments"],
+  ["is:unread  is:flagged", "Unread or flagged mail"],
+  ["after:2026-01-01  before:2026-02-01", "Arrived on or after / before a day (YYYY-MM-DD)"],
+  ["larger:5M  smaller:200K", "Size (K, M or G)"],
+  ["in:Sent", "Search that folder instead"],
+  ["\"exact phrase\"", "Words in this order"],
+];
+function searchHelp(anchor) {
+  const open = el("web-more-menu");
+  closeMenus();
+  if (open && open.dataset.owner === "help") return; // second click closes it
+  const box = node("div", "mt-flyout mt-flyout--context web-advsearch web-searchhelp-box");
+  box.id = "web-more-menu";
+  box.dataset.owner = "help";
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-label", t("Search help"));
+  box.tabIndex = -1;
+  box.appendChild(node("h3", "web-advsearch__title", t("Search help")));
+  const list = node("dl", "web-searchhelp");
+  for (const [example, meaning] of SEARCH_HELP) list.append(node("dt", "", example), node("dd", "", t(meaning)));
+  box.appendChild(list);
+  box.appendChild(node("p", "web-advsearch__hint", t("Combine them freely: every part must match. Plain words are looked for in senders, recipients, subject and text, from the start of a word, ignoring case and accents.")));
+  anchor.setAttribute("aria-expanded", "true");
+  const observer = new MutationObserver(() => {
+    if (!box.isConnected) {
+      anchor.setAttribute("aria-expanded", "false");
+      observer.disconnect();
+    }
+  });
+  observer.observe(document.body, { childList: true });
+  placeMenu(box, anchor.closest(".web-search"), null, 460);
+  box.focus();
 }
 
 // Contacts, events and tasks with every plain search word, a few of each
@@ -641,6 +711,10 @@ export function boot() {
       advancedSearch(target);
       return;
     }
+    if (action === "search-help") {
+      searchHelp(target);
+      return;
+    }
     if (action === "quick-filter") {
       quickFilterMenu(target);
       return;
@@ -673,9 +747,11 @@ export function boot() {
     } else renderList();
   });
   // Typing filters the list; Enter searches on the server (headers and text)
-  // in this folder or, picked in the box, in all folders.
+  // in this folder or, picked in the box, in all folders. from:/to:/cc:
+  // suggest contacts and recent correspondents (Enter then picks one).
+  attachSuggestions(el("web-search"), true);
   el("web-search").addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && el("web-search").value.trim()) runSearch();
+    if (event.key === "Enter" && !event.defaultPrevented && el("web-search").value.trim()) runSearch();
   });
   el("web-thread-toggle").addEventListener("click", () => {
     state.threads = !state.threads;

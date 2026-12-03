@@ -591,6 +591,8 @@ async fn serve() -> Result<(), String> {
                 rmail::mx::ContentFilter::from_lookup(|key| std::env::var(key).ok())?.authserv_id(),
             ),
         );
+        // "New mail" Web Push to browsers that turned notifications on.
+        webmail.spawn_push();
         // Calendars and contacts (CalDAV/CardDAV) with the mailbox password.
         let dav_root = layout.root.join("dav");
         std::fs::create_dir_all(&dav_root).map_err(|_| "cannot create the DAV data directory")?;
@@ -650,6 +652,8 @@ async fn serve() -> Result<(), String> {
             layout.mail.clone(),
             config.mail_hostname.clone(),
         ));
+        // Snoozed webmail messages come back to the Inbox when due.
+        tokio::spawn(rmail::webmail::snooze_loop(layout.mail.clone()));
         // Passkey sign-in for admins and mailboxes; RP id MAIL_HOSTNAME, origin
         // WEBAUTHN_ORIGIN. A mismatching origin turns passkeys off, not the server.
         let passkeys = match rmail::passkeys::PasskeyService::from_env(
