@@ -662,8 +662,11 @@ pub(super) fn search_messages(
         if stop.load(Ordering::Relaxed) {
             return Ok((found, Some(at(key))));
         }
-        // Out of budget: go on with this message next time.
-        let Some(hit) = search_one(mailbox, &key.folder, message, terms, &mut budget) else {
+        // The first message of a page is always read, so every page makes
+        // progress; out of budget later: go on with this message next time.
+        let mut unlimited = u64::MAX;
+        let paid = if i == 0 { &mut unlimited } else { &mut budget };
+        let Some(hit) = search_one(mailbox, &key.folder, message, terms, paid) else {
             return Ok((found, Some(at(key))));
         };
         let Some(mut hit) = hit else { continue };

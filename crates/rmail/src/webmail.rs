@@ -1036,11 +1036,11 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         };
         let (all, next) = page(None, u64::MAX, &go);
         assert_eq!((all.len(), next), (3, None));
-        // A small budget pages through: each page goes on where the last
+        // A tiny budget reads one message a page: each goes on where the last
         // stopped, nothing twice, nothing missed, newest first.
         let (mut seen, mut cursor, mut pages) = (Vec::new(), None, 0);
         loop {
-            let (subjects, next) = page(cursor.as_ref(), 120, &go);
+            let (subjects, next) = page(cursor.as_ref(), 1, &go);
             seen.extend(subjects);
             pages += 1;
             assert!(pages < 20, "no progress");
