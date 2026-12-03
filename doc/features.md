@@ -144,9 +144,11 @@
   after a confirmation the server POSTs `List-Unsubscribe=One-Click` itself,
   https only, to public addresses only (checked again after DNS), no
   redirects, no cookies, 10 s, only the status line read, 10 per account and
-  hour, then offers "Block sender" and "Move to Junk". The recorded
-  `dkim=pass` does not say which signature passed, so the covering signature
-  is matched by its tags) and search hits highlighted in the plain-text view, pinned
+  hour, then offers "Block sender" and "Move to Junk". Before the POST the
+  server verifies that covering signature itself with the key in DNS (via
+  `OUTBOUND_DNS_SERVER`; simple or relaxed canonicalization, no `l=`); a
+  DNS failure means no one-click for that request, and the reader falls
+  back to the unsubscribe page or mailto link) and search hits highlighted in the plain-text view, pinned
   messages (listed first), coloured labels, folder colours and icons, and
   collapsible subfolders whose unread mail counts on the parent. Pins and
   labels are IMAP keywords, stored per folder in Dovecot's `dovecot-keywords`
