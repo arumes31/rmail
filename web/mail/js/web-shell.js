@@ -259,7 +259,18 @@ export function boot() {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) checkMaintenance();
   });
-  if (saved) {
+  // An admin's "sign in as this user": a one-time code in the fragment (never
+  // sent to the server as a URL), removed before it is traded for a session.
+  const impersonation = /^#impersonate=([0-9a-f]{64})$/.exec(window.location.hash);
+  if (impersonation) {
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    api("/session/impersonate", { method: "POST", body: { code: impersonation[1] } })
+      .then((session) => startSession(session.token, session.address))
+      .catch((error) => {
+        showSignIn();
+        toast(error.message, "error");
+      });
+  } else if (saved) {
     state.token = saved;
     api("/mail/folders")
       .then(() => startSession(saved, ""))

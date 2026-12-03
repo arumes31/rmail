@@ -1066,7 +1066,8 @@ async fn reauth(
 }
 
 /// Requests that destroy data or lock users out: DELETE (except signing
-/// out), emptying a mailbox, wiping a device and flushing Redis.
+/// out), emptying a mailbox, wiping a device and flushing Redis; also
+/// signing in as a user.
 pub fn needs_step_up(method: &axum::http::Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1/admin/") else {
         return false;
@@ -1074,7 +1075,10 @@ pub fn needs_step_up(method: &axum::http::Method, path: &str) -> bool {
     match *method {
         axum::http::Method::DELETE => rest != "session",
         axum::http::Method::POST => {
-            rest.ends_with("/empty") || rest == "mobile/devices/wipe" || rest == "redis/flush"
+            rest.ends_with("/empty")
+                || rest.ends_with("/impersonate")
+                || rest == "mobile/devices/wipe"
+                || rest == "redis/flush"
         }
         _ => false,
     }
@@ -2347,6 +2351,10 @@ mod tests {
             "/api/v1/admin/mobile/devices/wipe"
         ));
         assert!(needs_step_up(&Method::POST, "/api/v1/admin/redis/flush"));
+        assert!(needs_step_up(
+            &Method::POST,
+            "/api/v1/admin/mailboxes/a@b.test/impersonate"
+        ));
         assert!(!needs_step_up(&Method::POST, "/api/v1/admin/mailboxes"));
         assert!(!needs_step_up(&Method::GET, "/api/v1/admin/mailboxes"));
         assert!(!needs_step_up(

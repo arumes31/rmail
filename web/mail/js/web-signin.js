@@ -318,7 +318,9 @@ export function sessionSection() {
     for (const entry of data.sessions) {
       const row = node("div", "web-setting__row");
       const when = new Date(entry.last_seen * 1000).toLocaleString(LOCALE);
-      const how = entry.method === "passkey" ? t("passkey") : t("password");
+      const how = entry.method.startsWith("admin:")
+        ? t("admin {name}", { name: entry.method.slice(6) })
+        : entry.method === "passkey" ? t("passkey") : t("password");
       const where = [entry.agent || t("Unknown browser"), entry.ip].filter(Boolean).join(" · ");
       const text = `${where} (${how}, ${t("last active {when}", { when })})`;
       row.appendChild(node("span", "", entry.current ? `${text} · ${t("This session")}` : text));
@@ -557,6 +559,7 @@ export function startSession(token, address) {
       if (state.messages.length) renderList();
       if (!state.address && prefs.address) state.address = prefs.address;
       el("web-me-name").textContent = prefs.display_name || prefs.mailbox_name || state.address || t("Signed in");
+      showImpersonation(prefs.impersonated_by);
     })
     .catch(() => {});
   el("web-search").disabled = false;
@@ -569,6 +572,21 @@ export function startSession(token, address) {
   loadFolders().then(() => openFolder(state.folder));
   streamMail();
   loadSharedMailboxes();
+}
+
+// An admin signed in as this user: a red banner for the whole session.
+function showImpersonation(admin) {
+  document.getElementById("web-impersonation")?.remove();
+  if (!admin) return;
+  const banner = node("div", "web-impersonation");
+  banner.id = "web-impersonation";
+  banner.setAttribute("role", "alert");
+  banner.appendChild(node("span", "", t("Signed in as {user} by admin {admin}", { user: state.address, admin })));
+  const end = node("button", "mt-btn", t("End session"));
+  end.type = "button";
+  end.addEventListener("click", () => signOut(true));
+  banner.appendChild(end);
+  document.querySelector(".web-topbar").after(banner);
 }
 
 // Mailboxes an admin shared with this user: a switcher beside the brand.
@@ -631,6 +649,7 @@ export async function signOut(revoke) {
   if (revoke && state.token) await api("/session", { method: "DELETE" }).catch(() => {});
   state.token = null;
   state.shared = null;
+  document.getElementById("web-impersonation")?.remove();
   el("web-delegated").hidden = true;
   document.getElementById("web-mailbox")?.remove();
   if (streamAbort) streamAbort.abort();

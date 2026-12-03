@@ -12,6 +12,8 @@
 //! DELETE /api/v1/user/sessions/{id}          end one of them
 //! POST   /api/v1/user/sessions/revoke-others end all but the current one
 //! GET    /api/v1/user/quarantine
+//! POST   /api/v1/user/session/impersonate    {"code"} -> {"token","address","impersonated_by"}
+//!                                            (one-time code from an admin's "sign in as")
 //! POST   /api/v1/user/quarantine/{id}/release
 //! DELETE /api/v1/user/quarantine/{id}
 //! ```
@@ -39,6 +41,10 @@ const MAX_SESSIONS: usize = 4096;
 /// so one account cannot fill [`MAX_SESSIONS`] for everyone else.
 const MAX_SESSIONS_PER_ADDRESS: usize = 20;
 
+/// How long an admin's one-time "sign in as" code can be exchanged.
+const IMPERSONATION_CODE_TTL: Duration = Duration::from_secs(60);
+const MAX_IMPERSONATION_CODES: usize = 64;
+
 /// How long a successful re-check of a session's grant is trusted.
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -64,8 +70,11 @@ pub(crate) struct SessionMeta {
     pub ip: Option<std::net::IpAddr>,
     /// The browser's User-Agent, cut to [`MAX_AGENT_CHARS`].
     pub agent: String,
-    /// "password" or "passkey".
+    /// "password", "passkey" or "admin".
     pub method: &'static str,
+    /// The admin account that signed in as this user ([`crate::mailbox_admin`]):
+    /// listed as method "admin:<name>"; account security stays closed to it.
+    pub impersonator: Option<String>,
 }
 
 const MAX_AGENT_CHARS: usize = 200;
@@ -80,7 +89,12 @@ impl SessionMeta {
             .filter(|c| !c.is_control())
             .take(MAX_AGENT_CHARS)
             .collect();
-        Self { ip, agent, method }
+        Self {
+            ip,
+            agent,
+            method,
+            impersonator: None,
+        }
     }
 }
 
@@ -188,7 +202,10 @@ impl Sessions {
                     "last_seen": session.last_seen,
                     "ip": session.meta.ip.map(|ip| ip.to_string()),
                     "agent": session.meta.agent,
-                    "method": session.meta.method,
+                    "method": match &session.meta.impersonator {
+                        Some(admin) => format!("admin:{admin}"),
+                        None => session.meta.method.to_owned(),
+                    },
                     "current": *key == current,
                 })
             })
@@ -277,6 +294,15 @@ impl Sessions {
         ))
     }
 
+    /// The admin who signed in as the user with `token`'s live session.
+    fn impersonator(&self, token: &str) -> Option<String> {
+        let map = self.map.lock().ok()?;
+        let session = map
+            .get(&hash(token))
+            .filter(|s| s.expiry > Instant::now())?;
+        session.meta.impersonator.clone()
+    }
+
     /// Whether a live session has this id.
     fn alive(&self, id: &str) -> bool {
         let now = Instant::now();
@@ -293,11 +319,22 @@ fn hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
+/// A one-time code an admin got for signing in as `address`.
+struct PendingImpersonation {
+    address: String,
+    admin: String,
+    expiry: Instant,
+}
+
 pub struct UserQuarantineState {
     store: Arc<QuarantineStore>,
     auth: SmtpAuthenticator,
     throttle: Arc<crate::failure_throttle::FailureThrottle>,
     sessions: Sessions,
+    /// Admin "sign in as" codes: code hash -> pending sign-in.
+    // shortcut: in memory, so the webmail must exchange the code on the instance
+    // that issued it (like the sessions themselves); share them for multi-instance.
+    codes: Mutex<HashMap<[u8; 32], PendingImpersonation>>,
     /// Where JMAP push subscriptions live: they end with their session.
     pool: std::sync::OnceLock<sqlx::PgPool>,
     /// Test seam: the re-check verdict for grantless sessions (None = skip).
@@ -317,6 +354,7 @@ impl UserQuarantineState {
             auth,
             throttle,
             sessions: Sessions::default(),
+            codes: Mutex::default(),
             pool: std::sync::OnceLock::new(),
             #[cfg(test)]
             revalidate_for_test: Mutex::new(None),
@@ -367,6 +405,7 @@ impl UserQuarantineState {
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/api/v1/user/session", post(login).delete(logout))
+            .route("/api/v1/user/session/impersonate", post(impersonate))
             .route("/api/v1/user/sessions", get(sessions))
             .route("/api/v1/user/sessions/{id}", delete(revoke_session))
             .route(
@@ -412,7 +451,22 @@ impl UserQuarantineState {
         &self,
         address: &str,
     ) -> Result<Option<(String, String)>, crate::smtp_auth::SmtpAuthError> {
-        let grant = match self.auth.grant_for_passkey(address).await {
+        let meta = SessionMeta {
+            method: "passkey",
+            ..SessionMeta::default()
+        };
+        self.proven_session(self.auth.grant_for_passkey(address).await, meta)
+            .await
+    }
+
+    /// A session from a grant minted without a password (passkey or admin
+    /// "sign in as"): refused for a missing or disabled mailbox.
+    async fn proven_session(
+        &self,
+        grant: Result<Option<SmtpAuthGrant>, crate::smtp_auth::SmtpAuthError>,
+        meta: SessionMeta,
+    ) -> Result<Option<(String, String)>, crate::smtp_auth::SmtpAuthError> {
+        let grant = match grant {
             Ok(Some(grant)) => grant,
             Ok(None) | Err(crate::smtp_auth::SmtpAuthError::InvalidInput) => return Ok(None),
             Err(error) => return Err(error),
@@ -424,14 +478,43 @@ impl UserQuarantineState {
             _ => return Ok(None),
         };
         // A full session store: same refusal as a busy authenticator.
-        let meta = SessionMeta {
-            method: "passkey",
-            ..SessionMeta::default()
-        };
         let token = self
             .issue(&address, Some(Arc::new(grant)), meta)
             .ok_or(crate::smtp_auth::SmtpAuthError::Busy)?;
         Ok(Some((token, address)))
+    }
+
+    /// A one-time code (valid [`IMPERSONATION_CODE_TTL`]) the webmail trades
+    /// for a session of `address` marked as signed in by `admin`. Call only
+    /// for a full admin session that passed step-up (crate::mailbox_admin).
+    pub(crate) fn impersonation_code(&self, address: &str, admin: &str) -> Option<String> {
+        let code = crate::util::random_hex(32)?;
+        let mut codes = self.codes.lock().ok()?;
+        let now = Instant::now();
+        codes.retain(|_, pending| pending.expiry > now);
+        if codes.len() >= MAX_IMPERSONATION_CODES {
+            return None;
+        }
+        codes.insert(
+            hash(&code),
+            PendingImpersonation {
+                address: address.to_owned(),
+                admin: admin.to_owned(),
+                expiry: now + IMPERSONATION_CODE_TTL,
+            },
+        );
+        Some(code)
+    }
+
+    /// The pending sign-in of an unused, unexpired code; it is used up either way.
+    fn take_code(&self, code: &str) -> Option<PendingImpersonation> {
+        let pending = self.codes.lock().ok()?.remove(&hash(code))?;
+        (pending.expiry > Instant::now()).then_some(pending)
+    }
+
+    /// The admin who signed in as the user of this request's session.
+    pub(crate) fn impersonator(&self, headers: &HeaderMap) -> Option<String> {
+        self.sessions.impersonator(bearer(headers)?)
     }
 
     /// The authenticator that issued the session grants.
@@ -559,6 +642,14 @@ async fn session_check(
     next: axum::middleware::Next,
 ) -> Response {
     if let Some(token) = bearer(request.headers()).map(str::to_owned) {
+        if impersonation_refused(request.method(), request.uri().path())
+            && state.sessions.impersonator(&token).is_some()
+        {
+            return reply(
+                StatusCode::FORBIDDEN,
+                "not allowed while an admin is signed in as this user",
+            );
+        }
         if let Some((address, _)) = state.sessions.get(&token) {
             crate::last_seen::touch(&address, "webmail");
         }
@@ -586,6 +677,20 @@ async fn session_check(
         }
     }
     next.run(request).await
+}
+
+/// Account security an admin signed in as the user must not change: the
+/// password, passkeys, app passwords, phone setup links and other sessions.
+/// Ending its own session (`DELETE /session`) stays open.
+fn impersonation_refused(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/user/") else {
+        return false;
+    };
+    !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        && matches!(
+            rest.split('/').next(),
+            Some("password" | "passkeys" | "app-passwords" | "device-setup" | "sessions")
+        )
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -745,13 +850,70 @@ async fn revoke_other_sessions(
     }
 }
 
-async fn logout(State(state): State<Arc<UserQuarantineState>>, headers: HeaderMap) -> Response {
-    if let Some(token) = bearer(&headers)
-        && let Some(ending) = state.end_push(state.sessions.revoke(token))
+async fn logout(
+    State(state): State<Arc<UserQuarantineState>>,
+    client: Option<Extension<crate::http_guard::ClientAddr>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let impersonated = state
+        .sessions
+        .impersonator(token)
+        .zip(state.signed_in(&headers));
+    let ended = state.sessions.revoke(token);
+    if let Some((admin, address)) = impersonated
+        && !ended.is_empty()
     {
+        crate::admin_audit::record_as_global(
+            &format!("admin:{admin}"),
+            client.map(|Extension(addr)| addr.0),
+            "mailbox.impersonate.end",
+            &address,
+            json!({}),
+        )
+        .await;
+    }
+    if let Some(ending) = state.end_push(ended) {
         let _ = ending.await;
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+struct ImpersonationCode {
+    code: String,
+}
+
+/// Trade an admin's one-time "sign in as" code for a session of the user
+/// (lifetime [`SESSION_TTL`], never renewed) that can read and send mail but
+/// not change the account's security ([`impersonation_refused`]).
+async fn impersonate(
+    State(state): State<Arc<UserQuarantineState>>,
+    client: Option<Extension<crate::http_guard::ClientAddr>>,
+    headers: HeaderMap,
+    Json(body): Json<ImpersonationCode>,
+) -> Response {
+    let Some(pending) = state.take_code(body.code.trim()) else {
+        return reply(
+            StatusCode::UNAUTHORIZED,
+            "the sign-in link expired or was used",
+        );
+    };
+    let mut meta = SessionMeta::new(client.map(|Extension(addr)| addr.0), &headers, "admin");
+    meta.impersonator = Some(pending.admin.clone());
+    let grant = state.auth.grant_for_impersonation(&pending.address).await;
+    match state.proven_session(grant, meta).await {
+        Ok(Some((token, address))) => Json(json!({
+            "token": token,
+            "address": address,
+            "impersonated_by": pending.admin,
+        }))
+        .into_response(),
+        Ok(None) => reply(StatusCode::FORBIDDEN, "the mailbox is missing or disabled"),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "sign-in unavailable"),
+    }
 }
 
 fn store_error(error: QuarantineError) -> Response {
@@ -1139,6 +1301,162 @@ mod tests {
         assert!(state.sessions.get(&token).is_none());
     }
 
+    fn test_state(dir: &std::path::Path) -> Arc<UserQuarantineState> {
+        Arc::new(UserQuarantineState::new(
+            Arc::new(QuarantineStore::open(dir, Arc::new(Queue::default())).unwrap()),
+            SmtpAuthenticator::new(
+                "postgres://u:p@127.0.0.1:1/x",
+                crate::smtp_auth::SmtpAuthPolicy::default(),
+            )
+            .unwrap(),
+            crate::submit::default_throttle(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn an_admin_sign_in_code_works_once_and_expires() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let code = state.impersonation_code("ann@example.test", "ops").unwrap();
+        assert_eq!(code.len(), 64);
+        let pending = state.take_code(&code).expect("first use");
+        assert_eq!(
+            (pending.address.as_str(), pending.admin.as_str()),
+            ("ann@example.test", "ops")
+        );
+        assert!(state.take_code(&code).is_none(), "single use");
+        let late = state.impersonation_code("ann@example.test", "ops").unwrap();
+        for pending in state.codes.lock().unwrap().values_mut() {
+            pending.expiry = Instant::now() - Duration::from_secs(1);
+        }
+        assert!(state.take_code(&late).is_none(), "expired");
+
+        // Over HTTP: a code is used up even when the sign-in then fails (here
+        // the auth store is down); an unknown or used code is refused.
+        let router = state.clone().router();
+        let exchange = |code: String| {
+            let router = router.clone();
+            async move {
+                let request = Request::post("/api/v1/user/session/impersonate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "code": code }).to_string()))
+                    .unwrap();
+                router.oneshot(request).await.unwrap().status()
+            }
+        };
+        let code = state.impersonation_code("ann@example.test", "ops").unwrap();
+        assert_eq!(
+            exchange(code.clone()).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(exchange(code).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(exchange("0".repeat(64)).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_admin_signed_in_as_the_user_cannot_change_account_security() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let admin = state
+            .sessions
+            .issue(
+                "ann@example.test",
+                None,
+                SessionMeta {
+                    method: "admin",
+                    impersonator: Some("ops".into()),
+                    ..SessionMeta::default()
+                },
+            )
+            .unwrap();
+        let own = state.session_for_test("ann@example.test");
+        // Stand-ins for the webmail, passkey and device-setup routes.
+        let ok = || async { StatusCode::OK };
+        let app = state.clone().with_session_check(
+            state
+                .clone()
+                .router()
+                .route("/api/v1/user/password", post(ok))
+                .route("/api/v1/user/passkeys/options", post(ok))
+                .route("/api/v1/user/passkeys/{id}", delete(ok).put(ok))
+                .route("/api/v1/user/app-passwords", get(ok).post(ok))
+                .route("/api/v1/user/app-passwords/{id}", delete(ok))
+                .route("/api/v1/user/device-setup", post(ok))
+                .route("/api/v1/user/mail/send", post(ok)),
+        );
+        let call = |method: Method, uri: &'static str, token: String| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+        let refused = [
+            (Method::POST, "/api/v1/user/password"),
+            (Method::POST, "/api/v1/user/passkeys/options"),
+            (Method::PUT, "/api/v1/user/passkeys/1"),
+            (Method::DELETE, "/api/v1/user/passkeys/1"),
+            (Method::POST, "/api/v1/user/app-passwords"),
+            (Method::DELETE, "/api/v1/user/app-passwords/1"),
+            (Method::POST, "/api/v1/user/device-setup"),
+            (Method::DELETE, "/api/v1/user/sessions/abcd"),
+            (Method::POST, "/api/v1/user/sessions/revoke-others"),
+        ];
+        for (method, uri) in refused.clone() {
+            assert_eq!(
+                call(method.clone(), uri, admin.clone()).await,
+                StatusCode::FORBIDDEN,
+                "{method} {uri}"
+            );
+        }
+        // Reading, sending and ending its own session stay open.
+        assert_eq!(
+            call(Method::GET, "/api/v1/user/app-passwords", admin.clone()).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(Method::POST, "/api/v1/user/mail/send", admin.clone()).await,
+            StatusCode::OK
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {admin}").parse().unwrap(),
+        );
+        assert_eq!(state.impersonator(&headers).as_deref(), Some("ops"));
+        let list = state.sessions.list("ann@example.test", &admin);
+        assert!(
+            list.iter()
+                .any(|s| s["method"] == "admin:ops" && s["current"] == true)
+        );
+        assert_eq!(
+            call(Method::DELETE, "/api/v1/user/session", admin.clone()).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(state.signed_in(&headers).is_none());
+        // The user's own session is not limited.
+        for (method, uri) in refused {
+            assert_ne!(
+                call(method.clone(), uri, own.clone()).await,
+                StatusCode::FORBIDDEN,
+                "the user's own session: {method} {uri}"
+            );
+        }
+    }
+
     #[test]
     fn users_list_and_end_their_own_sessions() {
         let sessions = Sessions::default();
@@ -1146,6 +1464,7 @@ mod tests {
             ip: Some("192.0.2.7".parse().unwrap()),
             agent: agent.into(),
             method: "password",
+            impersonator: None,
         };
         let current = sessions
             .issue("ann@example.test", None, meta("Firefox"))

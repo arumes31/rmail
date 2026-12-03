@@ -280,6 +280,10 @@
       "Der Mailserver wird gewartet. Das Senden aus Mailprogrammen kann sich verzögern.",
     // Sign-in, session and passkeys
     "Your session has ended. Sign in again.": "Ihre Sitzung ist abgelaufen. Bitte melden Sie sich erneut an.",
+    "Signed in as {user} by admin {admin}": "Als {user} angemeldet durch Admin {admin}",
+    "End session": "Sitzung beenden",
+    "admin {name}": "Admin {name}",
+    "About: Rmail {version}": "Über: Rmail {version}",
     "Request failed ({status})": "Anfrage fehlgeschlagen ({status})",
     "Mail · Calendar · Contacts": "E-Mail · Kalender · Kontakte",
     "Hello again": "Willkommen zurück",

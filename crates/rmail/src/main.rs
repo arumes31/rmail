@@ -1056,6 +1056,8 @@ async fn serve() -> Result<(), String> {
                     )
                     // "Sign out everywhere" ends the mailbox's webmail sessions.
                     .with_sessions(users.clone())
+                    // "Sign in as this user" needs an admin account session.
+                    .with_admin_sessions(admin_sessions.clone())
                     .with_device_setup(device_setup.clone()),
                 )
                 .router(),
