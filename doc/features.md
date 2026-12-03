@@ -139,7 +139,7 @@
   download, List-Unsubscribe (a `mailto:` link opens a prefilled message, an
   `https:` link opens in the browser; RFC 8058 one-click when the message has
   `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, our own
-  Authentication-Results say `dkim=pass` and a DKIM-Signature of the From
+  Authentication-Results say `dkim=pass` and `dmarc=pass` and a DKIM-Signature of the From
   domain (or a parent domain) lists both List-Unsubscribe fields in `h=`:
   after a confirmation the server POSTs `List-Unsubscribe=One-Click` itself,
   https only, to public addresses only (checked again after DNS), no

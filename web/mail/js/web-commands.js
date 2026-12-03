@@ -415,7 +415,10 @@ async function runSearch() {
     const where = all ? `all=true${scope === "trash" ? "&trash=true" : ""}` : `folder=${encodeURIComponent(state.folder)}`;
     const data = await api(`/mail/search?${where}&q=${encodeURIComponent(q)}`, { signal: abort.signal });
     if (abort.signal.aborted) return;
-    state.search = { q, all, where, terms: data.terms || [], next: data.next };
+    // in:<folder> searched that one folder: its hits carry its UIDs.
+    const one = data.folder != null;
+    if (one) state.folder = data.folder;
+    state.search = { q, all: !one, where, terms: data.terms || [], next: data.next };
     state.messages = data.messages;
     state.total = data.total;
     state.offset = 0;
@@ -423,8 +426,8 @@ async function runSearch() {
     state.selectedUids = [];
     state.checked.clear();
     clearReading();
-    el("web-messages").classList.toggle("is-search-all", all);
-    el("web-folder-title").textContent = all ? t("All folders") : folderLabel(state.folder);
+    el("web-messages").classList.toggle("is-search-all", !one);
+    el("web-folder-title").textContent = one ? folderLabel(state.folder) : t("All folders");
     renderList();
     searchCount();
     if (!state.shared) otherResults(state.search.terms);

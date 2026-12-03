@@ -30,7 +30,7 @@ pub(super) fn attached_message(raw: &[u8]) -> Value {
             .map(crate::mime::Part::text)
     };
     let text = body("text/plain")
-        .or_else(|| body("text/html").map(|html| crate::sieve_exec::html_text(&html)))
+        .or_else(|| body("text/html").map(|html| crate::sieve_exec::html_lines(&html)))
         .unwrap_or_default();
     let attachments: Vec<String> = parts
         .iter()
@@ -477,7 +477,8 @@ pub(super) fn unsubscribe_links(header: &str) -> Option<Value> {
 
 /// The `https` link of an RFC 8058 one-click unsubscribe the server may POST
 /// to: `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, our own
-/// `Authentication-Results` (authserv-id `authserv`) with `dkim=pass`, and a
+/// `Authentication-Results` (authserv-id `authserv`) with `dkim=pass` and
+/// `dmarc=pass`, and a
 /// `DKIM-Signature` of the From domain (or a parent of it) whose `h=` covers
 /// both List-Unsubscribe fields.
 /// shortcut: the recorded dkim=pass does not say which signature passed, so
@@ -494,8 +495,10 @@ pub(super) fn one_click_url(raw: &[u8], authserv: &str) -> Option<String> {
     }
     let links = unsubscribe_links(crate::mime::header(&fields, "list-unsubscribe")?)?;
     let url = links["https"].as_str()?.to_owned();
-    let [_, dkim, _] = crate::itip::own_auth(raw, authserv)?;
-    if dkim.as_deref() != Some("pass") {
+    // DMARC pass too: a forged signature claiming the From domain next to
+    // a valid one of another domain would pass dkim alone.
+    let [_, dkim, dmarc] = crate::itip::own_auth(raw, authserv)?;
+    if dkim.as_deref() != Some("pass") || dmarc.as_deref() != Some("pass") {
         return None;
     }
     let from = crate::dkim::from_domain(raw)?;

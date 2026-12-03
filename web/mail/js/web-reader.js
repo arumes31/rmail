@@ -709,7 +709,9 @@ function oneClickUnsubscribe(data) {
     try {
       await api("/mail/unsubscribe", { method: "POST", body: { folder, uid: data.uid } });
     } catch (error) {
+      // The sender's page or mailto link still works.
       toast(error.message, "error");
+      unsubscribeFrom(data.unsubscribe);
       return;
     }
     const done = node("div");

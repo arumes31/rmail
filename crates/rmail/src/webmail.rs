@@ -1633,6 +1633,11 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         }
         assert_eq!(schedule_time(Some(now + 3600), now), Ok(Some(now + 3600)));
         assert_eq!(schedule_time(None, now), Ok(None));
+        // Undo send: held 10 s; an explicit send-later time wins; past times stay refused.
+        assert_eq!(send_time(None, true, now), Ok(Some(now + 10)));
+        assert_eq!(send_time(None, false, now), Ok(None));
+        assert_eq!(send_time(Some(now + 3600), true, now), Ok(Some(now + 3600)));
+        assert!(send_time(Some(now - 1), true, now).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1730,6 +1735,76 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         assert_eq!(count(".Sent"), 0);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_and_size_operators_pick_the_folder_and_the_mail() {
+        let (_dir, router, token, _) = setup();
+        let token = Some(token.as_str());
+        let search = |query: &'static str| {
+            let router = router.clone();
+            async move {
+                let (status, body, _) = call(&router, "GET", query, token, None).await;
+                assert_eq!(status, StatusCode::OK, "{query}");
+                json_of(&body)
+            }
+        };
+        // in: overrides "all folders" and names the folder in any case.
+        let found = search("/api/v1/user/mail/search?all=true&q=in:inbox%20larger:200").await;
+        assert_eq!(found["folder"], "INBOX");
+        let subjects: Vec<&str> = found["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["subject"].as_str().unwrap())
+            .collect();
+        assert_eq!(subjects, ["Invoice"]);
+        let small = search("/api/v1/user/mail/search?folder=INBOX&q=smaller:200").await;
+        assert_eq!(small["messages"][0]["subject"], "First");
+        assert_eq!(small["total"], 1);
+        let junk = search("/api/v1/user/mail/search?folder=INBOX&q=in:JUNK").await;
+        assert_eq!(
+            (junk["folder"].clone(), junk["total"].clone()),
+            (json!("Junk"), json!(0))
+        );
+        // Without a database: no push key, no subscriptions; no one-click here.
+        let (_, key, _) = call(&router, "GET", "/api/v1/user/mail/push", token, None).await;
+        assert_eq!(json_of(&key)["key"], Value::Null);
+        let endpoint = r#"{"endpoint":"https://push.example.net/x"}"#;
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/push",
+            token,
+            Some(endpoint),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let one = r#"{"folder":"INBOX","uid":1}"#;
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/unsubscribe",
+            token,
+            Some(one),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn attached_messages_preview_as_decoded_text_only() {
+        let raw = b"From: =?UTF-8?Q?J=C3=BCrgen?= <j@example.org>\r\nSubject: Fwd\r\n\
+            Content-Type: text/html; charset=utf-8\r\n\r\n\
+            <p>Hello <script>alert(1)</script><img src=\"https://t.example/p\">there</p>\r\n";
+        let preview = attached_message(raw);
+        assert_eq!(preview["from"], "Jürgen <j@example.org>");
+        let text = preview["text"].as_str().unwrap();
+        assert!(text.contains("Hello") && text.contains("there"), "{text}");
+        assert!(
+            !text.contains("<") && !text.contains("alert") && !text.contains("t.example"),
+            "{text}"
+        );
+    }
+
     #[tokio::test]
     async fn one_click_unsubscribe_needs_post_header_dkim_cover_and_a_public_target() {
         let message = |auth: &str, h: &str, d: &str, post: &str| {
@@ -1744,26 +1819,22 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         };
         let both = "from:subject:list-unsubscribe:list-unsubscribe-post";
         let post = "List-Unsubscribe-Post: List-Unsubscribe=One-Click";
+        let ok = "pass;\r\n\tdmarc=pass";
         let url = |raw: Vec<u8>| one_click_url(&raw, "mx.example.test");
         assert_eq!(
-            url(message("pass", both, "shop.example", post)).as_deref(),
+            url(message(ok, both, "shop.example", post)).as_deref(),
             Some("https://shop.example/u?id=1")
         );
         assert!(url(message("fail", both, "shop.example", post)).is_none());
-        assert!(
-            url(message(
-                "pass",
-                "from:list-unsubscribe",
-                "shop.example",
-                post
-            ))
-            .is_none()
-        );
-        assert!(url(message("pass", both, "other.example", post)).is_none());
-        assert!(url(message("pass", both, "example", post)).is_none());
-        assert!(url(message("pass", both, "shop.example", "X-Other: 1")).is_none());
+        // dkim=pass alone: the passing signature may be another domain's.
+        let no_dmarc = "pass;\r\n\tdmarc=fail";
+        assert!(url(message(no_dmarc, both, "shop.example", post)).is_none());
+        assert!(url(message(ok, "from:list-unsubscribe", "shop.example", post)).is_none());
+        assert!(url(message(ok, both, "other.example", post)).is_none());
+        assert!(url(message(ok, both, "example", post)).is_none());
+        assert!(url(message(ok, both, "shop.example", "X-Other: 1")).is_none());
         // Someone else's Authentication-Results do not count.
-        assert!(one_click_url(&message("pass", both, "shop.example", post), "evil.test").is_none());
+        assert!(one_click_url(&message(ok, both, "shop.example", post), "evil.test").is_none());
         // Ten an hour per account.
         for _ in 0..10 {
             assert!(unsubscribe_allowed("limit@example.test", 1_000));
@@ -1795,6 +1866,10 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
             let (status, _, _) = post("/api/v1/user/mail/snooze", body).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "until {bad}");
         }
+        // Read before snoozing: it must come back unread.
+        let seen = json!({"folder": "INBOX", "uids": [1, 2], "add": ["\\Seen"]}).to_string();
+        let (status, _, _) = post("/api/v1/user/mail/flags", seen).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let body = json!({"folder": "INBOX", "uids": [1, 2], "until": now + 3600}).to_string();
         let (status, _, _) = post("/api/v1/user/mail/snooze", body).await;
         assert_eq!(status, StatusCode::OK);

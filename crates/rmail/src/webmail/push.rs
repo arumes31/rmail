@@ -123,6 +123,19 @@ fn push_headers(vapid: &crate::jmap::Vapid, contact: &str, endpoint: &str) -> Op
 
 /// `(UIDVALIDITY, highest UID)` of the account's INBOX.
 fn inbox_mark(state: &WebmailState, address: &str) -> Option<(u32, u32)> {
+    // Opening creates a missing Maildir: never for a deleted mailbox.
+    let (user, domain) = address.split_once('@')?;
+    let path = crate::user_mailbox::user_maildir_path(
+        &state.mail_root,
+        &AuthenticatedUser {
+            username: user.to_owned(),
+            domain: Some(domain.to_owned()),
+        },
+    )
+    .ok()?;
+    if !path.is_dir() {
+        return None;
+    }
     let mailbox = state.open_address(address).ok()?;
     let snapshot = mailbox.snapshot("INBOX").ok()??;
     Some((
@@ -156,8 +169,11 @@ impl WebmailState {
                 let Some(vapid) = vapid.as_ref() else {
                     continue;
                 };
+                // Only enabled mailboxes with storage (as for shared mailboxes).
                 let Ok(addresses) = sqlx::query_scalar::<_, String>(
-                    "SELECT DISTINCT address FROM rmail.webmail_push_subscriptions LIMIT 10000",
+                    "SELECT DISTINCT s.address FROM rmail.webmail_push_subscriptions s \
+                     JOIN rmail.identity_recipient_users u ON lower(u.address) = lower(s.address) \
+                     WHERE u.disabled IS NOT TRUE AND u.redirect_only IS NOT TRUE LIMIT 10000",
                 )
                 .fetch_all(&pool)
                 .await

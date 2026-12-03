@@ -547,14 +547,26 @@ pub(super) fn schedule_time(send_at: Option<u64>, now: u64) -> Result<Option<u64
     }
 }
 
+/// [`schedule_time`], and a send now held [`UNDO_SECS`] with `undo`; an
+/// explicit time wins.
+pub(super) fn send_time(
+    send_at: Option<u64>,
+    undo: bool,
+    now: u64,
+) -> Result<Option<u64>, &'static str> {
+    Ok(match schedule_time(send_at, now)? {
+        None if undo => Some(now + UNDO_SECS),
+        at => at,
+    })
+}
+
 pub(super) async fn send(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
     Json(mut request): Json<SendRequest>,
 ) -> Response {
     let now = crate::util::unix_now();
-    let send_at = match schedule_time(request.send_at, now) {
-        Ok(None) if request.undo => Some(now + UNDO_SECS),
+    let send_at = match send_time(request.send_at, request.undo, now) {
         Ok(at) => at,
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };

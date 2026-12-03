@@ -628,6 +628,14 @@ function switchMailbox(address) {
 }
 
 export async function signOut(revoke) {
+  // Signing out also ends this browser's new-mail pushes (the next user here starts without).
+  if (revoke && state.token && "serviceWorker" in navigator) {
+    const push = await navigator.serviceWorker.getRegistration("/web/").then((r) => r && r.pushManager && r.pushManager.getSubscription()).catch(() => null);
+    if (push) {
+      await api("/mail/push/delete", { method: "POST", body: { endpoint: push.endpoint } }).catch(() => {});
+      await push.unsubscribe().catch(() => {});
+    }
+  }
   if (revoke && state.token) await api("/session", { method: "DELETE" }).catch(() => {});
   state.token = null;
   state.shared = null;
