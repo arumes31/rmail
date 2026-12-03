@@ -345,7 +345,7 @@ async fn serve() -> Result<(), String> {
                     if outside_validity {
                         eprintln!(
                             "rmail: {}",
-                            rmail::startup_hint::expired_certificate(
+                            rmail::startup_hint::expiry_warning(
                                 &files.cert_file,
                                 rmail_tls::certificate_not_after(&files.cert_file).ok(),
                             )

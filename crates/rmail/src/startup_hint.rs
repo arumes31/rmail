@@ -36,7 +36,7 @@ pub fn utc_minute(at: SystemTime) -> String {
 
 /// The warning printed when startup serves a certificate outside its
 /// validity period.
-pub fn expired_certificate(cert_file: &Path, not_after: Option<SystemTime>) -> String {
+pub fn expiry_warning(path: &Path, not_after: Option<SystemTime>) -> String {
     let when = match not_after {
         Some(at) if at > SystemTime::now() => format!(
             "is not valid before its start date (ends {})",
@@ -48,7 +48,7 @@ pub fn expired_certificate(cert_file: &Path, not_after: Option<SystemTime>) -> S
     format!(
         "warning: certificate {} {when} — serving it anyway (clients will warn); renew it, \
          rmail picks up the new files without a restart; {}",
-        cert_file.display(),
+        path.display(),
         see("expired-certificate")
     )
 }
@@ -203,19 +203,16 @@ mod tests {
         let files = files(dir.path());
         std::fs::write(&files.cert_file, "x").unwrap();
         let missing = tls(TlsError::FileRead, &files);
-        assert!(missing.contains("privkey.pem"), "{missing}");
+        assert!(missing.contains("privkey.pem"));
         assert!(missing.ends_with("doc/operations.md#rmail-does-not-start"));
         let mismatch = tls(TlsError::InvalidKeyOrMismatch, &files);
-        assert!(mismatch.contains("does not match"), "{mismatch}");
+        assert!(mismatch.contains("does not match"));
 
-        let expired = expired_certificate(
+        let expired = expiry_warning(
             Path::new("/certs/fullchain.pem"),
             Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_796_288_520)),
         );
-        assert!(
-            expired.contains("/certs/fullchain.pem expired on 2026-12-03 09:02 UTC"),
-            "{expired}"
-        );
+        assert!(expired.contains("/certs/fullchain.pem expired on 2026-12-03 09:02 UTC"));
         assert!(expired.ends_with("#expired-certificate"));
 
         let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
