@@ -543,6 +543,22 @@ async fn serve() -> Result<(), String> {
         let auth_throttle = rmail::submit::default_throttle();
         // Counted in the database too, so the limits hold across instances.
         auth_throttle.share(pool.clone(), "mail");
+        // Login bans hold on every mail login, which also feed spraying detection.
+        auth_throttle.set_auditor(login_audit.clone());
+        if let Some(admin) = spray_alert_recipient(&config.mail_hostname)? {
+            let queue = rmail::alias_forward::QueueForwarder::new(
+                rmail::queue_spool::QueueSpool::create(&layout.queue)
+                    .map_err(|_| "cannot open the queue spool for security alerts")?,
+                rmail::queue_spool::QueuePolicy::default(),
+            )
+            .map_err(|_| "invalid security alert queue policy")?;
+            tokio::spawn(login_audit.clone().spray_alert_loop(
+                std::sync::Arc::new(queue),
+                config.mail_hostname.clone(),
+                admin,
+                stop.subscribe(),
+            ));
+        }
         // End-user quarantine page API (mailbox sign-in), rate-limited per client IP.
         let user_guard = std::sync::Arc::new(
             rmail::http_guard::GuardState::new(
@@ -1733,6 +1749,13 @@ async fn serve() -> Result<(), String> {
             .map_err(|_| "Dovecot passdb pool shutdown timed out")?;
     }
     result.map_err(str::to_owned)
+}
+
+/// Who gets password-spraying alerts: the limit-notice admin
+/// (`LIMIT_NOTICE_ADMIN`, else `OUTBOUND_POSTMASTER`; `off` sends none).
+/// shortcut: one address; switch to the per-admin notify helper once it exists.
+fn spray_alert_recipient(hostname: &str) -> Result<Option<String>, &'static str> {
+    Ok(rmail::submit::LimitNotices::from_lookup(|key| std::env::var(key).ok(), hostname)?.admin)
 }
 
 async fn stop_requested(mut receiver: tokio::sync::watch::Receiver<bool>) {

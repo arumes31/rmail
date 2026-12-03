@@ -1259,7 +1259,7 @@
       filterBar(quarantineFilter, [
         ["sender", "Sender", input("text")],
         ["recipient", "Recipient", input("email")],
-        ["reason", "Reason", choice([["", "Any reason"], ["phishing", "phishing"], ["score", "spam score"], ["other", "other"]])],
+        ["reason", "Reason", choice([["", "Any reason"], ["phishing", "phishing"], ["score", "spam score"], ["policy", "mail rule (admin policy)"], ["other", "other"]])],
         ["min_score", "Score from", input("number")],
         ["since", "Held from", input("date")],
         ["until", "Held until", input("date")],
@@ -2728,7 +2728,48 @@
     main.appendChild(form);
   }
 
-  const traceFilter = { sender: "", recipient: "", message_id: "", mailbox: "", days: "7" };
+  const traceFilter = { sender: "", recipient: "", message_id: "", ip: "", from: "", to: "", mailbox: "", days: "7" };
+
+  // datetime-local value (browser time) -> Unix seconds for the trace API.
+  const unixSeconds = (value) => (value ? String(Math.floor(new Date(value).getTime() / 1000)) : "");
+
+  // "3 min after the first event" style offsets for the timeline.
+  function offset(seconds) {
+    if (seconds < 60) return t("+{n} s", { n: seconds });
+    if (seconds < 3600) return t("+{n} min", { n: Math.round(seconds / 60) });
+    if (seconds < 86400) return t("+{n} h", { n: Math.round(seconds / 360) / 10 });
+    return t("+{n} days", { n: Math.round(seconds / 8640) / 10 });
+  }
+
+  // Every event of one message as a vertical timeline in the detail pane.
+  async function traceTimeline(pane, messageId) {
+    const section = node("section", "adm-details__section");
+    section.appendChild(node("h4", "", t("Timeline")));
+    const status = node("p", "adm-hint", t("Loading..."));
+    section.appendChild(status);
+    pane.appendChild(section);
+    let data;
+    try {
+      data = await api(`/trace/timeline?${new URLSearchParams({ message_id: messageId })}`);
+    } catch (error) {
+      status.textContent = error.message;
+      return;
+    }
+    status.textContent = t("State: {state}", { state: t(data.state) });
+    const list = node("ol", "adm-timeline");
+    const first = data.events.length ? Date.parse(data.events[0].at) : 0;
+    for (const event of data.events) {
+      const item = node("li", "adm-timeline__item");
+      item.dataset.state = event.event;
+      const when = node("div", "adm-timeline__when", `${event.at.replace("T", " ").replace("Z", " UTC")} (${offset(Math.round((Date.parse(event.at) - first) / 1000))})`);
+      const what = node("div", "adm-timeline__what", `${t(event.event)} - ${event.direction}${event.recipients.length ? `: ${event.recipients.join(", ")}` : ""}`);
+      item.append(when, what);
+      if (event.why) item.appendChild(node("div", "adm-timeline__why", t(event.why)));
+      if (event.detail) item.appendChild(node("div", "adm-timeline__detail", event.detail));
+      list.appendChild(item);
+    }
+    section.appendChild(list);
+  }
 
   async function loadTrace(main, mode) {
     const form = node("form", "adm-form adm-tracebar");
@@ -2742,6 +2783,9 @@
       add("sender", "Sender", "email");
       add("recipient", "Recipient", "email");
       add("message_id", "Message-ID");
+      add("ip", "Client IP");
+      add("from", "From", "datetime-local");
+      add("to", "Before", "datetime-local");
     }
     const days = document.createElement("select");
     days.className = "mt-select";
@@ -2785,7 +2829,14 @@
       }
       events.sort((a, b) => b.at.localeCompare(a.at));
     } else {
-      events = (await query({ sender: traceFilter.sender, recipient: traceFilter.recipient, message_id: traceFilter.message_id })).events;
+      events = (await query({
+        sender: traceFilter.sender,
+        recipient: traceFilter.recipient,
+        message_id: traceFilter.message_id,
+        ip: traceFilter.ip,
+        from: unixSeconds(traceFilter.from),
+        to: unixSeconds(traceFilter.to),
+      })).events;
     }
     const rows = events.map((event, index) => ({
       id: index,
@@ -2794,15 +2845,17 @@
       direction: event.direction,
       sender: event.sender,
       recipients: event.recipients.join(", "),
+      why: event.why ? t(event.why) : "",
       subject: event.subject || "(no subject)",
       event,
     }));
     const view = listView(
       [
-        { key: "at", label: "Time (UTC)", width: "16%" },
-        { key: "state", label: "Event", width: "11%", status: true },
-        { key: "sender", label: "Sender", width: "22%" },
-        { key: "recipients", label: "Recipients", width: "24%" },
+        { key: "at", label: "Time (UTC)", width: "14%" },
+        { key: "state", label: "Event", width: "9%", status: true },
+        { key: "sender", label: "Sender", width: "17%" },
+        { key: "recipients", label: "Recipients", width: "18%" },
+        { key: "why", label: "Why", width: "24%" },
         { key: "subject", label: "Subject" },
       ],
       rows,
@@ -2813,20 +2866,13 @@
           ["Time (UTC)", row.at],
           ["Sender", row.sender],
           ["Recipients", row.recipients],
+          ["Client IP", row.event.client_ip || "-"],
           ["Message-ID", row.event.message_id || "-"],
+          ["Why", row.why || "-"],
           ["Details", row.event.detail || "-"],
         ]);
-        if (row.event.message_id) {
-          const follow = node("button", "mt-btn", t("Show every event of this message"));
-          follow.type = "button";
-          follow.addEventListener("click", () => {
-            traceFilter.sender = "";
-            traceFilter.recipient = "";
-            traceFilter.message_id = row.event.message_id;
-            navigate("mailflow/messagetrace");
-          });
-          pane.appendChild(follow);
-        }
+        // Refusals before DATA have no Message-ID: the row is all there is.
+        if (row.event.message_id) traceTimeline(pane, row.event.message_id);
       }
     );
     main.appendChild(view.element);

@@ -52,6 +52,8 @@ pub struct FailureThrottle {
     /// (fingerprint of the client-login key, last success ms); 0 = empty.
     known: Mutex<Vec<(u64, u64)>>,
     shared: std::sync::OnceLock<Shared>,
+    /// Login bans and password-spraying detection ([`Self::set_auditor`]).
+    auditor: std::sync::OnceLock<std::sync::Arc<crate::login_audit::LoginAuditor>>,
 }
 
 /// The counters shared by every instance on one database.
@@ -96,7 +98,27 @@ impl FailureThrottle {
             slots: Mutex::new(vec![(0, 0); SLOTS]),
             known: Mutex::new(vec![(0, 0); KNOWN_SLOTS]),
             shared: std::sync::OnceLock::new(),
+            auditor: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Refuse logins from addresses `auditor` bans (on every protocol that
+    /// uses this throttle), and report failures and successes to its
+    /// password-spraying detection.
+    pub fn set_auditor(&self, auditor: std::sync::Arc<crate::login_audit::LoginAuditor>) {
+        let _ = self.auditor.set(auditor);
+    }
+
+    fn banned(&self, keys: &LoginKeys) -> bool {
+        matches!((self.auditor.get(), keys.peer), (Some(auditor), Some(peer)) if auditor.is_blocked(peer))
+    }
+
+    /// A login that ended with a wrong password (or unknown account): the
+    /// throttle already counted it; this feeds spraying detection.
+    pub fn fail_login(&self, keys: &LoginKeys) {
+        if let (Some(auditor), Some(peer)) = (self.auditor.get(), keys.peer) {
+            auditor.login_failed(peer, &keys.account);
+        }
     }
 
     /// Also count login attempts ([`Self::reserve_login_shared`]) in the
@@ -207,6 +229,9 @@ impl FailureThrottle {
     /// Reserve one login attempt (see [`LoginKeys`]); undo it with
     /// [`Self::release_login`] (no verdict) or [`Self::succeed_login`].
     pub fn reserve_login(&self, keys: &LoginKeys, now_ms: u64) -> Result<(), ThrottleError> {
+        if self.banned(keys) {
+            return Err(ThrottleError::Throttled);
+        }
         self.reserve_all(&self.login_limits(keys, now_ms), now_ms)
     }
 
@@ -234,6 +259,9 @@ impl FailureThrottle {
         keys: &LoginKeys,
         now_ms: u64,
     ) -> Result<(), ThrottleError> {
+        if self.banned(keys) {
+            return Err(ThrottleError::Throttled);
+        }
         let limits = self.login_limits(keys, now_ms);
         self.reserve_all(&limits, now_ms)?;
         let Some(shared) = self.shared.get() else {
@@ -317,6 +345,9 @@ impl FailureThrottle {
 
     /// [`Self::succeed_login`] at an explicit time.
     pub fn succeed_login_at(&self, keys: &LoginKeys, now_ms: u64) {
+        if let (Some(auditor), Some(peer)) = (self.auditor.get(), keys.peer) {
+            auditor.login_succeeded(peer);
+        }
         if keys.client.is_some() {
             let fingerprint = self.fingerprint(&keys.client_login);
             if let Ok(mut known) = self.known.lock() {
@@ -361,6 +392,8 @@ pub struct LoginKeys {
     client_login: String,
     client: Option<String>,
     account: String,
+    /// The real client address (bans and spraying detection key on it).
+    peer: Option<IpAddr>,
     /// The shared counters hold this attempt: only then may an undo
     /// subtract it there (else it would take away another's failure).
     recorded: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -385,6 +418,7 @@ impl LoginKeys {
             client_login: format!("login:{}|{login}", bucket.as_deref().unwrap_or("-")),
             client: bucket.map(|bucket| format!("ip:{bucket}")),
             account: format!("account:{login}"),
+            peer: client,
             recorded: Default::default(),
         }
     }
@@ -452,7 +486,7 @@ pub async fn guarded_login<T>(
     match verdict(&result) {
         Verdict::Success => throttle.succeed_login(keys),
         Verdict::Unavailable => throttle.release_login(keys),
-        Verdict::Failure => {}
+        Verdict::Failure => throttle.fail_login(keys),
     }
     result
 }
@@ -503,6 +537,65 @@ mod tests {
             |v| *v,
         );
         assert_eq!(unguarded.await, Verdict::Success);
+    }
+
+    #[test]
+    fn spraying_keys_on_the_real_client_and_a_ban_holds_on_every_login() {
+        let throttle = FailureThrottle::new(100, Duration::from_secs(60)).unwrap();
+        let auditor = std::sync::Arc::new(crate::login_audit::LoginAuditor::default());
+        throttle.set_auditor(auditor.clone());
+        let fail = |client: IpAddr, login: &str| {
+            let keys = LoginKeys::new(Some(client), login);
+            throttle.reserve_login(&keys, 0).unwrap();
+            throttle.fail_login(&keys);
+        };
+        // Behind the web proxy each login carries its real client address
+        // (ClientIpPolicy): five people mistyping five accounts are no spray,
+        // and the proxy itself is never named.
+        let proxy: IpAddr = "10.0.0.2".parse().unwrap();
+        for n in 0..5u8 {
+            fail(IpAddr::from([192, 0, 2, n]), &format!("user{n}"));
+        }
+        assert!(auditor.blocked().is_empty());
+        assert!(!auditor.is_blocked(proxy));
+        // One real client failing for five accounts is.
+        let sprayer: IpAddr = "203.0.113.50".parse().unwrap();
+        for n in 0..5 {
+            fail(sprayer, &format!("victim{n}"));
+        }
+        assert!(auditor.is_blocked(sprayer));
+        // Its next login on any protocol (all use this throttle) is refused
+        // before the password is checked, also for an account it never tried.
+        let next = LoginKeys::new(Some(sprayer), "someone-else");
+        assert_eq!(
+            throttle.reserve_login(&next, 1),
+            Err(ThrottleError::Throttled)
+        );
+        // A client that signed in successfully before is exempt.
+        let family: IpAddr = "203.0.113.60".parse().unwrap();
+        let mum = LoginKeys::new(Some(family), "mum");
+        throttle.reserve_login(&mum, 0).unwrap();
+        throttle.succeed_login(&mum);
+        for n in 0..6 {
+            fail(family, &format!("kid{n}"));
+        }
+        assert!(!auditor.is_blocked(family));
+        // guarded_login reports failures too (IMAP).
+        let imap: IpAddr = "203.0.113.70".parse().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for n in 0..5 {
+            let keys = LoginKeys::new(Some(imap), &format!("box{n}"));
+            runtime.block_on(guarded_login(
+                Some(&throttle),
+                &keys,
+                async { Verdict::Failure },
+                Verdict::Failure,
+                |v| *v,
+            ));
+        }
+        assert!(auditor.is_blocked(imap));
     }
 
     #[test]

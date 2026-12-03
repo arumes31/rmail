@@ -25,6 +25,127 @@ pub const BLOCK_SECS: u64 = 3_600;
 const MAX_TRACKED: usize = 10_000;
 pub const MAX_USERNAME_BYTES: usize = 128;
 
+/// Password spraying over every mail login (IMAP, SMTP AUTH, webmail,
+/// ManageSieve, DAV/ActiveSync; fed by [`crate::failure_throttle`]): within
+/// [`SPRAY_WINDOW_SECS`] one client failing for this many distinct accounts
+/// is blocked for [`SPRAY_BLOCK_SECS`] ...
+pub const SPRAY_ACCOUNTS_PER_CLIENT: usize = 5;
+/// ... and so is every client of a burst: this many distinct accounts
+/// failing from at least [`SPRAY_BURST_CLIENTS`] clients.
+pub const SPRAY_BURST_ACCOUNTS: usize = 20;
+pub const SPRAY_BURST_CLIENTS: usize = 5;
+pub const SPRAY_WINDOW_SECS: u64 = 600;
+pub const SPRAY_BLOCK_SECS: u64 = 24 * 3600;
+/// A client that signed in successfully within this time is never blocked
+/// for spraying (a shared NAT, a family behind one router).
+pub const SPRAY_EXEMPT_SECS: u64 = 30 * 86_400;
+/// Failures the detector remembers (oldest dropped first).
+const SPRAY_FAILURES: usize = 4096;
+const KNOWN_CLIENTS: usize = 65_536;
+/// Spraying alert mails: at most one per this interval, coalescing the rest.
+pub const SPRAY_ALERT_SECS: u64 = 3600;
+
+/// What a spraying detection blocks, and why (for the alert mail).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SprayHit {
+    clients: Vec<IpAddr>,
+    reason: String,
+}
+
+/// Recent login failures and recent successful clients.
+#[derive(Debug, Default)]
+struct Spray {
+    /// (at, client, account), oldest first.
+    failures: VecDeque<(u64, IpAddr, String)>,
+    /// Client -> (last successful login, last time that was written to the database).
+    known: std::collections::HashMap<IpAddr, (u64, u64)>,
+}
+
+impl Spray {
+    fn known(&self, client: IpAddr, now: u64) -> bool {
+        self.known
+            .get(&client)
+            .is_some_and(|(at, _)| now.saturating_sub(*at) < SPRAY_EXEMPT_SECS)
+    }
+
+    /// A successful login; true when the database should hear of it (at
+    /// most once a day per client).
+    fn success(&mut self, client: IpAddr, now: u64) -> bool {
+        self.failures.retain(|(_, ip, _)| *ip != client);
+        let written = self.known.get(&client).map_or(0, |(_, written)| *written);
+        let write = now.saturating_sub(written) >= 86_400;
+        if self.known.len() >= KNOWN_CLIENTS && !self.known.contains_key(&client) {
+            self.known
+                .retain(|_, (at, _)| now.saturating_sub(*at) < SPRAY_EXEMPT_SECS);
+            if self.known.len() >= KNOWN_CLIENTS {
+                return true;
+            }
+        }
+        self.known
+            .insert(client, (now, if write { now } else { written }));
+        write
+    }
+
+    /// One failed login of `account` from `client`; the clients to block.
+    fn failure(&mut self, client: IpAddr, account: &str, now: u64) -> Option<SprayHit> {
+        if self.known(client, now) {
+            return None;
+        }
+        while self
+            .failures
+            .front()
+            .is_some_and(|(at, _, _)| now.saturating_sub(*at) >= SPRAY_WINDOW_SECS)
+            || self.failures.len() >= SPRAY_FAILURES
+        {
+            self.failures.pop_front();
+        }
+        self.failures.push_back((now, client, account.to_owned()));
+        let mut own = std::collections::HashSet::new();
+        let mut accounts = std::collections::HashSet::new();
+        let mut clients = Vec::new();
+        for (_, ip, account) in &self.failures {
+            if *ip == client {
+                own.insert(account.as_str());
+            }
+            accounts.insert(account.as_str());
+            if !clients.contains(ip) {
+                clients.push(*ip);
+            }
+        }
+        let minutes = SPRAY_WINDOW_SECS / 60;
+        let hit = if own.len() >= SPRAY_ACCOUNTS_PER_CLIENT {
+            SprayHit {
+                reason: format!(
+                    "{client} failed to sign in to {} different accounts within {minutes} minutes",
+                    own.len()
+                ),
+                clients: vec![client],
+            }
+        } else if accounts.len() >= SPRAY_BURST_ACCOUNTS && clients.len() >= SPRAY_BURST_CLIENTS {
+            SprayHit {
+                reason: format!(
+                    "{} different accounts failed to sign in from {} addresses within {minutes} minutes",
+                    accounts.len(),
+                    clients.len()
+                ),
+                clients,
+            }
+        } else {
+            return None;
+        };
+        self.failures.retain(|(_, ip, _)| !hit.clients.contains(ip));
+        Some(hit)
+    }
+}
+
+/// IPv4-mapped IPv6 addresses count as their IPv4 address.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginService {
     Imap,
@@ -101,6 +222,9 @@ pub struct LoginAuditor {
     /// (failures, window seconds, block seconds); defaults `BLOCK_*`, set by
     /// the admin lockout settings.
     limits: Mutex<(u32, u64, u64)>,
+    spray: Mutex<Spray>,
+    /// Spraying detections not yet mailed to the admin ([`Self::spray_alert_loop`]).
+    spray_alerts: std::sync::Arc<Mutex<Vec<String>>>,
 }
 
 impl Default for LoginAuditor {
@@ -122,6 +246,190 @@ impl LoginAuditor {
             local_blocked: Mutex::default(),
             shared: std::sync::OnceLock::new(),
             limits: Mutex::new((BLOCK_AFTER, BLOCK_WINDOW_SECS, BLOCK_SECS)),
+            spray: Mutex::default(),
+            spray_alerts: std::sync::Arc::default(),
+        }
+    }
+
+    /// A failed password login of `account` from the real client address
+    /// `peer`: counts toward password-spraying detection (see
+    /// [`SPRAY_ACCOUNTS_PER_CLIENT`]).
+    pub fn login_failed(&self, peer: IpAddr, account: &str) {
+        self.login_failed_at(peer, account, crate::util::unix_now());
+    }
+
+    fn login_failed_at(&self, peer: IpAddr, account: &str, now: u64) {
+        let peer = canonical(peer);
+        if peer.is_loopback() {
+            return;
+        }
+        let hit = self
+            .spray
+            .lock()
+            .ok()
+            .and_then(|mut spray| spray.failure(peer, account, now));
+        if let Some(hit) = hit {
+            self.block_spray(hit, now);
+        }
+    }
+
+    /// A successful login from `peer`: exempt from spraying blocks for
+    /// [`SPRAY_EXEMPT_SECS`] (recorded in the database when shared).
+    pub fn login_succeeded(&self, peer: IpAddr) {
+        let peer = canonical(peer);
+        let write = self
+            .spray
+            .lock()
+            .is_ok_and(|mut spray| spray.success(peer, crate::util::unix_now()));
+        if let (true, Some((pool, runtime))) = (write, self.shared.get()) {
+            let pool = pool.clone();
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    sqlx::query("SELECT rmail.login_known_ip_touch($1::inet)")
+                        .bind(peer.to_string())
+                        .execute(&pool),
+                )
+                .await;
+            });
+        }
+    }
+
+    /// Block the clients of a spraying detection for [`SPRAY_BLOCK_SECS`]
+    /// and queue the alert. Shared: clients the database knows from a
+    /// successful login (also on other instances or before a restart) are
+    /// spared, the rest are banned on every instance.
+    fn block_spray(&self, hit: SprayHit, now: u64) {
+        let local = |clients: &[IpAddr], until: u64| {
+            if let Ok(mut blocked) = self.local_blocked.lock() {
+                for client in clients {
+                    if blocked.len() < MAX_TRACKED || blocked.contains_key(client) {
+                        blocked.insert(*client, until);
+                    }
+                }
+            }
+        };
+        let alert = |alerts: &Mutex<Vec<String>>, clients: &[IpAddr], reason: &str| {
+            if let (false, Ok(mut alerts)) = (clients.is_empty(), alerts.lock()) {
+                let list: Vec<String> = clients.iter().map(IpAddr::to_string).collect();
+                if alerts.len() < 100 {
+                    alerts.push(format!(
+                        "{reason}; blocked for 24 hours: {}",
+                        list.join(", ")
+                    ));
+                }
+            }
+        };
+        let Some((pool, runtime)) = self.shared.get() else {
+            local(&hit.clients, now + SPRAY_BLOCK_SECS);
+            alert(&self.spray_alerts, &hit.clients, &hit.reason);
+            return;
+        };
+        let (pool, blocked, alerts) = (
+            pool.clone(),
+            self.blocked.clone(),
+            self.spray_alerts.clone(),
+        );
+        let clamp = |n: u64| i32::try_from(n).unwrap_or(i32::MAX);
+        let (window, block) = (clamp(SPRAY_WINDOW_SECS), clamp(SPRAY_BLOCK_SECS));
+        let exempt_days = clamp(SPRAY_EXEMPT_SECS / 86_400);
+        runtime.spawn(async move {
+            let timeout = std::time::Duration::from_secs(5);
+            let peers: Vec<String> = hit.clients.iter().map(IpAddr::to_string).collect();
+            let known = tokio::time::timeout(
+                timeout,
+                sqlx::query_scalar::<_, String>(
+                    "SELECT * FROM rmail.login_known_ips_recent($1::inet[], $2)",
+                )
+                .bind(&peers)
+                .bind(exempt_days)
+                .fetch_all(&pool),
+            )
+            .await;
+            // Unknown whether they are exempt: block nobody rather than a family.
+            let Ok(Ok(known)) = known else {
+                return;
+            };
+            let mut banned = Vec::new();
+            for client in hit.clients {
+                if known.iter().any(|k| k.parse::<IpAddr>() == Ok(client)) {
+                    continue;
+                }
+                // A ban after one counted failure: the shared ban table, no new SQL.
+                let until = tokio::time::timeout(
+                    timeout,
+                    sqlx::query_scalar::<_, Option<i64>>(
+                        "SELECT rmail.login_ban_failure($1::inet,1,$2,$3)",
+                    )
+                    .bind(client.to_string())
+                    .bind(window)
+                    .bind(block)
+                    .fetch_one(&pool),
+                )
+                .await;
+                let until = match until {
+                    Ok(Ok(Some(until))) => u64::try_from(until).unwrap_or(0),
+                    _ => now + SPRAY_BLOCK_SECS,
+                };
+                if let Ok(mut blocked) = blocked.lock()
+                    && (blocked.len() < MAX_TRACKED || blocked.contains_key(&client))
+                {
+                    blocked.insert(client, until);
+                }
+                banned.push(client);
+            }
+            alert(&alerts, &banned, &hit.reason);
+        });
+    }
+
+    /// Detections waiting for the alert mail (drained).
+    fn take_spray_alerts(&self) -> Vec<String> {
+        self.spray_alerts
+            .lock()
+            .map(|mut alerts| std::mem::take(&mut *alerts))
+            .unwrap_or_default()
+    }
+
+    /// Mail spraying detections to `admin`, coalesced: at most one mail per
+    /// [`SPRAY_ALERT_SECS`], each listing every detection since the last.
+    pub async fn spray_alert_loop(
+        self: std::sync::Arc<Self>,
+        queue: std::sync::Arc<dyn crate::alias_forward::AliasForwarder + Send + Sync>,
+        hostname: String,
+        admin: String,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut last_sent: Option<u64> = None;
+        loop {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+            }
+            let now = crate::util::unix_now();
+            if last_sent.is_some_and(|at| now.saturating_sub(at) < SPRAY_ALERT_SECS) {
+                continue;
+            }
+            let alerts = self.take_spray_alerts();
+            if alerts.is_empty() {
+                continue;
+            }
+            let message = spray_alert_message(&hostname, &admin, &alerts, now);
+            // Null sender: an alert never bounces back into a loop.
+            if queue
+                .publish(None, std::slice::from_ref(&admin), &message)
+                .is_ok()
+            {
+                last_sent = Some(now);
+            } else {
+                eprintln!("login audit: the password-spraying alert could not be queued");
+                if let Ok(mut pending) = self.spray_alerts.lock() {
+                    pending.splice(0..0, alerts);
+                }
+            }
         }
     }
 
@@ -422,6 +730,28 @@ impl LoginAuditor {
     }
 }
 
+/// The admin mail about password-spraying detections.
+fn spray_alert_message(hostname: &str, admin: &str, alerts: &[String], now: u64) -> Vec<u8> {
+    let mut body = String::from(
+        "rmail detected password spraying (failed sign-ins across many accounts)\r\n\
+         and blocked the addresses below from every mail login for 24 hours.\r\n\r\n",
+    );
+    for alert in alerts {
+        body.push_str(&format!("- {alert}\r\n"));
+    }
+    body.push_str(
+        "\r\nAddresses with a successful sign-in in the last 30 days are never blocked.\r\n\
+         See and lift blocks in the admin center (Reporting, sign-in log).\r\n",
+    );
+    crate::submit::notice_message(
+        hostname,
+        admin,
+        &format!("[rmail] Password spraying blocked on {hostname}"),
+        &body,
+        now,
+    )
+}
+
 fn sanitize_username(username: &str) -> String {
     let mut out = String::with_capacity(username.len().min(MAX_USERNAME_BYTES));
     for character in username.chars() {
@@ -444,6 +774,106 @@ mod tests {
 
     fn peer() -> IpAddr {
         "203.0.113.7".parse().unwrap()
+    }
+
+    fn ip(n: u8) -> IpAddr {
+        IpAddr::from([198, 51, 100, n])
+    }
+
+    #[test]
+    fn one_client_failing_for_five_accounts_is_a_spray() {
+        let mut spray = Spray::default();
+        // Many failures for one account are not spraying (the throttle handles them).
+        for _ in 0..20 {
+            assert_eq!(spray.failure(ip(1), "account:ann", 100), None);
+        }
+        for account in ["bob", "cid", "dan"] {
+            assert_eq!(spray.failure(ip(1), account, 100), None);
+        }
+        let hit = spray.failure(ip(1), "eve", 100).unwrap();
+        assert_eq!(hit.clients, [ip(1)]);
+        assert!(
+            hit.reason.contains("5 different accounts"),
+            "{}",
+            hit.reason
+        );
+        // Its failures are spent: the next one starts over.
+        assert_eq!(spray.failure(ip(1), "fay", 101), None);
+        // Failures older than the window do not count.
+        let mut spray = Spray::default();
+        for (n, account) in ["a", "b", "c", "d"].iter().enumerate() {
+            spray.failure(ip(2), account, n as u64);
+        }
+        assert_eq!(spray.failure(ip(2), "e", SPRAY_WINDOW_SECS), None);
+    }
+
+    #[test]
+    fn a_burst_across_accounts_blocks_every_client_in_it() {
+        let mut spray = Spray::default();
+        let mut hit = None;
+        // 5 clients, 4 accounts each: none alone reaches the per-client limit.
+        for n in 0..SPRAY_BURST_ACCOUNTS {
+            let client = ip((n % SPRAY_BURST_CLIENTS) as u8);
+            assert!(hit.is_none());
+            hit = spray.failure(client, &format!("user{n}"), 10);
+        }
+        let hit = hit.expect("20 accounts from 5 clients");
+        assert_eq!(hit.clients.len(), SPRAY_BURST_CLIENTS);
+        assert!(spray.failures.is_empty());
+        // 20 accounts from only 4 clients is no burst.
+        let mut spray = Spray::default();
+        for n in 0..SPRAY_BURST_ACCOUNTS {
+            let client = ip((n % 4) as u8);
+            // Each client fails for 5 accounts here: the per-client rule fires instead.
+            if let Some(hit) = spray.failure(client, &format!("user{n}"), 10) {
+                assert_eq!(hit.clients.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn clients_with_a_recent_successful_login_are_never_blocked() {
+        let mut spray = Spray::default();
+        assert!(spray.success(ip(1), 1_000), "the first success is written");
+        assert!(!spray.success(ip(1), 2_000), "then at most once a day");
+        for account in ["a", "b", "c", "d", "e", "f"] {
+            assert_eq!(spray.failure(ip(1), account, 3_000), None);
+        }
+        // The exemption ends 30 days after the last success.
+        let later = 1_000 + SPRAY_EXEMPT_SECS + 2_000;
+        for account in ["a", "b", "c", "d"] {
+            assert_eq!(spray.failure(ip(1), account, later), None);
+        }
+        assert!(spray.failure(ip(1), "e", later).is_some());
+    }
+
+    #[test]
+    fn a_detected_spray_bans_the_client_for_a_day_and_queues_one_alert() {
+        let auditor = LoginAuditor::default();
+        let now = 1_000_000;
+        for account in ["a", "b", "c", "d", "e"] {
+            auditor.login_failed_at(ip(9), account, now);
+        }
+        assert!(auditor.is_blocked_at(ip(9), now + SPRAY_BLOCK_SECS - 1));
+        assert!(!auditor.is_blocked_at(ip(9), now + SPRAY_BLOCK_SECS));
+        assert!(!auditor.is_blocked_at(ip(8), now));
+        let alerts = auditor.take_spray_alerts();
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].contains("198.51.100.9"), "{}", alerts[0]);
+        assert!(auditor.take_spray_alerts().is_empty());
+        let mail = String::from_utf8(spray_alert_message("mx.test", "boss@mx.test", &alerts, now))
+            .unwrap();
+        assert!(mail.contains("To: <boss@mx.test>") || mail.contains("boss@mx.test"));
+        assert!(mail.contains("198.51.100.9"));
+        // An admin lifts it on the existing page.
+        assert!(auditor.unblock(ip(9)));
+        // Loopback is never counted, IPv4-mapped IPv6 is its IPv4 address.
+        for account in ["a", "b", "c", "d", "e"] {
+            auditor.login_failed_at("127.0.0.1".parse().unwrap(), account, now);
+            auditor.login_failed_at("::ffff:198.51.100.7".parse().unwrap(), account, now);
+        }
+        assert!(!auditor.is_blocked_at("127.0.0.1".parse().unwrap(), now));
+        assert!(auditor.is_blocked_at(ip(7), now));
     }
 
     #[test]

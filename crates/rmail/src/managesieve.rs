@@ -342,7 +342,7 @@ impl LoginGuard {
             match verdict {
                 Verdict::Success => throttle.succeed_login(&keys),
                 Verdict::Unavailable => throttle.release_login(&keys),
-                Verdict::Failure => {}
+                Verdict::Failure => throttle.fail_login(&keys),
             }
         }
         if let (Some(auditor), Some(peer)) = (&self.auditor, self.peer) {

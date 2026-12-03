@@ -482,7 +482,7 @@ impl ContentFilter {
         allowed: bool,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
         if let Some(clamav) = &self.clamav {
-            match clamav.scan(message).await {
+            match clamav.scan_message(message).await {
                 crate::clamav::ScanResult::Clean => {}
                 crate::clamav::ScanResult::Infected(_) => {
                     return Err(Failure::new(554, "5.7.1", "Message rejected: virus found"));
@@ -762,7 +762,7 @@ impl ContentFilter {
         client_ip: Option<std::net::IpAddr>,
     ) -> OutboundVerdict {
         if let Some(clamav) = &self.clamav {
-            match clamav.scan(message).await {
+            match clamav.scan_message(message).await {
                 crate::clamav::ScanResult::Clean => {}
                 crate::clamav::ScanResult::Infected(signature) => {
                     eprintln!("outbound scan: virus {signature} from {user}");
@@ -1251,8 +1251,8 @@ impl MxSink {
     }
 }
 
-impl RecipientSink for MxSink {
-    fn rcpt(&mut self, address: &str) -> RcptResult {
+impl MxSink {
+    fn rcpt_inner(&mut self, address: &str) -> RcptResult {
         // A bounce to one of our SRS addresses goes back to the original sender.
         let targets = if let Some(reversed) = self.srs.as_ref().and_then(|srs| srs.reverse(address))
         {
@@ -1346,6 +1346,42 @@ impl RecipientSink for MxSink {
         RcptResult::Accepted
     }
 
+    /// A refusal before DATA in the message trace (capped per client).
+    fn trace_refusal(&self, stage: &str, recipients: &[String], failure: &Failure) {
+        crate::message_trace::record_rejection(self.trace.as_ref(), || {
+            let reply = format!(
+                "at {stage} from {}: {} {} {}",
+                self.client
+                    .0
+                    .map_or_else(|| "unknown".to_owned(), |ip| ip.to_string()),
+                failure.code,
+                failure.status,
+                failure.text
+            );
+            let reason = crate::message_trace::why("rejected", &reply);
+            let mut event = crate::message_trace::Event::about(
+                crate::message_trace::Direction::Inbound,
+                "rejected",
+                self.sender.as_deref(),
+                recipients,
+                b"",
+                &format!("{reason} ({reply})"),
+            );
+            event.client_ip = self.client.0;
+            event
+        });
+    }
+}
+
+impl RecipientSink for MxSink {
+    fn rcpt(&mut self, address: &str) -> RcptResult {
+        let result = self.rcpt_inner(address);
+        if let RcptResult::Rejected(failure) = &result {
+            self.trace_refusal("RCPT", &[address.to_owned()], failure);
+        }
+        result
+    }
+
     fn deliver(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
         // LMTP mode: one queue job per recipient, so each gets its own reply.
         self.accept(&[address.to_owned()], message)
@@ -1391,11 +1427,13 @@ impl RecipientSink for MxSink {
         }
         let (greylist, ip) = (self.greylist.as_ref()?, self.client.0?);
         let wait = greylist.check(ip, self.sender.as_deref().unwrap_or(""), recipients)?;
-        Some(Failure::new(
+        let failure = Failure::new(
             451,
             "4.7.1",
             format!("Greylisted, please try again in {wait} seconds"),
-        ))
+        );
+        self.trace_refusal("DATA", recipients, &failure);
+        Some(failure)
     }
 
     fn accept(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
@@ -1516,6 +1554,9 @@ impl MxSink {
             let mut prefix = outcome.headers.clone();
             if outcome.junk {
                 prefix.insert_str(0, &format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER));
+            }
+            if outcome.quarantine {
+                prefix.insert_str(0, crate::quarantine_store::POLICY_HOLD);
             }
             if !prefix.is_empty() {
                 ruled = prefix.into_bytes();
@@ -2759,6 +2800,48 @@ mod tests {
         let jobs = queue.0.lock().unwrap();
         assert_eq!(jobs[0].0, None);
         assert_eq!(jobs[0].1, ["postmaster@mx.test"]);
+    }
+
+    #[test]
+    fn recipient_refusals_are_traced_with_a_reason_and_capped_per_client() {
+        let (tracer, mut rx) = crate::message_trace::test_channel();
+        let mut sink = MxSink::new(
+            Arc::new(Directory),
+            Arc::new(Queue::default()),
+            Arc::new(Notify::new()),
+            "mx.test",
+        )
+        .with_trace(Some(tracer));
+        let ip: std::net::IpAddr = "192.0.2.44".parse().unwrap();
+        sink.set_client(Some(ip), "client.example");
+        sink.set_sender(Some("probe@sender.example"));
+        assert_eq!(sink.rcpt("alice@example.test"), RcptResult::Accepted);
+        for n in 0..30 {
+            assert!(matches!(
+                sink.rcpt(&format!("guess{n}@example.test")),
+                RcptResult::Rejected(_)
+            ));
+        }
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        // Accepted recipients are not traced; refusals only up to the cap.
+        assert_eq!(
+            events.len(),
+            crate::message_trace::REJECTS_PER_MINUTE as usize
+        );
+        let first = &events[0];
+        assert_eq!(first.event, "rejected");
+        assert_eq!(first.client_ip, Some(ip));
+        assert_eq!(first.sender, "probe@sender.example");
+        assert_eq!(first.recipients, ["guess0@example.test"]);
+        assert!(
+            first
+                .detail
+                .starts_with("The recipient address does not exist here.")
+        );
+        assert!(first.detail.contains("at RCPT from 192.0.2.44: 550 5.1.1"));
     }
 
     #[test]

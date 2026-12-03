@@ -32,6 +32,10 @@ use crate::admin_scope::{address_allowed, domain_scope, outside};
 use crate::alias_forward::AliasForwarder;
 use crate::queue_spool::{QueueJob, QueuePolicy, QueueSpool, RecipientState};
 
+/// Header line in front of mail a mail rule held (admin policy). The mail
+/// paths strip inbound `X-Rmail-*` fields, so a sender cannot forge it.
+pub const POLICY_HOLD: &str = "X-Rmail-Hold: policy\r\n";
+
 /// Held messages are kept for 30 days unless released or deleted.
 pub const RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 // Small under test so the newest-first bound can be exercised quickly.
@@ -52,8 +56,10 @@ pub struct HeldMessage {
     pub recipients: Vec<String>,
     pub subject: String,
     pub score: Option<f64>,
-    /// `phishing` (our classifier's verdict), else `score` when
-    /// rspamd scored it, else `other` (a mail rule, an imported entry).
+    /// `phishing` (our classifier's verdict), else `policy` (a mail rule
+    /// held it), else `score` when
+    /// rspamd scored it, else `other` (an imported entry). Only `score` is
+    /// spam-class: users may release it from a digest link.
     pub reason: String,
     pub held_at: u64,
     pub expires_at: u64,
@@ -408,15 +414,17 @@ fn summary(job: &QueueJob) -> HeldMessage {
         .and_then(|s| s.parse().ok());
     // The MX strips inbound X-Spam*/X-Rmail-* fields, so these are our own.
     // Only a phishing verdict holds by itself (spam/suspect only tag or Junk).
-    // shortcut: a mail-rule hold of an rspamd-scored message reads as `score`.
+    // A mail-rule hold carries [`POLICY_HOLD`] (holds from before it read as `score`).
     let phishing = header("x-rmail-antispam")
         .trim()
         .eq_ignore_ascii_case("phishing")
         && header("x-rmail-antispam-mode").trim() != "observe";
-    let reason = match (phishing, score) {
-        (true, _) => "phishing",
-        (false, Some(_)) => "score",
-        (false, None) => "other",
+    let policy = header("x-rmail-hold").trim().eq_ignore_ascii_case("policy");
+    let reason = match (phishing, policy, score) {
+        (true, _, _) => "phishing",
+        (false, true, _) => "policy",
+        (false, false, Some(_)) => "score",
+        (false, false, None) => "other",
     };
     HeldMessage {
         id: job.id.clone(),
@@ -962,6 +970,26 @@ mod tests {
             self.1.lock().unwrap().push(message.to_vec());
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_mail_rule_hold_is_policy_even_with_a_spam_score() {
+        let root = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::open(root.path(), Arc::new(Queue::default())).unwrap();
+        let held = |message: &[u8]| {
+            let id = store
+                .hold(Some("a@x.test"), &["b@example.test".into()], message)
+                .unwrap();
+            store.get(&id).unwrap().reason
+        };
+        let scored = b"X-Spam-Score: 9.0 / 15\r\nSubject: s\r\n\r\nb\r\n".to_vec();
+        assert_eq!(held(&scored), "score");
+        assert_eq!(held(&[POLICY_HOLD.as_bytes(), &scored].concat()), "policy");
+        let phishing = b"X-Rmail-Antispam: phishing\r\n";
+        assert_eq!(
+            held(&[POLICY_HOLD.as_bytes(), phishing, &scored].concat()),
+            "phishing"
+        );
     }
 
     #[test]

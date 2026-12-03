@@ -17,6 +17,30 @@
   marked `unscanned` right away. The classifier judges the HTML part when
   there is one (what mail clients show), and it sees rmail's own
   SPF/DKIM/DMARC results.
+  ClamAV results for attachments are cached: a clean attachment (canonical
+  base64, 16 KiB or more) is remembered by the SHA-256 of its content for 24
+  hours (at most 10,000 in memory; infected files and errors never; all of
+  them forgotten when the ClamAV signature version changes). A message whose
+  cacheable attachments are all known clean is scanned without their bodies
+  (headers, text and every other part still are); any other message is
+  scanned whole, and its new attachments once more on their own in the
+  background to fill the cache.
+  Quarantine digests give each spam-score item a one-click release link
+  (valid 7 days, signed with a key derived from `RMAIL_SECRET_KEY_FILE`). It
+  opens a confirm page (opening it changes nothing); its button releases
+  that one message to that recipient, trains it as ham, and works once.
+  Phishing verdicts and mail-rule (admin policy) holds get no link and the
+  endpoint refuses them; mail-rule holds show as reason `policy`.
+- **Login protection**: failed logins count per client and account
+  (throttle) and per address (IMAP/ManageSieve bans). Password spraying is
+  detected over IMAP, SMTP AUTH, webmail, ManageSieve, DAV and ActiveSync:
+  one real client address (behind the web proxy: the forwarded address)
+  failing for 5 or more different accounts within 10 minutes, or 20 or more
+  accounts failing from 5 or more addresses within 10 minutes, blocks those
+  addresses from every mail login for 24 hours and mails the limit-notice
+  admin (at most one mail an hour, listing every detection). Addresses with
+  a successful login in the last 30 days are never blocked (shared NAT,
+  families); bans show and can be lifted on the sign-in log page.
 - **Delivery**: durable PostgreSQL-backed queue, outbound MX planning, DSN
   bounces, aliases, forwards, catch-all and redirect-only addresses, Sieve
   filters.
@@ -450,7 +474,11 @@
   within 10 minutes of the last request or attempt and during failure backoff.
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
-  left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
+  left out with `MESSAGE_TRACE_SUBJECTS=false`; refusals at RCPT and
+  greylisting are traced with the client address, at most 20 per client and
+  minute plus one "N more suppressed" row; a "why" column explains each
+  refusal in plain English; filters by sender, recipient, Message-ID, client
+  IP and time; a row opens a timeline of every event of that message), login audit, backup/restore
   and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
   required: without it rmail does not start, unless
   `RMAIL_ALLOW_PLAINTEXT_SECRETS=true` (labs and tests), which stores admin

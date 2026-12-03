@@ -648,7 +648,10 @@ pub(crate) async fn basic_sign_in(
             SmtpAuthError::InvalidInput
             | SmtpAuthError::LimitExceeded
             | SmtpAuthError::UnsupportedCredential,
-        ) => return Err(Denied),
+        ) => {
+            throttle.fail_login(&keys);
+            return Err(Denied);
+        }
         // No verdict (backend down or busy): do not count it as a failure.
         Err(_) => {
             throttle.release_login(&keys);

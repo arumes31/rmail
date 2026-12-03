@@ -177,4 +177,33 @@ async fn shared_auth_state_postgres_contract() {
         .unwrap();
     assert!(lifted);
     assert_eq!(fail().await, None, "a lifted ban starts over");
+
+    // Password spraying: a ban after one counted failure (p_after = 1).
+    let spray: Option<i64> =
+        sqlx::query_scalar("SELECT rmail.login_ban_failure('198.51.100.20'::inet,1,600,86400)")
+            .fetch_one(&app)
+            .await
+            .unwrap();
+    assert!(spray.is_some(), "banned at once");
+
+    // Known clients (migration 57): recorded, found within the window only.
+    sqlx::query("SELECT rmail.login_known_ip_touch('198.51.100.30'::inet)")
+        .execute(&app)
+        .await
+        .unwrap();
+    let known: Vec<String> = sqlx::query_scalar(
+        "SELECT * FROM rmail.login_known_ips_recent($1::inet[], 30)",
+    )
+    .bind(vec!["198.51.100.30".to_owned(), "198.51.100.31".to_owned()])
+    .fetch_all(&app)
+    .await
+    .unwrap();
+    assert_eq!(known, ["198.51.100.30"]);
+    assert!(
+        sqlx::query("SELECT * FROM rmail.login_known_ips")
+            .execute(&app)
+            .await
+            .is_err(),
+        "the table itself is closed to the app role"
+    );
 }

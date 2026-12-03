@@ -35,7 +35,18 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   / Desktop networking does not). Otherwise every client shares one address,
   and ten failed logins from one device lock everyone out for 15 minutes.
 - **`LIMIT_NOTICE_ADMIN`** (required in the compose example): the admin
-  address that gets sending-limit notices, or `off` for none.
+  address that gets sending-limit notices and password-spraying alerts (at
+  most one an hour), or `off` for none. Spraying blocks (24 h, every mail
+  login) key on the real client address, so set `HTTP_TRUSTED_PROXIES` for
+  webmail/DAV behind a proxy and publish the mail ports directly (above);
+  addresses with a successful login in the last 30 days (table
+  `rmail.login_known_ips`, migration 57) are never blocked. Lift a block on
+  Reporting > sign-in log.
+- **Quarantine digest links** need `RMAIL_SECRET_KEY_FILE` (below): the
+  release-link key is derived from it, so changing the key voids links sent
+  before. Without it digests carry only the sign-in link. Used links are
+  remembered in memory; after a restart a used link can open the confirm
+  page again, but the released message is gone, so it releases nothing.
 - **`RMAIL_SECRET_KEY_FILE`** (required): the compose example mounts
   `./secret.key` as a secret. rmail refuses to start without it (unless
   `RMAIL_ALLOW_PLAINTEXT_SECRETS=true`, for labs and tests only) and when the
@@ -179,7 +190,15 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   messages in/out per hour (24 h) and per day (30 days), daily reject /
   quarantine / virus shares of inbound attempts, and the top senders,
   recipients, client IPs and domains for 24 h or 7 days (full admins and
-  viewers only; junk deliveries are not in the trace).
+  viewers only; junk deliveries are not in the trace). Refusals at RCPT
+  (unknown recipient, relay denied, mailbox full, ...) and greylisting count
+  as inbound rejections too; past 20 per client address and minute they are
+  stored as one "N more rejections suppressed" row, so a dictionary attack
+  cannot flood the table.
+- **ClamAV attachment cache**: in memory, per process, 10,000 entries, 24 h;
+  rmail sends clamd one `VERSION` request every 10 minutes while mail with
+  attachments flows, and drops the cache when the signature version changes
+  or cannot be read.
 
 ## Run migrations
 

@@ -3,8 +3,14 @@
 //! background writer inserts them in batches, so a slow database never slows
 //! SMTP. A full queue drops events (counted), never mail.
 //!
+//! Recipient refusals at RCPT are traced too, at most [`REJECTS_PER_MINUTE`]
+//! per client address and minute; the rest become one summary row, so a
+//! dictionary attack cannot flood the table.
+//!
 //! ```text
-//! GET /api/v1/admin/trace?sender=&recipient=&message_id=&days=7&limit=200
+//! GET /api/v1/admin/trace?sender=&recipient=&message_id=&ip=&from=&to=&days=7&limit=200
+//!                                            from/to: Unix seconds; each row has a plain "why"
+//! GET /api/v1/admin/trace/timeline?message_id=   every event of one message, oldest first
 //! GET /api/v1/admin/trace/top?hours=24       top senders, recipients, client IPs, domains
 //! GET /api/v1/admin/trace/traffic            in/out per hour (24 h) and day (30 d), reject rates
 //! GET /api/v1/admin/trace/live               live events (text/event-stream)
@@ -35,6 +41,10 @@ const LIVE_BUFFER: usize = 256;
 const LIVE_STREAMS: usize = 4;
 const LIVE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const LIVE_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+/// RCPT refusals stored per client address and minute; the rest are counted.
+pub const REJECTS_PER_MINUTE: u32 = 20;
+/// Client addresses the cap tracks; beyond this they share one counter.
+const REJECT_CLIENTS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -136,9 +146,89 @@ pub struct Tracer {
     log_subjects: bool,
     /// Admin live view; a slow viewer lags (skips), it never blocks mail.
     live: broadcast::Sender<Event>,
+    /// Per-client cap on RCPT refusals; the writer stores the summaries.
+    rejects: Arc<std::sync::Mutex<RejectCap>>,
+}
+
+/// Client address (`None`: unknown, or past [`REJECT_CLIENTS`]) ->
+/// (minute, stored, suppressed) of its current minute.
+#[derive(Debug, Default)]
+struct RejectCap {
+    clients: std::collections::HashMap<Option<std::net::IpAddr>, (u64, u32, u64)>,
+    /// Suppressed counts of minutes that ended, waiting for the writer.
+    ended: Vec<(Option<std::net::IpAddr>, u64)>,
+}
+
+impl RejectCap {
+    /// Whether one more refusal from `ip` in `minute` may be stored.
+    fn admit(&mut self, ip: Option<std::net::IpAddr>, minute: u64) -> bool {
+        let key = if self.clients.len() >= REJECT_CLIENTS && !self.clients.contains_key(&ip) {
+            None
+        } else {
+            ip
+        };
+        let entry = self.clients.entry(key).or_insert((minute, 0, 0));
+        if entry.0 != minute {
+            if entry.2 > 0 {
+                self.ended.push((key, entry.2));
+            }
+            *entry = (minute, 0, 0);
+        }
+        if entry.1 < REJECTS_PER_MINUTE {
+            entry.1 += 1;
+            true
+        } else {
+            entry.2 += 1;
+            false
+        }
+    }
+
+    /// Suppressed counts of every minute before `minute`; those clients are forgotten.
+    fn take_ended(&mut self, minute: u64) -> Vec<(Option<std::net::IpAddr>, u64)> {
+        let mut ended = std::mem::take(&mut self.ended);
+        self.clients.retain(|ip, (at, _, suppressed)| {
+            if *at == minute {
+                return true;
+            }
+            if *suppressed > 0 {
+                ended.push((*ip, *suppressed));
+            }
+            false
+        });
+        ended
+    }
+}
+
+/// The summary row of `count` refusals the cap did not store.
+fn suppressed_event(ip: Option<std::net::IpAddr>, count: u64) -> Event {
+    Event {
+        direction: Direction::Inbound,
+        event: "rejected",
+        sender: String::new(),
+        recipients: Vec::new(),
+        subject: String::new(),
+        message_id: String::new(),
+        detail: format!(
+            "{count} more rejections suppressed (over {REJECTS_PER_MINUTE} per minute from this client)"
+        ),
+        client_ip: ip,
+    }
 }
 
 impl Tracer {
+    /// [`Self::record`] for a refusal, at most [`REJECTS_PER_MINUTE`] per
+    /// client address and minute; the rest are counted into one summary row.
+    pub fn record_rejection(&self, event: Event) {
+        let minute = crate::util::unix_now() / 60;
+        let admitted = self
+            .rejects
+            .lock()
+            .is_ok_and(|mut cap| cap.admit(event.client_ip, minute));
+        if admitted {
+            self.record(event);
+        }
+    }
+
     pub fn record(&self, mut event: Event) {
         // The privacy setting applies to the live view as well.
         if !self.log_subjects {
@@ -175,33 +265,75 @@ pub fn record(tracer: Option<&Tracer>, event: impl FnOnce() -> Event) {
     }
 }
 
+/// A tracer whose events land in the returned receiver (tests).
+#[cfg(test)]
+pub(crate) fn test_channel() -> (Tracer, mpsc::Receiver<Event>) {
+    let (tx, rx) = mpsc::channel(QUEUE);
+    let tracer = Tracer {
+        tx,
+        dropped: Arc::default(),
+        log_subjects: true,
+        live: broadcast::channel(1).0,
+        rejects: Arc::default(),
+    };
+    (tracer, rx)
+}
+
+/// [`Tracer::record_rejection`] when tracing is configured.
+pub fn record_rejection(tracer: Option<&Tracer>, event: impl FnOnce() -> Event) {
+    if let Some(tracer) = tracer {
+        tracer.record_rejection(event());
+    }
+}
+
 pub struct Writer {
     pool: PgPool,
     rx: mpsc::Receiver<Event>,
     dropped: Arc<AtomicU64>,
+    rejects: Arc<std::sync::Mutex<RejectCap>>,
 }
 
 pub fn channel(pool: PgPool) -> (Tracer, Writer) {
     let (tx, rx) = mpsc::channel(QUEUE);
     let dropped = Arc::new(AtomicU64::new(0));
+    let rejects = Arc::default();
     (
         Tracer {
             tx,
             dropped: dropped.clone(),
             log_subjects: true,
             live: broadcast::channel(LIVE_BUFFER).0,
+            rejects: Arc::clone(&rejects),
         },
-        Writer { pool, rx, dropped },
+        Writer {
+            pool,
+            rx,
+            dropped,
+            rejects,
+        },
     )
 }
 
 impl Writer {
+    /// Summary rows of the capped refusals of minutes that ended.
+    fn suppressed(&self, minute: u64) -> Vec<Event> {
+        self.rejects
+            .lock()
+            .map(|mut cap| cap.take_ended(minute))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(ip, count)| suppressed_event(ip, count))
+            .collect()
+    }
+
     /// Insert queued events in batches; purge old rows hourly.
     pub async fn run(
         mut self,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
         let mut purge = tokio::time::interval(std::time::Duration::from_secs(3600));
+        // Here, not on the next refusal: a client that stops still gets its summary.
+        let mut summaries = tokio::time::interval(std::time::Duration::from_secs(60));
         let mut batch = Vec::with_capacity(BATCH);
         loop {
             tokio::select! {
@@ -211,9 +343,14 @@ impl Writer {
                         while let Ok(event) = self.rx.try_recv() {
                             batch.push(event);
                         }
+                        batch.extend(self.suppressed(u64::MAX));
                         self.flush(&mut batch).await;
                         return Ok(());
                     }
+                }
+                _ = summaries.tick() => {
+                    batch.extend(self.suppressed(crate::util::unix_now() / 60));
+                    self.flush(&mut batch).await;
                 }
                 _ = purge.tick() => {
                     let _ = sqlx::query("SELECT rmail.message_trace_purge($1)")
@@ -309,6 +446,7 @@ impl TraceAdminState {
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/api/v1/admin/trace", get(search))
+            .route("/api/v1/admin/trace/timeline", get(timeline))
             .route("/api/v1/admin/trace/top", get(top))
             .route("/api/v1/admin/trace/traffic", get(traffic))
             .route("/api/v1/admin/trace/live", get(live))
@@ -395,13 +533,130 @@ async fn live(State(state): State<Arc<TraceAdminState>>, headers: HeaderMap) -> 
         .into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct TraceQuery {
     sender: Option<String>,
     recipient: Option<String>,
     message_id: Option<String>,
+    /// SMTP client address.
+    ip: Option<String>,
+    /// Time range in Unix seconds; `from` replaces `days`.
+    from: Option<i64>,
+    to: Option<i64>,
     days: Option<i32>,
     limit: Option<i64>,
+}
+
+/// Trace rows by the filters of [`TraceQuery`] ($1 days, $2 sender, $3
+/// recipient, $4 Message-ID, $5 limit, $6 domain scope, $7/$8 from/to,
+/// $9 client, $11 retention), newest first or with $10 oldest first.
+const TRACE_SEARCH: &str =
+    "SELECT to_char(at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS at,
+        direction, event, sender, recipients, subject, message_id, detail,
+        host(client_ip) AS client_ip
+     FROM rmail.message_trace
+     WHERE at >= greatest(clock_timestamp() - make_interval(days => $11),
+                          coalesce(to_timestamp($7), clock_timestamp() - make_interval(days => $1)))
+       AND ($8::float8 IS NULL OR at < to_timestamp($8))
+       AND ($2::text IS NULL OR lower(sender) = $2)
+       AND ($3::text IS NULL OR recipients @> ARRAY[$3]::text[])
+       AND ($4::text IS NULL OR message_id = $4)
+       AND ($9::inet IS NULL OR client_ip = $9::inet)
+       AND ($6::text[] IS NULL
+            OR lower(substring(sender from '@([^@]+)$')) = ANY($6)
+            OR EXISTS (SELECT 1 FROM unnest(recipients) r
+                       WHERE lower(substring(r from '@([^@]+)$')) = ANY($6)))
+     ORDER BY CASE WHEN $10 THEN at END, CASE WHEN $10 THEN id END, at DESC, id DESC
+     LIMIT $5";
+
+/// Rows matching `query` (domain admins: only their domains), newest first
+/// or oldest first. `Err(true)` for an invalid filter, `Err(false)` when the
+/// database fails.
+async fn query_events(
+    pool: &PgPool,
+    headers: &HeaderMap,
+    query: TraceQuery,
+    oldest_first: bool,
+) -> Result<Vec<serde_json::Value>, bool> {
+    let scope = domain_scope(headers);
+    let clean = |value: Option<String>| {
+        value
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty() && v.len() <= 320)
+    };
+    let ip = match query.ip.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some(ip) => Some(
+            ip.parse::<std::net::IpAddr>()
+                .map_err(|_| true)?
+                .to_string(),
+        ),
+        None => None,
+    };
+    let rows = sqlx::query(TRACE_SEARCH)
+        .bind(query.days.unwrap_or(7).clamp(1, RETENTION_DAYS))
+        .bind(clean(query.sender))
+        .bind(clean(query.recipient))
+        .bind(
+            query
+                .message_id
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
+        )
+        .bind(query.limit.unwrap_or(200).clamp(1, 1000))
+        .bind(scope.clone())
+        .bind(query.from.map(|v| v as f64))
+        .bind(query.to.map(|v| v as f64))
+        .bind(ip)
+        .bind(oldest_first)
+        .bind(RETENTION_DAYS)
+        .fetch_all(pool)
+        .await
+        .map_err(|_| false)?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let sender = row.get::<String, _>("sender");
+            let mut recipients = row.get::<Vec<String>, _>("recipients");
+            let mut detail = row.get::<String, _>("detail");
+            let event = row.get::<String, _>("event");
+            // Mail from outside: a domain admin sees only its own recipients.
+            if let Some(scope) = &scope
+                && !address_allowed(scope, &sender)
+            {
+                let before = recipients.len();
+                recipients.retain(|r| address_allowed(scope, r));
+                detail = scoped_detail(detail, recipients.len() < before);
+            }
+            json!({
+                "at": row.get::<String, _>("at"),
+                "direction": row.get::<String, _>("direction"),
+                "why": why(&event, &detail),
+                "event": event,
+                "sender": sender,
+                "recipients": recipients,
+                "subject": row.get::<String, _>("subject"),
+                "message_id": row.get::<String, _>("message_id"),
+                "detail": detail,
+                "client_ip": row.get::<Option<String>, _>("client_ip"),
+            })
+        })
+        .collect())
+}
+
+fn trace_error(invalid: bool) -> Response {
+    if invalid {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid filter" })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "message trace unavailable" })),
+        )
+            .into_response()
+    }
 }
 
 async fn search(
@@ -410,82 +665,141 @@ async fn search(
     Query(query): Query<TraceQuery>,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response();
+        return unauthorized();
     }
-    // Domain admins: only events from or to their domains.
-    let scope = domain_scope(&headers);
-    let clean = |value: Option<String>| {
-        value
-            .map(|v| v.trim().to_ascii_lowercase())
-            .filter(|v| !v.is_empty() && v.len() <= 320)
+    match query_events(&state.pool, &headers, query, false).await {
+        Ok(events) => Json(json!({ "events": events })).into_response(),
+        Err(invalid) => trace_error(invalid),
+    }
+}
+
+#[derive(Deserialize)]
+struct TimelineQuery {
+    message_id: String,
+}
+
+/// Every event of one Message-ID over the retention, oldest first, with the
+/// delivery state they add up to ([`message_outcome`]).
+async fn timeline(
+    State(state): State<Arc<TraceAdminState>>,
+    headers: HeaderMap,
+    Query(query): Query<TimelineQuery>,
+) -> Response {
+    if !state.authorizer.authorize(&headers) {
+        return unauthorized();
+    }
+    // Refusals before DATA have no Message-ID: '' would match all of them.
+    if query.message_id.trim().is_empty() {
+        return trace_error(true);
+    }
+    let filter = TraceQuery {
+        message_id: Some(query.message_id),
+        days: Some(RETENTION_DAYS),
+        limit: Some(200),
+        ..TraceQuery::default()
     };
-    let rows = sqlx::query(
-        "SELECT to_char(at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS at,
-                direction, event, sender, recipients, subject, message_id, detail
-         FROM rmail.message_trace
-         WHERE at >= clock_timestamp() - make_interval(days => $1)
-           AND ($2::text IS NULL OR lower(sender) = $2)
-           AND ($3::text IS NULL OR recipients @> ARRAY[$3]::text[])
-           AND ($4::text IS NULL OR message_id = $4)
-           AND ($6::text[] IS NULL
-                OR lower(substring(sender from '@([^@]+)$')) = ANY($6)
-                OR EXISTS (SELECT 1 FROM unnest(recipients) r
-                           WHERE lower(substring(r from '@([^@]+)$')) = ANY($6)))
-         ORDER BY at DESC, id DESC
-         LIMIT $5",
-    )
-    .bind(query.days.unwrap_or(7).clamp(1, RETENTION_DAYS))
-    .bind(clean(query.sender))
-    .bind(clean(query.recipient))
-    .bind(
-        query
-            .message_id
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty()),
-    )
-    .bind(query.limit.unwrap_or(200).clamp(1, 1000))
-    .bind(scope.clone())
-    .fetch_all(&state.pool)
-    .await;
-    match rows {
-        Ok(rows) => {
-            let events: Vec<serde_json::Value> = rows
-                .iter()
-                .map(|row| {
-                    let sender = row.get::<String, _>("sender");
-                    let mut recipients = row.get::<Vec<String>, _>("recipients");
-                    let mut detail = row.get::<String, _>("detail");
-                    // Mail from outside: a domain admin sees only its own recipients.
-                    if let Some(scope) = &scope
-                        && !address_allowed(scope, &sender)
-                    {
-                        let before = recipients.len();
-                        recipients.retain(|r| address_allowed(scope, r));
-                        detail = scoped_detail(detail, recipients.len() < before);
-                    }
-                    json!({
-                        "at": row.get::<String, _>("at"),
-                        "direction": row.get::<String, _>("direction"),
-                        "event": row.get::<String, _>("event"),
-                        "sender": sender,
-                        "recipients": recipients,
-                        "subject": row.get::<String, _>("subject"),
-                        "message_id": row.get::<String, _>("message_id"),
-                        "detail": detail,
-                    })
-                })
-                .collect();
-            Json(json!({ "events": events })).into_response()
+    let events = match query_events(&state.pool, &headers, filter, true).await {
+        Ok(events) => events,
+        Err(invalid) => return trace_error(invalid),
+    };
+    let steps: Vec<(String, String, String)> = events
+        .iter()
+        .map(|e| {
+            let text = |key: &str| e[key].as_str().unwrap_or_default().to_owned();
+            (text("at"), text("event"), text("detail"))
+        })
+        .collect();
+    let mut outcome = message_outcome(&steps);
+    outcome["events"] = serde_json::Value::Array(events);
+    Json(outcome).into_response()
+}
+
+/// Delivery state of a message from its trace events (oldest first): the
+/// last event decides, a delivery event's detail is `status (via host)`.
+pub fn message_outcome(events: &[(String, String, String)]) -> serde_json::Value {
+    let last = events.last();
+    let state = match last.map(|(_, event, _)| event.as_str()) {
+        None => "pending",
+        Some("sent") => "queued",
+        Some("deferred") => "deferred",
+        Some("delivered") => "delivered",
+        Some("bounced" | "rejected") => "failed",
+        Some("quarantined") => "quarantined",
+        Some(_) => "queued",
+    };
+    let detail = last
+        .map(|(_, _, detail)| detail.as_str())
+        .unwrap_or_default();
+    let (response, host) = match detail
+        .strip_suffix(')')
+        .and_then(|d| d.rsplit_once(" (via "))
+    {
+        Some((response, host)) => (response, Some(host)),
+        None => (detail, None),
+    };
+    json!({
+        "state": state,
+        "done": matches!(state, "delivered" | "failed"),
+        "host": host,
+        "response": response,
+        // The queue does not record whether a delivery used TLS.
+        "tls": null,
+        "events": events.iter().map(|(at, event, detail)| json!({ "at": at, "event": event, "detail": detail })).collect::<Vec<_>>(),
+    })
+}
+
+/// Plain-English reason for a trace row, from the server reply in its
+/// detail; empty when there is nothing to explain.
+pub fn why(event: &str, detail: &str) -> &'static str {
+    let has = |needle: &str| detail.contains(needle);
+    let lower = detail.to_ascii_lowercase();
+    match event {
+        "quarantined" => return "Held in the quarantine as suspected spam or by a mail rule.",
+        "deferred" => {
+            return "The receiving server did not take it yet; the queue retries until it expires.";
         }
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "message trace unavailable" })),
-        )
-            .into_response(),
+        "bounced" => return "The receiving server refused it for good; the sender got a bounce.",
+        "rejected" => {}
+        _ => return "",
+    }
+    if has("rejections suppressed") {
+        "Many refusals from this client within one minute (a dictionary attack or a broken sender); they were counted, not logged one by one."
+    } else if has("virus found") {
+        "A virus was found in the message."
+    } else if has("Greylisted") {
+        "Greylisted: first mail from this sender. Real mail servers retry within minutes."
+    } else if has("Relay access denied") {
+        "The recipient's domain is not hosted here, and this sender may not relay through us."
+    } else if has("Invalid SRS") || has("Recipient address rejected") {
+        "A bounce to a forwarding (SRS) address that is invalid, expired or not a bounce."
+    } else if has(" 5.1.1 ") || has("No such user") {
+        "The recipient address does not exist here."
+    } else if has(" 5.1.2 ") || has("Domain is disabled") {
+        "The recipient's domain is disabled."
+    } else if has(" 5.2.1 ") || has("Mailbox is disabled") {
+        "The recipient's mailbox is disabled."
+    } else if has("Mailbox full") || has(" 4.2.2 ") || has(" 5.2.2 ") {
+        "The recipient's mailbox is full."
+    } else if has("Too many recipients") {
+        "Too many recipients in one message; the sender should send the rest separately."
+    } else if has(" 5.1.3 ") {
+        "The recipient address is malformed."
+    } else if has("Rejected by local policy") {
+        "Blocked by an administrator's block list."
+    } else if has("listed at") {
+        "The sending server's address is on a public block list (DNSBL)."
+    } else if has("Too many errors from your address") {
+        "The sending server made too many errors and is paused for a while."
+    } else if has("DMARC") {
+        "The sender's domain asks receivers (DMARC) to refuse mail that fails its authentication checks."
+    } else if lower.contains("spam") && !lower.contains("unavailable") {
+        "Refused as spam."
+    } else if has("Authentication required") || has(" 5.7.0 ") {
+        "The sender must sign in to send through this server."
+    } else if has(" 4.") || lower.contains("unavailable") || lower.contains("try again") {
+        "A temporary problem; the sending server retries later."
+    } else {
+        "Refused; see the server reply."
     }
 }
 
@@ -661,6 +975,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refusals_are_capped_per_client_and_minute_with_one_summary() {
+        let mut cap = RejectCap::default();
+        let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let b: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+        let stored = (0..50).filter(|_| cap.admit(Some(a), 7)).count();
+        assert_eq!(stored, REJECTS_PER_MINUTE as usize);
+        // Another client has its own budget.
+        assert!(cap.admit(Some(b), 7));
+        // Still minute 7: nothing has ended yet.
+        assert!(cap.take_ended(7).is_empty());
+        // A client that went quiet still gets its summary once the minute ends.
+        assert_eq!(cap.take_ended(8), vec![(Some(a), 30)]);
+        assert!(cap.clients.is_empty(), "ended clients are forgotten");
+        // A client that comes back in a later minute: its old count is kept.
+        for _ in 0..25 {
+            cap.admit(Some(a), 9);
+        }
+        assert!(cap.admit(Some(a), 10), "a new minute, a new budget");
+        assert_eq!(cap.take_ended(10), vec![(Some(a), 5)]);
+        let row = suppressed_event(Some(a), 5);
+        assert!(row.detail.starts_with("5 more rejections suppressed"));
+        assert_eq!(row.client_ip, Some(a));
+        assert!(why(row.event, &row.detail).contains("dictionary attack"));
+    }
+
+    #[test]
+    fn the_cap_stays_bounded_when_many_clients_refuse() {
+        let mut cap = RejectCap::default();
+        for n in 0..(REJECT_CLIENTS as u32 + 100) {
+            cap.admit(Some(std::net::IpAddr::from(n.to_be_bytes())), 1);
+        }
+        // Past the bound new addresses share the `None` counter.
+        assert!(cap.clients.len() <= REJECT_CLIENTS + 1);
+        assert!(cap.clients.contains_key(&None));
+    }
+
+    #[test]
+    fn why_explains_common_refusals_in_plain_english() {
+        let rcpt = |reply: &str| why("rejected", &format!("at RCPT from 192.0.2.1: {reply}"));
+        assert!(rcpt("550 5.1.1 No such user here").contains("does not exist"));
+        assert!(rcpt("550 5.7.1 Relay access denied").contains("not hosted here"));
+        assert!(rcpt("452 4.2.2 Mailbox full").contains("full"));
+        assert!(rcpt("550 5.2.1 Mailbox is disabled").contains("disabled"));
+        assert!(
+            rcpt("451 4.7.1 Greylisted, please try again in 300 seconds").contains("Greylisted")
+        );
+        assert!(rcpt("452 4.5.3 Too many recipients").contains("Too many recipients"));
+        assert!(rcpt("451 4.3.0 Recipient lookup unavailable").contains("temporary"));
+        assert!(rcpt("550 5.7.1 Rejected: client address listed at zen.example").contains("DNSBL"));
+        assert!(why("rejected", "554 5.7.1 Message rejected: virus found").contains("virus"));
+        assert!(why("rejected", "554 5.7.1 Message rejected as spam").contains("spam"));
+        assert_eq!(why("received", ""), "");
+        assert!(why("deferred", "451 later (via mx.example)").contains("retries"));
+    }
+
+    #[test]
+    fn the_timeline_state_follows_the_last_event() {
+        let ev = |event: &str, detail: &str| ("t".to_owned(), event.to_owned(), detail.to_owned());
+        assert_eq!(message_outcome(&[])["state"], "pending");
+        let steps = [
+            ev("received", ""),
+            ev("deferred", "451 4.7.1 later (via mx1.example)"),
+            ev("deferred", "451 4.7.1 later (via mx1.example)"),
+            ev("delivered", "250 2.0.0 ok (via mx2.example)"),
+        ];
+        let outcome = message_outcome(&steps);
+        assert_eq!(outcome["state"], "delivered");
+        assert_eq!(outcome["done"], true);
+        assert_eq!(outcome["host"], "mx2.example");
+        // Every attempt stays on the timeline, in order.
+        assert_eq!(outcome["events"].as_array().unwrap().len(), 4);
+        assert_eq!(outcome["events"][1]["event"], "deferred");
+        assert_eq!(
+            message_outcome(&[ev("received", ""), ev("quarantined", "")])["state"],
+            "quarantined"
+        );
+        assert_eq!(
+            message_outcome(&[ev("bounced", "550 no")])["state"],
+            "failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_timeline_needs_authorization_and_a_message_id() {
+        use tower::ServiceExt;
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = Arc::new(TraceAdminState::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://rmail_app:unused@127.0.0.1:1/rmail")
+                .unwrap(),
+            Arc::new(Toggle(allowed.clone())),
+        ));
+        let get = |uri: &str| {
+            axum::http::Request::get(uri)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let uri = "/api/v1/admin/trace/timeline?message_id=%3Ca%40b%3E";
+        let response = state.clone().router().oneshot(get(uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        allowed.store(true, Ordering::SeqCst);
+        let empty = "/api/v1/admin/trace/timeline?message_id=%20";
+        let response = state.clone().router().oneshot(get(empty)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bad_ip = "/api/v1/admin/trace?ip=not-an-ip";
+        let response = state.clone().router().oneshot(get(bad_ip)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
     fn detail_is_hidden_when_other_domains_were_trimmed() {
         let reply = "550 5.1.1 <x@other.test>: no such user".to_owned();
         assert_eq!(scoped_detail(reply.clone(), false), reply);
@@ -685,6 +1109,7 @@ mod tests {
             dropped: Arc::new(AtomicU64::new(0)),
             log_subjects: true,
             live: broadcast::channel(1).0,
+            rejects: Arc::default(),
         };
         let event = || {
             Event::about(
@@ -731,6 +1156,7 @@ mod tests {
             dropped: Arc::new(AtomicU64::new(0)),
             log_subjects: true,
             live: broadcast::channel(1).0,
+            rejects: Arc::default(),
         };
         let event = Event::about(Direction::Outbound, "sent", None, &[], b"\r\n", "");
         tracer.record(event.clone());
