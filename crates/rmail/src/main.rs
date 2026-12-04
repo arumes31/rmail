@@ -64,7 +64,7 @@ async fn run() -> Result<(), String> {
         (Some("healthcheck"), 1) => healthcheck(None).await,
         (Some("healthcheck"), 2) => healthcheck(args.get(1).and_then(|s| s.to_str())).await,
         (Some("--version"), 1) => {
-            println!("rmail {} (development foundation)", env!("CARGO_PKG_VERSION"));
+            println!("rmail {}", rmail::VERSION);
             Ok(())
         }
         _ => Err("usage: rmail serve | migrate | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | backup create|restore <from> <to> | check-config | doctor | healthcheck [target] | --version".into()),
@@ -130,7 +130,7 @@ async fn serve() -> Result<(), String> {
         rmail::maildir_sink::install_store_quota(&layout.mail, std::sync::Arc::new(config));
     }
     let http_settings = rmail::HttpSettings {
-        version: format!("rmail {} {}", env!("CARGO_PKG_VERSION"), config.mode),
+        version: format!("rmail {} {}", rmail::VERSION, config.mode),
         hostname: config.mail_hostname.clone(),
         monitoring: config.monitoring.clone(),
         storage_path: layout.root.clone(),
@@ -504,6 +504,12 @@ async fn serve() -> Result<(), String> {
             );
         }
         services.spawn(rmail::mailbox_admin::purge_deleted_mail_loop(
+            layout.mail.clone(),
+            stop.subscribe(),
+        ));
+        // Webmail folder policies: archive and delete old mail hourly.
+        services.spawn(rmail::folder_policy::run(
+            pool.clone(),
             layout.mail.clone(),
             stop.subscribe(),
         ));
@@ -1059,6 +1065,8 @@ async fn serve() -> Result<(), String> {
                     )
                     // "Sign out everywhere" ends the mailbox's webmail sessions.
                     .with_sessions(users.clone())
+                    // "Sign in as this user" needs an admin account session.
+                    .with_admin_sessions(admin_sessions.clone())
                     .with_device_setup(device_setup.clone()),
                 )
                 .router(),
@@ -1154,7 +1162,7 @@ async fn serve() -> Result<(), String> {
                     })?),
                     health: http_settings.health.clone(),
                 },
-                Some(alert_mailer),
+                Some(alert_mailer.clone()),
                 config.mail_hostname.clone(),
                 Some(pool.clone()),
                 gate_authorizer.clone(),
@@ -1224,11 +1232,21 @@ async fn serve() -> Result<(), String> {
                             )
                         })
                         .map(|backups| {
-                            let backups = std::sync::Arc::new(backups);
-                            if let Some(interval) = backup_interval {
-                                services
-                                    .spawn(backups.clone().schedule(interval, stop.subscribe()));
-                            }
+                            // A failed weekly verification mails the limit-notice admin.
+                            let alert = rmail::submit::LimitNotices::from_lookup(
+                                |key| std::env::var(key).ok(),
+                                &config.mail_hostname,
+                            )
+                            .ok()
+                            .and_then(|notices| notices.admin)
+                            .map(|to| rmail::backup_web::BackupAlert {
+                                mailer: alert_mailer.clone(),
+                                hostname: config.mail_hostname.clone(),
+                                to,
+                            });
+                            let backups = std::sync::Arc::new(backups.with_alert(alert));
+                            services
+                                .spawn(backups.clone().schedule(backup_interval, stop.subscribe()));
                             backups.router()
                         })
                         .unwrap_or_default(),

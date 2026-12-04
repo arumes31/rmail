@@ -97,8 +97,13 @@ jobs:
       RMAIL_DEVICE_IMAGE: rmail:ci-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # scripts/version.sh counts the commits.
+          fetch-depth: 0
       - name: Playwright smoke tests (device lab, Chromium)
-        run: sh scripts/test-ui.sh
+        run: |
+          version=$(sh scripts/version.sh)
+          RMAIL_BUILD_VERSION=$version sh scripts/test-ui.sh
       - name: Trivy (fixable HIGH/CRITICAL fail the build)
         # The image goes in through stdin: no Docker socket inside the scanner.
         run: |

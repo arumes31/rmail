@@ -179,6 +179,11 @@ mod tests {
             (Method::DELETE, "/api/v1/admin/domains/example.test"),
             (Method::POST, "/api/v1/admin/mailboxes/import"),
             (Method::POST, "/api/v1/admin/mailboxes/a@example.test/empty"),
+            // "Sign in as this user" is for full admins only.
+            (
+                Method::POST,
+                "/api/v1/admin/mailboxes/a@example.test/impersonate",
+            ),
             (
                 Method::POST,
                 "/api/v1/admin/mailboxes/a@example.test/detail",

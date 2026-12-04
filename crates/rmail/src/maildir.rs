@@ -409,6 +409,52 @@ impl Maildir {
         Ok(())
     }
 
+    /// Put a message back under its own Maildir file `name` (a restore from
+    /// a backup): `write` creates a new file in `tmp/`, which is then linked
+    /// into `new/` or `cur/`, never over an existing file. Only the standard flags
+    /// are kept; keyword letters index a keywords file that is not restored.
+    /// Call [`Self::sync`] after a batch.
+    pub fn restore(
+        &self,
+        name: &str,
+        location: MaildirLocation,
+        write: impl FnOnce(&Path) -> Result<(), MaildirError>,
+    ) -> Result<PathBuf, MaildirError> {
+        if name.is_empty()
+            || name.len() > 255
+            || name.starts_with('.')
+            || name.contains(['/', '\\'])
+            || name.chars().any(char::is_control)
+        {
+            return Err(MaildirError::InvalidRoot);
+        }
+        let (unique, flags) = parse_name(name, MAX_FLAG_COUNT);
+        let target = match location {
+            MaildirLocation::New => self.root.join("new").join(&unique),
+            MaildirLocation::Cur => {
+                let flags: String = flags.iter().filter(|f| "DFPRST".contains(**f)).collect();
+                self.root.join("cur").join(format!("{unique}:2,{flags}"))
+            }
+        };
+        // A fresh tmp name: a crashed restore may have left `tmp/<unique>`.
+        let tmp = self.root.join("tmp").join(unique_name());
+        if let Err(error) = write(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        // A hard link never replaces a file that appeared meanwhile (a
+        // rename would); tmp/ and new/cur/ share the file system.
+        let linked = fs::hard_link(&tmp, &target);
+        let _ = fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => Ok(target),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Err(MaildirError::Conflict)
+            }
+            Err(_) => Err(MaildirError::Io),
+        }
+    }
+
     /// Make the renames and removals in `new/` and `cur/` durable (once
     /// after a batch; [`Self::set_flags`] and [`Self::remove`] do not).
     pub fn sync(&self) {
@@ -505,6 +551,37 @@ fn create_private_dir(path: &Path) -> Result<(), MaildirError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_never_replaces_a_file_and_ignores_stale_tmp_files() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir = Maildir::create(root.path().join("Maildir")).unwrap();
+        let fill = |body: &'static [u8]| {
+            move |tmp: &Path| fs::write(tmp, body).map_err(|_| MaildirError::Io)
+        };
+        // Left by a crashed restore.
+        fs::write(maildir.root().join("tmp/1.a.host"), b"stale").unwrap();
+        let path = maildir
+            .restore("1.a.host:2,Sa", MaildirLocation::Cur, fill(b"one"))
+            .unwrap();
+        assert_eq!(path, maildir.root().join("cur/1.a.host:2,S"));
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+        assert_eq!(
+            maildir.restore("1.a.host:2,Sa", MaildirLocation::Cur, fill(b"two")),
+            Err(MaildirError::Conflict)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+        assert_eq!(
+            fs::read_dir(maildir.root().join("tmp")).unwrap().count(),
+            1,
+            "only the stale file"
+        );
+        assert!(
+            maildir
+                .restore("../x", MaildirLocation::New, fill(b"x"))
+                .is_err()
+        );
+    }
 
     #[test]
     fn unique_names_have_fixed_width_nanoseconds() {

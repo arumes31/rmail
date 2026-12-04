@@ -78,6 +78,9 @@ services:
       context: .
       dockerfile: Dockerfile
       target: runtime
+      args:
+        # scripts/version.sh output (update.sh and CI set it).
+        RMAIL_VERSION: ${RMAIL_BUILD_VERSION:-}
     command: ["migrate"]
     environment:
       MIGRATION_DATABASE_URL: "postgresql://rmail_migrator:${RMAIL_MIGRATOR_PASSWORD:?}@postgres:5432/rmail"
@@ -232,6 +235,9 @@ services:
       context: .
       dockerfile: Dockerfile
       target: import
+      args:
+        # scripts/version.sh output (update.sh and CI set it).
+        RMAIL_VERSION: ${RMAIL_BUILD_VERSION:-}
     profiles: ["tools"]
     user: "${RMAIL_UID:-10001}:${RMAIL_GID:-10001}"
     environment:
