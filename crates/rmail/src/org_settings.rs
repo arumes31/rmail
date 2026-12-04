@@ -128,7 +128,7 @@ async fn system(State(state): State<Arc<OrgState>>, headers: HeaderMap) -> Respo
         }),
         Err(_) => json!({ "reachable": false }),
     };
-    Json(json!({ "version": env!("CARGO_PKG_VERSION"), "database": database })).into_response()
+    Json(json!({ "version": crate::VERSION, "database": database })).into_response()
 }
 
 async fn update(

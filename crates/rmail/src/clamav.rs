@@ -128,12 +128,17 @@ impl std::error::Error for ConfigError {}
 #[derive(Clone, Debug)]
 pub struct ClamAvClient {
     config: ClamAvConfig,
+    /// Clean attachments for [`Self::scan_message`], shared by clones.
+    cache: std::sync::Arc<ScanCache>,
 }
 
 impl ClamAvClient {
     pub fn new(config: ClamAvConfig) -> Result<Self, ConfigError> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            cache: Default::default(),
+        })
     }
 
     pub fn config(&self) -> &ClamAvConfig {
@@ -218,6 +223,143 @@ impl ClamAvClient {
             Ok(reply) => parse_reply(&reply),
             Err(result) => result,
         }
+    }
+}
+
+/// Cache of clean verdicts for [`ClamAvClient::scan_message`].
+///
+/// Clean verdicts are kept by SHA-256 of the exact message bytes scanned,
+/// for [`CACHE_TTL_SECS`], at most [`CACHE_ENTRIES`] (least recently used
+/// dropped first), in memory only. Identical messages (one message to many
+/// recipients, resends, retries after a deferral) are scanned once. Infected
+/// results and errors are never cached, and the whole cache is dropped when
+/// the daemon's `VERSION` (engine and signature database), checked every
+/// [`VERSION_CHECK_SECS`], changes or cannot be read.
+///
+/// Why not per attachment: ClamAV has mail-context signatures (they match
+/// on headers, MIME structure or several parts together), so a clean verdict
+/// for an attachment scanned on its own says nothing about the message it
+/// travels in. Every byte of every message is therefore scanned at least
+/// once per signature version; only a byte-identical message is skipped.
+#[derive(Debug, Default)]
+pub struct ScanCache {
+    state: std::sync::Mutex<CacheState>,
+}
+
+#[derive(Debug, Default)]
+struct CacheState {
+    /// Daemon version the entries belong to, and when it was last read.
+    version: Option<String>,
+    checked_at: u64,
+    /// Bumped on every clear; a scan started before is not stored.
+    generation: u64,
+    /// SHA-256 -> (stored at, last used tick).
+    entries: std::collections::HashMap<[u8; 32], (u64, u64)>,
+    tick: u64,
+}
+
+pub const CACHE_TTL_SECS: u64 = 24 * 3600;
+pub const CACHE_ENTRIES: usize = 10_000;
+pub const VERSION_CHECK_SECS: u64 = 600;
+
+impl ScanCache {
+    fn hit(&self, hash: &[u8; 32], now: u64) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        state.tick += 1;
+        let tick = state.tick;
+        match state.entries.get_mut(hash) {
+            Some((stored, used)) if now.saturating_sub(*stored) < CACHE_TTL_SECS => {
+                *used = tick;
+                true
+            }
+            Some(_) => {
+                state.entries.remove(hash);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Store a clean verdict made under `generation`.
+    fn insert(&self, hash: [u8; 32], generation: u64, now: u64) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.generation != generation {
+            return;
+        }
+        if state.entries.len() >= CACHE_ENTRIES && !state.entries.contains_key(&hash) {
+            // shortcut: O(n) eviction of the least recently used; fine at 10k entries.
+            if let Some(oldest) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| *key)
+            {
+                state.entries.remove(&oldest);
+            }
+        }
+        state.tick += 1;
+        let tick = state.tick;
+        state.entries.insert(hash, (now, tick));
+    }
+
+    /// The generation to store under while the daemon runs `version`;
+    /// a different (or unknown) version clears the cache first.
+    fn set_version(&self, version: Option<String>, now: u64) -> Option<u64> {
+        let mut state = self.state.lock().ok()?;
+        state.checked_at = now;
+        if state.version != version || version.is_none() {
+            state.entries.clear();
+            state.generation += 1;
+            state.version = version.clone();
+        }
+        version.map(|_| state.generation)
+    }
+
+    /// The current generation when the version check is not due.
+    fn fresh(&self, now: u64) -> Option<Option<u64>> {
+        let state = self.state.lock().ok()?;
+        (state.checked_at != 0 && now.saturating_sub(state.checked_at) < VERSION_CHECK_SECS)
+            .then(|| state.version.as_ref().map(|_| state.generation))
+    }
+}
+
+impl ClamAvClient {
+    /// [`Self::scan`] of a whole message, skipping a byte-identical message
+    /// found clean under the same signature version (see [`ScanCache`]).
+    pub async fn scan_message(&self, message: &[u8]) -> ScanResult {
+        self.scan_message_at(message, crate::util::unix_now()).await
+    }
+
+    async fn scan_message_at(&self, message: &[u8], now: u64) -> ScanResult {
+        use sha2::{Digest, Sha256};
+        // Limits first: an oversized message is an error, cached or not.
+        if let Err(error) = self.check_limits(message.len()) {
+            return ScanResult::Error(error);
+        }
+        let generation = match self.cache.fresh(now) {
+            Some(generation) => generation,
+            None => {
+                let version = self.version().await;
+                self.cache.set_version(version, now)
+            }
+        };
+        // Version unknown: no cache at all.
+        let Some(generation) = generation else {
+            return self.scan(message).await;
+        };
+        let hash: [u8; 32] = Sha256::digest(message).into();
+        if self.cache.hit(&hash, now) {
+            return ScanResult::Clean;
+        }
+        let verdict = self.scan(message).await;
+        if verdict == ScanResult::Clean {
+            self.cache.insert(hash, generation, now);
+        }
+        verdict
     }
 }
 
@@ -416,4 +558,195 @@ fn valid_host(host: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A fake clamd: answers VERSION with `version` (empty: closes) and
+    /// INSTREAM with FOUND for "EICAR", ERROR for "BROKEN", else OK; keeps
+    /// every scanned payload.
+    struct Fake {
+        version: Arc<Mutex<String>>,
+        scanned: Arc<Mutex<Vec<Vec<u8>>>>,
+        client: ClamAvClient,
+    }
+
+    async fn fake() -> Fake {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let version = Arc::new(Mutex::new("ClamAV 1.4.0/27000".to_owned()));
+        let scanned = Arc::new(Mutex::new(Vec::new()));
+        let (v, s) = (version.clone(), scanned.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (v, s) = (v.clone(), s.clone());
+                tokio::spawn(async move {
+                    let mut command = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while socket.read_exact(&mut byte).await.is_ok() && byte[0] != 0 {
+                        command.push(byte[0]);
+                    }
+                    if command == b"zVERSION" {
+                        let version = v.lock().unwrap().clone();
+                        if !version.is_empty() {
+                            let _ = socket.write_all(format!("{version}\0").as_bytes()).await;
+                        }
+                        return;
+                    }
+                    let mut payload = Vec::new();
+                    loop {
+                        let mut length = [0u8; 4];
+                        if socket.read_exact(&mut length).await.is_err() {
+                            return;
+                        }
+                        let length = u32::from_be_bytes(length) as usize;
+                        if length == 0 {
+                            break;
+                        }
+                        let mut chunk = vec![0u8; length];
+                        if socket.read_exact(&mut chunk).await.is_err() {
+                            return;
+                        }
+                        payload.extend_from_slice(&chunk);
+                    }
+                    let has = |needle: &[u8]| payload.windows(needle.len()).any(|w| w == needle);
+                    let reply: &[u8] = if has(b"EICAR") {
+                        b"stream: Eicar-Test FOUND\0"
+                    } else if has(b"BROKEN") {
+                        b"stream: broken ERROR\0"
+                    } else {
+                        b"stream: OK\0"
+                    };
+                    s.lock().unwrap().push(payload);
+                    let _ = socket.write_all(reply).await;
+                });
+            }
+        });
+        let client = ClamAvClient::new(ClamAvConfig {
+            port,
+            timeout: Duration::from_secs(5),
+            ..ClamAvConfig::default()
+        })
+        .unwrap();
+        Fake {
+            version,
+            scanned,
+            client,
+        }
+    }
+
+    fn message(text: &str) -> Vec<u8> {
+        format!("Subject: s\r\nMessage-ID: <a@b>\r\n\r\n{text}\r\n").into_bytes()
+    }
+
+    fn scans(scanned: &Mutex<Vec<Vec<u8>>>) -> usize {
+        scanned.lock().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn an_identical_clean_message_is_scanned_once_per_day() {
+        let Fake {
+            scanned, client, ..
+        } = fake().await;
+        let first = message("hello");
+        assert_eq!(
+            client.scan_message_at(&first, 1_000).await,
+            ScanResult::Clean
+        );
+        assert_eq!(
+            scanned.lock().unwrap()[0],
+            first,
+            "the whole message is scanned"
+        );
+        // The same bytes again (another recipient, a resend): no scan.
+        assert_eq!(
+            client.scan_message_at(&first, 1_100).await,
+            ScanResult::Clean
+        );
+        assert_eq!(scans(&scanned), 1);
+        // One byte different: scanned in full.
+        let other = message("hellp");
+        client.scan_message_at(&other, 1_200).await;
+        assert_eq!(scans(&scanned), 2);
+        assert_eq!(scanned.lock().unwrap()[1], other);
+        // After 24 hours the entry has expired.
+        client.scan_message_at(&first, 1_000 + CACHE_TTL_SECS).await;
+        assert_eq!(scans(&scanned), 3);
+    }
+
+    #[tokio::test]
+    async fn infected_or_failed_scans_are_never_cached() {
+        let Fake {
+            scanned, client, ..
+        } = fake().await;
+        for text in ["EICAR", "BROKEN"] {
+            let bad = message(text);
+            for _ in 0..2 {
+                assert_ne!(client.scan_message_at(&bad, 1).await, ScanResult::Clean);
+            }
+        }
+        assert_eq!(scans(&scanned), 4, "every attempt was scanned");
+        assert!(client.cache.state.lock().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_messages_fail_before_the_cache() {
+        let Fake {
+            scanned, client, ..
+        } = fake().await;
+        let small = ClamAvClient {
+            config: ClamAvConfig {
+                max_message_bytes: 16,
+                ..client.config.clone()
+            },
+            cache: client.cache.clone(),
+        };
+        let big = message("far more than sixteen bytes");
+        assert_eq!(
+            small.scan_message_at(&big, 1).await,
+            ScanResult::Error(ScanError::MessageTooLarge)
+        );
+        // A cached clean verdict for the same bytes does not bypass the limit.
+        client.scan_message_at(&big, 1).await;
+        assert_eq!(
+            small.scan_message_at(&big, 2).await,
+            ScanResult::Error(ScanError::MessageTooLarge)
+        );
+        assert_eq!(scans(&scanned), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_signature_version_clears_the_cache() {
+        let Fake {
+            version,
+            scanned,
+            client,
+        } = fake().await;
+        let mail = message("hi");
+        client.scan_message_at(&mail, 1_000).await;
+        client.scan_message_at(&mail, 1_100).await;
+        assert_eq!(scans(&scanned), 1, "same version: a hit");
+        *version.lock().unwrap() = "ClamAV 1.4.0/27001".to_owned();
+        // Not yet re-checked: still the old entry.
+        client.scan_message_at(&mail, 1_200).await;
+        assert_eq!(scans(&scanned), 1);
+        // Re-checked: the new database clears the cache.
+        client
+            .scan_message_at(&mail, 1_000 + VERSION_CHECK_SECS)
+            .await;
+        assert_eq!(scans(&scanned), 2);
+        // A daemon that cannot tell its version: no cache use at all.
+        *version.lock().unwrap() = String::new();
+        let later = 1_000 + 3 * VERSION_CHECK_SECS;
+        client.scan_message_at(&mail, later).await;
+        client.scan_message_at(&mail, later + 1).await;
+        assert_eq!(scans(&scanned), 4);
+        assert!(client.cache.state.lock().unwrap().entries.is_empty());
+    }
 }

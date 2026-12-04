@@ -177,4 +177,36 @@ async fn shared_auth_state_postgres_contract() {
         .unwrap();
     assert!(lifted);
     assert_eq!(fail().await, None, "a lifted ban starts over");
+
+    // Password spraying (migration 57): the exemption check and the ban are
+    // one statement. A client that signed in recently is never banned.
+    sqlx::query("SELECT rmail.login_known_ip_touch('198.51.100.30'::inet)")
+        .execute(&app)
+        .await
+        .unwrap();
+    let spray_ban = |peer: &'static str| {
+        let app = app.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<i64>>("SELECT rmail.login_spray_ban($1::inet,86400,30)")
+                .bind(peer)
+                .fetch_one(&app)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(spray_ban("198.51.100.30").await, None, "exempt");
+    let until = spray_ban("198.51.100.31").await.expect("banned");
+    let active: Vec<(String, i64)> = sqlx::query_as("SELECT * FROM rmail.login_bans_active()")
+        .fetch_all(&app)
+        .await
+        .unwrap();
+    assert!(active.contains(&("198.51.100.31".to_owned(), until)));
+    assert!(!active.iter().any(|(peer, _)| peer == "198.51.100.30"));
+    assert!(
+        sqlx::query("SELECT * FROM rmail.login_known_ips")
+            .execute(&app)
+            .await
+            .is_err(),
+        "the table itself is closed to the app role"
+    );
 }

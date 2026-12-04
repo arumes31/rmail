@@ -1167,6 +1167,56 @@ body.adm {
   margin-bottom: 0;
 }
 
+/* Message trace timeline: one dot per event on a vertical line. */
+.adm-timeline {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0 0 0 16px;
+  border-left: 2px solid var(--mt-border, #c8c8c8);
+}
+
+.adm-timeline__item {
+  position: relative;
+  margin: 0 0 12px;
+  padding-left: 8px;
+}
+
+.adm-timeline__item::before {
+  content: "";
+  position: absolute;
+  left: -23px;
+  top: 4px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--mt-accent, #0f6cbd);
+}
+
+.adm-timeline__item[data-state="rejected"]::before,
+.adm-timeline__item[data-state="bounced"]::before {
+  background: #c50f1f;
+}
+
+.adm-timeline__item[data-state="deferred"]::before,
+.adm-timeline__item[data-state="quarantined"]::before {
+  background: #bc4b09;
+}
+
+.adm-timeline__when {
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+.adm-timeline__what {
+  font-weight: 600;
+}
+
+.adm-timeline__why,
+.adm-timeline__detail {
+  font-size: 12px;
+  word-break: break-word;
+}
+
 .adm-log {
   max-height: 60vh;
   overflow: auto;

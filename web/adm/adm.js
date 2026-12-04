@@ -304,7 +304,7 @@
     "mobile/mailboxes": { title: "mobile device mailboxes", description: "Phones and tablets syncing mail over ActiveSync (server URL: https://<mail host>/Microsoft-Server-ActiveSync, user name = mail address).", load: loadDevices },
     "mobile/deviceaccess": { title: "mobile device access", description: "Block a device to stop it syncing, or remove its partnership so it starts over.", load: loadDevices },
     "servers/logs": { title: "logs", description: "Recent server log lines (sign-ins, delivery, errors). Kept in memory; docker logs and SYSLOG_TARGET keep the full history.", load: loadLogs },
-    "servers/backup": { title: "backup", description: "Copies of mail, calendars, Sieve scripts, certificates, quarantine and DKIM keys in BACKUP_DIR. The PostgreSQL database is not included; dump it with pg_dump. Restore with: rmail backup restore <backup> <new data dir>, services stopped.", load: loadBackups },
+    "servers/backup": { title: "backup", description: "Copies of mail, calendars, Sieve scripts, certificates, quarantine and DKIM keys in BACKUP_DIR. Each backup stores only new contents; the newest is verified weekly. The PostgreSQL database is not included; dump it with pg_dump. Mailboxes, folders and messages are restored below; a full restore: rmail backup restore <backup> <new data dir>, services stopped.", load: loadBackups },
     "servers/redis": { title: "Redis", description: "Flush cached Redis data.", load: loadRedis },
     "servers/diagnostics": { title: "DNS lookup", description: "MX, A/AAAA, SPF and DMARC of a domain, or the reverse DNS (PTR) of an IP address, as this server's resolver sees them.", load: loadDiagnostics },
   };
@@ -665,9 +665,62 @@
       main.appendChild(banner);
     }
     main.appendChild(overviewTiles(overview));
+    if (!domainSession()) main.appendChild(doctorPanel());
     if (thresholds) main.appendChild(thresholdPanel(thresholds));
     main.appendChild(topPanel());
     main.appendChild(livePanel());
+  }
+
+  // "Doctor": every server check in one OK/WARN/FAIL list, and the mail flow
+  // test (outbound and inbound) for one domain.
+  function doctorPanel() {
+    const box = section("doctor");
+    const results = node("div");
+    const flow = node("div");
+    const run = async () => {
+      results.replaceChildren(node("div", "adm-listempty", t("Checking...")));
+      try {
+        const report = await api("/doctor");
+        const rows = report.checks.map((check) => ({
+          check: check.check,
+          state: { ok: "ok", warn: "warning", fail: "failed" }[check.status] || check.status,
+          detail: check.detail,
+          fix: t(check.hint || ""),
+        }));
+        results.replaceChildren(
+          buildTable(
+            [
+              { key: "check", label: "Check", width: "22%" },
+              { key: "state", label: "State", width: "10%", status: true },
+              { key: "detail", label: "Finding" },
+              { key: "fix", label: "How to fix" },
+            ],
+            rows
+          )
+        );
+      } catch (error) {
+        results.replaceChildren();
+        handleError(error);
+      }
+    };
+    const actions = [{ label: "Run doctor", icon: "Health", run }];
+    if (session.role !== "viewer") {
+      actions.push({
+        label: "Test mail flow",
+        icon: "Mail",
+        run: async () => {
+          try {
+            const domains = ((await api("/domains")).domains || []).filter((d) => !d.disabled).map((d) => d.name);
+            if (!domains.length) return toast("Add an accepted domain first.", "warning");
+            setupTestDialog(domains[0], flow, { domains, inbound: true });
+          } catch (error) {
+            handleError(error);
+          }
+        },
+      });
+    }
+    box.append(toolbar(actions), node("p", "adm-hint", t("Checks configuration, database, certificate, DNS, blocklists, disks, backups, queue, sidecars and alerting.")), results, flow);
+    return box;
   }
 
   function alertsUnreachableBanner(delivery) {
@@ -1298,7 +1351,7 @@
       filterBar(quarantineFilter, [
         ["sender", "Sender", input("text")],
         ["recipient", "Recipient", input("email")],
-        ["reason", "Reason", choice([["", "Any reason"], ["phishing", "phishing"], ["score", "spam score"], ["other", "other"]])],
+        ["reason", "Reason", choice([["", "Any reason"], ["phishing", "phishing"], ["score", "spam score"], ["policy", "mail rule (admin policy)"], ["other", "other"]])],
         ["min_score", "Score from", input("number")],
         ["since", "Held from", input("date")],
         ["until", "Held until", input("date")],
@@ -2222,6 +2275,30 @@
     );
   }
 
+  // Sign in as this user: the webmail opens in a new tab with a one-time code
+  // (60 s, in the URL fragment), traded there for a 1-hour session.
+  function impersonate(address) {
+    showConfirm(
+      "Sign in as this user?",
+      t("The webmail opens in a new tab, signed in as {address} for at most one hour, with full access to the mail. Password, passkeys, app passwords and sessions stay locked. The audit log records it; the user is not notified.", { address }),
+      "Sign in as this user",
+      async () => {
+        // Opened on the click itself, so a popup blocker lets it through.
+        const tab = window.open("", "_blank");
+        if (tab) tab.opener = null;
+        try {
+          const result = await api(`/mailboxes/${encodeURIComponent(address)}/impersonate`, "POST");
+          if (!tab) return toast("Allow pop-ups for this page, then try again.", "warning");
+          tab.location.href = `/web/#impersonate=${result.code}`;
+        } catch (error) {
+          if (tab) tab.close();
+          handleError(error);
+          return false;
+        }
+      }
+    );
+  }
+
   // Phone setup: a one-time configuration profile link as a QR code (iPhone,
   // iPad) and the manual settings with their own QR code (Android).
   function qrImage(svg, label) {
@@ -2515,6 +2592,9 @@
         { label: "Refresh", icon: "Refresh", run: render },
         { label: "Edit", icon: "Edit", run: () => mailboxDialog({ address, box }) },
         { label: "Sign out everywhere", icon: "SignOut", run: () => signOutEverywhere(address) },
+        ...(session.role === "admin" && !box.disabled && !box.redirect_only
+          ? [{ label: "Sign in as this user", icon: "Contact", run: () => impersonate(address) }]
+          : []),
       ])
     );
     const head = node("div", "adm-details");
@@ -2767,7 +2847,48 @@
     main.appendChild(form);
   }
 
-  const traceFilter = { sender: "", recipient: "", message_id: "", mailbox: "", days: "7" };
+  const traceFilter = { sender: "", recipient: "", message_id: "", ip: "", from: "", to: "", mailbox: "", days: "7" };
+
+  // datetime-local value (browser time) -> Unix seconds for the trace API.
+  const unixSeconds = (value) => (value ? String(Math.floor(new Date(value).getTime() / 1000)) : "");
+
+  // "3 min after the first event" style offsets for the timeline.
+  function offset(seconds) {
+    if (seconds < 60) return t("+{n} s", { n: seconds });
+    if (seconds < 3600) return t("+{n} min", { n: Math.round(seconds / 60) });
+    if (seconds < 86400) return t("+{n} h", { n: Math.round(seconds / 360) / 10 });
+    return t("+{n} days", { n: Math.round(seconds / 8640) / 10 });
+  }
+
+  // Every event of one message as a vertical timeline in the detail pane.
+  async function traceTimeline(pane, messageId) {
+    const section = node("section", "adm-details__section");
+    section.appendChild(node("h4", "", t("Timeline")));
+    const status = node("p", "adm-hint", t("Loading..."));
+    section.appendChild(status);
+    pane.appendChild(section);
+    let data;
+    try {
+      data = await api(`/trace/timeline?${new URLSearchParams({ message_id: messageId })}`);
+    } catch (error) {
+      status.textContent = error.message;
+      return;
+    }
+    status.textContent = t("State: {state}", { state: t(data.state) });
+    const list = node("ol", "adm-timeline");
+    const first = data.events.length ? Date.parse(data.events[0].at) : 0;
+    for (const event of data.events) {
+      const item = node("li", "adm-timeline__item");
+      item.dataset.state = event.event;
+      const when = node("div", "adm-timeline__when", `${event.at.replace("T", " ").replace("Z", " UTC")} (${offset(Math.round((Date.parse(event.at) - first) / 1000))})`);
+      const what = node("div", "adm-timeline__what", `${t(event.event)} - ${event.direction}${event.recipients.length ? `: ${event.recipients.join(", ")}` : ""}`);
+      item.append(when, what);
+      if (event.why) item.appendChild(node("div", "adm-timeline__why", t(event.why)));
+      if (event.detail) item.appendChild(node("div", "adm-timeline__detail", event.detail));
+      list.appendChild(item);
+    }
+    section.appendChild(list);
+  }
 
   async function loadTrace(main, mode) {
     const form = node("form", "adm-form adm-tracebar");
@@ -2781,6 +2902,9 @@
       add("sender", "Sender", "email");
       add("recipient", "Recipient", "email");
       add("message_id", "Message-ID");
+      add("ip", "Client IP");
+      add("from", "From", "datetime-local");
+      add("to", "Before", "datetime-local");
     }
     const days = document.createElement("select");
     days.className = "mt-select";
@@ -2824,7 +2948,14 @@
       }
       events.sort((a, b) => b.at.localeCompare(a.at));
     } else {
-      events = (await query({ sender: traceFilter.sender, recipient: traceFilter.recipient, message_id: traceFilter.message_id })).events;
+      events = (await query({
+        sender: traceFilter.sender,
+        recipient: traceFilter.recipient,
+        message_id: traceFilter.message_id,
+        ip: traceFilter.ip,
+        from: unixSeconds(traceFilter.from),
+        to: unixSeconds(traceFilter.to),
+      })).events;
     }
     const rows = events.map((event, index) => ({
       id: index,
@@ -2833,15 +2964,17 @@
       direction: event.direction,
       sender: event.sender,
       recipients: event.recipients.join(", "),
+      why: event.why ? t(event.why) : "",
       subject: event.subject || "(no subject)",
       event,
     }));
     const view = listView(
       [
-        { key: "at", label: "Time (UTC)", width: "16%" },
-        { key: "state", label: "Event", width: "11%", status: true },
-        { key: "sender", label: "Sender", width: "22%" },
-        { key: "recipients", label: "Recipients", width: "24%" },
+        { key: "at", label: "Time (UTC)", width: "14%" },
+        { key: "state", label: "Event", width: "9%", status: true },
+        { key: "sender", label: "Sender", width: "17%" },
+        { key: "recipients", label: "Recipients", width: "18%" },
+        { key: "why", label: "Why", width: "24%" },
         { key: "subject", label: "Subject" },
       ],
       rows,
@@ -2852,20 +2985,13 @@
           ["Time (UTC)", row.at],
           ["Sender", row.sender],
           ["Recipients", row.recipients],
+          ["Client IP", row.event.client_ip || "-"],
           ["Message-ID", row.event.message_id || "-"],
+          ["Why", row.why || "-"],
           ["Details", row.event.detail || "-"],
         ]);
-        if (row.event.message_id) {
-          const follow = node("button", "mt-btn", t("Show every event of this message"));
-          follow.type = "button";
-          follow.addEventListener("click", () => {
-            traceFilter.sender = "";
-            traceFilter.recipient = "";
-            traceFilter.message_id = row.event.message_id;
-            navigate("mailflow/messagetrace");
-          });
-          pane.appendChild(follow);
-        }
+        // Refusals before DATA have no Message-ID: the row is all there is.
+        if (row.event.message_id) traceTimeline(pane, row.event.message_id);
       }
     );
     main.appendChild(view.element);
@@ -3488,11 +3614,27 @@
 
   // "Test setup": DNS, DKIM signature, certificate and an optional real test
   // message; the results replace `host`, the message state is polled ~2 minutes.
-  function setupTestDialog(domain, host) {
+  // `options.domains` adds a domain choice; `options.inbound` preselects the inbound probe.
+  function setupTestDialog(domain, host, options = {}) {
     const wrapper = node("div", "adm-form adm-form--dialog");
-    wrapper.appendChild(node("p", "adm-hint", t("Checks {domain} with what this server sees itself; nothing is sent to outside checking services.", { domain })));
+    let choice;
+    if (options.domains) {
+      choice = document.createElement("select");
+      choice.className = "mt-select";
+      for (const name of options.domains) {
+        const option = node("option", "", name);
+        option.value = name;
+        choice.appendChild(option);
+      }
+      choice.value = domain;
+      field(wrapper, "Domain", choice);
+      wrapper.appendChild(node("p", "adm-hint", t("Checks the domain with what this server sees itself; nothing is sent to outside checking services.")));
+    } else {
+      wrapper.appendChild(node("p", "adm-hint", t("Checks {domain} with what this server sees itself; nothing is sent to outside checking services.", { domain })));
+    }
     const sendTo = field(wrapper, "Send a test message to", input("email", ""), "Optional: an address outside this server. The message is real mail; at most 5 per hour.");
     const from = field(wrapper, "Sender", input("email", ""), "Optional: an existing mailbox of the domain. Default: its postmaster address.");
+    const inbound = checkbox(wrapper, "Also test receiving: send a probe to the domain's public MX (deleted on arrival)", options.inbound);
     showDialog({
       title: "Test setup",
       body: wrapper,
@@ -3504,7 +3646,8 @@
         host.replaceChildren(node("div", "adm-listempty", t("Testing...")));
         let result;
         try {
-          result = await api("/setup-test", "POST", { domain, send_to: sendTo.value.trim() || undefined, from: from.value.trim() || undefined }, controller.signal);
+          if (choice) domain = choice.value;
+          result = await api("/setup-test", "POST", { domain, send_to: sendTo.value.trim() || undefined, from: from.value.trim() || undefined, inbound: inbound.checked }, controller.signal);
         } catch (error) {
           // A discarded run (newer run, other domain) shows nothing.
           if (!current()) return true;
@@ -4913,23 +5056,171 @@
         },
       ])
     );
+    const verify = data.verify;
+    const verified = !verify
+      ? "-"
+      : verify.ok
+        ? t("ok: {backup}, {objects} objects, {time}", { backup: verify.backup, objects: verify.objects, time: fmtTime(verify.at) })
+        : t("FAILED: {backup}, {detail}, {time}", {
+            backup: verify.backup,
+            detail: verify.error || t("{failed} bad objects", { failed: verify.failed }),
+            time: fmtTime(verify.at),
+          });
+    const restored = data.last_restore?.error
+      ? `${data.last_restore.mailbox}: ${data.last_restore.error}, ${fmtTime(data.last_restore.at)}`
+      : data.last_restore
+      ? t("{mailbox}: {restored} restored, {skipped} still there, {failed} failed, {time}", {
+          ...data.last_restore,
+          mailbox: data.last_restore.mailbox + (data.last_restore.folder ? `/${data.last_restore.folder}` : ""),
+          time: fmtTime(data.last_restore.at),
+        })
+      : "-";
     const info = section("status");
     info.appendChild(
       buildTable(
         [{ key: "item", label: "Item", width: "30%" }, { key: "value", label: "Value" }],
         [
-          { item: "State", value: data.running ? "backup running" : "idle" },
+          { item: "State", value: data.running ? "backup job running" : "idle" },
           { item: "Last error", value: data.last_error || "-" },
           { item: "Included", value: (data.includes || []).join(", ") || "-" },
+          { item: "Last verification", value: verified },
+          { item: "Object store", value: data.store ? t("{objects} objects, {size}", { objects: data.store.objects, size: fmtBytes(data.store.bytes) }) : "-" },
+          { item: "Last restore", value: restored },
         ]
       )
     );
     main.appendChild(info);
     const list = section("backups");
-    const rows = (data.backups || []).map((b) => ({ name: b.name, size: `${(b.bytes / 1048576).toFixed(1)} MB` }));
-    list.appendChild(buildTable([{ key: "name", label: "Name", width: "60%" }, { key: "size", label: "Size" }], rows));
+    const rows = (data.backups || []).map((b) => ({ id: b.name, name: b.name, format: String(b.format), size: fmtBytes(b.bytes) }));
+    const browse = node("div");
+    const select = (row) => {
+      state.selectedId = row.id;
+      list.querySelector("table")?.replaceWith(table());
+      browseBackup(browse, row.name);
+    };
+    const table = () =>
+      buildTable([{ key: "name", label: "Name", width: "50%" }, { key: "format", label: "Format", width: "15%" }, { key: "size", label: "Size" }], rows, select);
+    list.appendChild(table());
     if (!rows.length) list.appendChild(node("div", "adm-listempty", t("No backups yet.")));
-    main.appendChild(list);
+    else list.appendChild(node("div", "adm-field__help", t("Select a backup to verify it or to restore mailboxes, folders or messages from it.")));
+    main.append(list, browse);
+    const chosen = rows.find((row) => row.id === state.selectedId);
+    if (chosen) browseBackup(browse, chosen.name);
+  }
+
+  // Restore from one backup into the live folders; messages still there are skipped.
+  async function browseBackup(host, name) {
+    host.textContent = "";
+    const base = `/backups/${encodeURIComponent(name)}`;
+    const wrap = section("restore");
+    host.appendChild(wrap);
+    const job = async (path, body, message) => {
+      try {
+        await api(base + path, "POST", body);
+        toast(message);
+      } catch (error) {
+        if (error.status === 409) toast(error.message, "warning");
+        else handleError(error);
+      }
+    };
+    wrap.appendChild(
+      toolbar([{ label: "Verify this backup", icon: "Health", run: () => job("/verify", undefined, "Verification started. Refresh to see the result.") }])
+    );
+    let mailboxes;
+    try {
+      mailboxes = (await api(`${base}/mailboxes`)).mailboxes || [];
+    } catch (error) {
+      handleError(error);
+      return;
+    }
+    if (!mailboxes.length) {
+      wrap.appendChild(node("div", "adm-listempty", t("This backup holds no mailboxes.")));
+      return;
+    }
+    const form = node("div", "adm-form");
+    const mailboxPick = field(form, "Mailbox", choice(mailboxes.map((m) => [m.mailbox, `${m.label} (${m.messages})`])));
+    const folderPick = field(form, "Folder", choice([]));
+    const query = field(form, "Search headers", input("search", ""), "From, To or Subject; newest messages first.");
+    wrap.appendChild(form);
+    const actions = node("div");
+    const listHost = node("div");
+    wrap.append(actions, listHost);
+    const restoreJob = (body, what) =>
+      showDialog({
+        title: "Restore from backup?",
+        body: t("{what} from {backup} go back into their original folders. Messages that are still there are skipped.", { what, backup: name }),
+        confirmLabel: "Restore",
+        onConfirm: () => job("/restore", body, "Restore started. Refresh to see the result."),
+      });
+    let checks = new Set();
+    let cursor = 0;
+    let rows = [];
+    const showPage = async (more) => {
+      if (!more) {
+        cursor = 0;
+        rows = [];
+        checks = new Set();
+      }
+      const params = queryString({ mailbox: mailboxPick.value, folder: folderPick.value, q: query.value.trim(), cursor: String(cursor) });
+      let page;
+      try {
+        page = await api(`${base}/messages${params}${params ? "&" : "?"}limit=50`);
+      } catch (error) {
+        handleError(error);
+        return;
+      }
+      rows = rows.concat((page.messages || []).map((m) => ({ id: m.name, date: m.date, from: m.from, subject: m.subject, size: fmtBytes(m.bytes) })));
+      cursor = page.next;
+      listHost.textContent = "";
+      listHost.appendChild(
+        buildTable(
+          [{ key: "date", label: "Date", width: "22%" }, { key: "from", label: "From", width: "28%" }, { key: "subject", label: "Subject" }, { key: "size", label: "Size", width: "10%" }],
+          rows,
+          null,
+          checks
+        )
+      );
+      if (!rows.length) listHost.appendChild(node("div", "adm-listempty", t("No messages match.")));
+      listHost.appendChild(node("div", "adm-liststatus", t("Showing {visible} of {total} messages", { visible: rows.length, total: page.total })));
+      if (page.next !== null && page.next !== undefined) listHost.appendChild(button("Show more", "mt-btn", () => showPage(true)));
+    };
+    const showFolders = async () => {
+      let folders;
+      try {
+        folders = (await api(`${base}/folders${queryString({ mailbox: mailboxPick.value })}`)).folders || [];
+      } catch (error) {
+        handleError(error);
+        return;
+      }
+      folderPick.textContent = "";
+      for (const f of folders) {
+        const option = node("option", "", `${f.name} (${f.messages})`);
+        option.value = f.folder;
+        folderPick.appendChild(option);
+      }
+      await showPage(false);
+    };
+    actions.appendChild(
+      toolbar([
+        { label: "Search", icon: "Search", run: () => showPage(false) },
+        {
+          label: "Restore selected",
+          icon: "Download",
+          run: () => {
+            if (!checks.size) return toast("Select messages first.", "warning");
+            restoreJob({ mailbox: mailboxPick.value, folder: folderPick.value, messages: [...checks] }, t("{count} messages", { count: checks.size }));
+          },
+        },
+        { label: "Restore folder", icon: "Download", run: () => restoreJob({ mailbox: mailboxPick.value, folder: folderPick.value }, t("All messages of this folder")) },
+        { label: "Restore mailbox", icon: "Download", run: () => restoreJob({ mailbox: mailboxPick.value }, t("All messages of this mailbox")) },
+      ])
+    );
+    mailboxPick.addEventListener("change", showFolders);
+    folderPick.addEventListener("change", () => showPage(false));
+    query.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") showPage(false);
+    });
+    await showFolders();
   }
 
   async function loadDatabases(main) {

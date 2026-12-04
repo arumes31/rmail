@@ -1,11 +1,12 @@
 //! Live outbound queue service.
 //!
-//! Runs the bounded queue cycle against a real `UdpTcpResolver` and
+//! Runs the bounded queue cycle against the `OUTBOUND_DNS_SERVER` resolvers (with failover) and
 //! `SmtpClient`, with explicit environment configuration:
 //!
 //! ```text
 //! OUTBOUND_QUEUE_ENABLED=true          (default false)
-//! OUTBOUND_DNS_SERVER=1.1.1.1          (required; bare IP uses port 53)
+//! OUTBOUND_DNS_SERVER=10.0.0.53,9.9.9.9   (required; comma-separated, bare IP uses port 53)
+//! OUTBOUND_DNS_FALLBACK=off            (default on: 1.1.1.1 is tried last)
 //! OUTBOUND_TLS=none|opportunistic|required   (default opportunistic)
 //! OUTBOUND_SMTP_PORT=25
 //! QUEUE_POLL_SECS=30
@@ -29,14 +30,13 @@
 //! with an `enforce` policy get certificate-verified TLS to a policy MX only.
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
 
-use crate::dns::{DnsResolver, ResolverConfig, UdpTcpResolver};
+use crate::dns::DnsResolver;
 use crate::lmtp::{DeliveryResult, RecipientSink};
 use crate::lmtp_server::LocalDelivery;
 use crate::mx::RecipientDirectory;
@@ -315,10 +315,9 @@ impl QueueService {
         if !enabled {
             return Ok(None);
         }
-        let dns_value = lookup("OUTBOUND_DNS_SERVER")
+        let resolver = crate::dns::outbound_resolver(&lookup)
+            .map_err(|_| ServiceConfigError::Invalid("OUTBOUND_DNS_SERVER"))?
             .ok_or(ServiceConfigError::Missing("OUTBOUND_DNS_SERVER"))?;
-        let dns_server = parse_dns_server(&dns_value)
-            .ok_or(ServiceConfigError::Invalid("OUTBOUND_DNS_SERVER"))?;
         let tls = match lookup("OUTBOUND_TLS").as_deref() {
             None | Some("opportunistic") => TlsPolicy::Opportunistic,
             Some("none") => TlsPolicy::None,
@@ -422,13 +421,6 @@ impl QueueService {
         };
         config.validate()?;
         let spool = QueueSpool::create(queue_root).map_err(|_| ServiceConfigError::Queue)?;
-        let resolver: Arc<dyn DnsResolver> = Arc::new(
-            UdpTcpResolver::new(ResolverConfig {
-                server: dns_server,
-                ..ResolverConfig::default()
-            })
-            .map_err(|_| ServiceConfigError::Dns)?,
-        );
         if mta_sts {
             let source = crate::mta_sts::HttpsPolicySource::new(resolver.clone())
                 .map_err(|_| ServiceConfigError::Client)?;
@@ -655,16 +647,6 @@ impl fmt::Display for ServiceConfigError {
 
 impl std::error::Error for ServiceConfigError {}
 
-pub(crate) fn parse_dns_server(value: &str) -> Option<SocketAddr> {
-    if let Ok(address) = value.parse::<SocketAddr>() {
-        return (address.port() != 0).then_some(address);
-    }
-    value
-        .parse::<IpAddr>()
-        .ok()
-        .map(|address| SocketAddr::new(address, 53))
-}
-
 fn parse_optional<F, T: std::str::FromStr>(
     lookup: &F,
     field: &'static str,
@@ -776,7 +758,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    fn spawn_smtp(accepted: &[&str]) -> SocketAddr {
+    fn spawn_smtp(accepted: &[&str]) -> std::net::SocketAddr {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -1016,6 +998,26 @@ body
         assert_eq!(summary.failed, 1);
         assert!(!mail.join("local.test").join("gone").exists());
         assert_eq!(delivered_files(&mail), 2);
+    }
+
+    #[tokio::test]
+    async fn ipv6_dns_servers_are_accepted_bare_and_with_a_port() {
+        for server in [
+            "2001:db8::53",
+            "[2001:db8::53]:5353",
+            "10.0.0.53, 2001:db8::53",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let values = BTreeMap::from([
+                ("OUTBOUND_QUEUE_ENABLED", "true"),
+                ("OUTBOUND_DNS_SERVER", server),
+                ("OUTBOUND_POOL", "off"),
+            ]);
+            let service = QueueService::from_lookup(root.path(), "mail.example.test", |key| {
+                values.get(key).map(|value| (*value).to_owned())
+            });
+            assert!(matches!(service, Ok(Some(_))), "{server}");
+        }
     }
 
     #[tokio::test]

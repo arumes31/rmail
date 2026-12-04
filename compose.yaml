@@ -78,6 +78,9 @@ services:
       context: .
       dockerfile: Dockerfile
       target: runtime
+      args:
+        # scripts/version.sh output (update.sh and CI set it).
+        RMAIL_VERSION: ${RMAIL_BUILD_VERSION:-}
     command: ["migrate"]
     environment:
       MIGRATION_DATABASE_URL: "postgresql://rmail_migrator:${RMAIL_MIGRATOR_PASSWORD:?}@postgres:5432/rmail"
@@ -130,6 +133,10 @@ services:
       # Resolver for MX lookups, FCrDNS, MTA-STS and DNS health; the queue
       # does not start without it. Prefer a DNSSEC-validating resolver.
       OUTBOUND_DNS_SERVER: "${OUTBOUND_DNS_SERVER:?}"
+      # 1.1.1.1 is tried last unless listed above; "off" disables it.
+      OUTBOUND_DNS_FALLBACK: "${OUTBOUND_DNS_FALLBACK:-}"
+      # MTA-STS policy rmail serves at mta-sts.<domain>: testing, enforce or none.
+      MTA_STS_MODE: "${MTA_STS_MODE:-testing}"
       # Connection-time IP blocklists (rejects listed senders at MAIL), for
       # example zen.spamhaus.org. Spamhaus answers only resolvers that query
       # it directly: use a local recursive resolver, not a public forwarder.
@@ -228,6 +235,9 @@ services:
       context: .
       dockerfile: Dockerfile
       target: import
+      args:
+        # scripts/version.sh output (update.sh and CI set it).
+        RMAIL_VERSION: ${RMAIL_BUILD_VERSION:-}
     profiles: ["tools"]
     user: "${RMAIL_UID:-10001}:${RMAIL_GID:-10001}"
     environment:

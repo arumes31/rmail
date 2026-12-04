@@ -124,10 +124,7 @@ impl Api {
             .uri(format!("{}{}", self.base, path))
             .header(self.auth.0, &self.auth.1)
             .header(header::ACCEPT, "application/json")
-            .header(
-                header::USER_AGENT,
-                concat!("rmail/", env!("CARGO_PKG_VERSION")),
-            );
+            .header(header::USER_AGENT, format!("rmail/{}", crate::VERSION));
         let body = match body {
             Some(value) => {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");

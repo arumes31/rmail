@@ -16,6 +16,8 @@
 //! POST   /api/v1/admin/mailboxes/{address}/empty   {"confirm":true}
 //! GET    /api/v1/admin/mailboxes/{address}/detail  aliases, Sieve, created, last activity
 //! POST   /api/v1/admin/mailboxes/{address}/signout ends webmail sessions
+//! POST   /api/v1/admin/mailboxes/{address}/impersonate -> {"code"} one-time webmail
+//!        sign-in as the user (admin accounts only, after step-up; audited)
 //! POST   /api/v1/admin/mailboxes/{address}/device-setup  {"exchange":false,"app_password":false}
 //!        one-time .mobileconfig link + QR codes (see crate::device_setup)
 //! GET    /api/v1/admin/mailboxes/{address}/shares  members who may open it (webmail)
@@ -142,6 +144,8 @@ pub struct MailboxAdminState {
     users: Option<Arc<crate::user_quarantine::UserQuarantineState>>,
     /// Phone setup links; `None` answers 404 on the device-setup route.
     device_setup: Option<Arc<crate::device_setup::DeviceSetup>>,
+    /// Admin sessions: who may "sign in as" a user (`None` refuses it).
+    admin_sessions: Option<Arc<crate::admin_session::SessionStore>>,
 }
 
 /// Per-address data outside the Maildir that a mailbox delete removes.
@@ -173,7 +177,17 @@ impl MailboxAdminState {
             cleanup: Cleanup::default(),
             users: None,
             device_setup: None,
+            admin_sessions: None,
         }
+    }
+
+    /// The admin session store that "sign in as this user" checks.
+    pub fn with_admin_sessions(
+        mut self,
+        sessions: Arc<crate::admin_session::SessionStore>,
+    ) -> Self {
+        self.admin_sessions = Some(sessions);
+        self
     }
 
     /// The mailbox session store that "sign out everywhere" clears.
@@ -241,6 +255,10 @@ impl MailboxAdminState {
             .route(
                 "/api/v1/admin/mailboxes/{address}/signout",
                 axum::routing::post(sign_out),
+            )
+            .route(
+                "/api/v1/admin/mailboxes/{address}/impersonate",
+                axum::routing::post(impersonate),
             )
             .route(
                 "/api/v1/admin/mailboxes/{address}/device-setup",
@@ -1015,6 +1033,76 @@ async fn sign_out(
         }
         Err(error) => db_error(error),
     }
+}
+
+/// Sign in as this user: a one-time code (60 s) the admin's browser hands to
+/// the webmail, which trades it for a session marked as the admin's
+/// (`POST /api/v1/user/session/impersonate`). Admin accounts only (not
+/// domain admins or API tokens), right after step-up; audited, the user is
+/// not notified.
+async fn impersonate(
+    State(state): State<Arc<MailboxAdminState>>,
+    Path(address): Path<String>,
+    headers: HeaderMap,
+    client: Client,
+) -> Response {
+    authorize!(state, headers);
+    if domain_scope(&headers).is_some() {
+        return outside();
+    }
+    let address = match target(&headers, &address) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
+    let now = crate::failure_throttle::now_ms();
+    let Some(admin) = state
+        .admin_sessions
+        .as_ref()
+        .and_then(|sessions| sessions.session_admin(&headers, now))
+    else {
+        return reply(
+            StatusCode::FORBIDDEN,
+            "only a signed-in admin account can sign in as a user",
+        );
+    };
+    if state
+        .admin_sessions
+        .as_ref()
+        .and_then(|sessions| sessions.recently_verified(&headers, now))
+        != Some(true)
+    {
+        return reply(StatusCode::FORBIDDEN, "reauth_required");
+    }
+    let Some(users) = &state.users else {
+        return reply(StatusCode::NOT_FOUND, "the webmail is not available");
+    };
+    match find_mailbox(&state.pool, &address).await {
+        Ok(Some(mailbox)) if !mailbox.disabled => {}
+        Ok(Some(_)) => return reply(StatusCode::FORBIDDEN, "the mailbox is disabled"),
+        Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
+        Err(error) => return db_error(error),
+    }
+    // Never an unrecorded sign-in: the code exists only after the audit row commits.
+    if crate::admin_audit::try_record(
+        &state.pool,
+        &headers,
+        client_ip(client),
+        "mailbox.impersonate",
+        &address,
+        json!({ "admin": admin, "session_secs": 3600 }),
+    )
+    .await
+    .is_err()
+    {
+        return reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the audit log is unavailable, not signed in",
+        );
+    }
+    let Some(code) = users.impersonation_code(&address, &admin) else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "try again in a minute");
+    };
+    Json(json!({ "code": code })).into_response()
 }
 
 /// SHA512-crypt rounds of app passwords: they are long random secrets, so
@@ -2216,6 +2304,18 @@ mod tests {
                     "{method} {uri}"
                 );
             }
+            // "Sign in as" is closed to domain admins, even for their own mailboxes.
+            assert_eq!(
+                status(
+                    &app,
+                    "POST",
+                    "/api/v1/admin/mailboxes/ann@own.test/impersonate",
+                    Some(&token),
+                    ""
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            );
             // Own mailbox, but the member is outside the domains.
             let share = "/api/v1/admin/mailboxes/ann@own.test/shares";
             assert_eq!(
@@ -2247,6 +2347,80 @@ mod tests {
                     "{method} {uri}"
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn only_a_freshly_verified_admin_session_may_sign_in_as_a_user() {
+            let dir = tempfile::tempdir().unwrap();
+            let sessions = Arc::new(SessionStore::new(Default::default()).unwrap());
+            let password = crate::util::random_hex(16).unwrap();
+            let password = password.as_bytes();
+            let record = AdminRecord {
+                id: 2,
+                password_hash: crate::admin_users::hash_with_rounds(password, 1_000).unwrap(),
+                disabled: false,
+                role: Role::Admin,
+                domains: Vec::new(),
+            };
+            let now = crate::failure_throttle::now_ms();
+            let mailbox_users = users(dir.path());
+            let mut tokens = Vec::new();
+            // Now, and 6 minutes ago: past the step-up window, still live.
+            for at in [now, now - 6 * 60 * 1000] {
+                let (token, _, _) = sessions
+                    .login_with_code(&Lookup(record.clone()), "ops", password, None, at, None)
+                    .await
+                    .unwrap();
+                tokens.push(token);
+            }
+            let gate: Arc<dyn AdminAuthorizer + Send + Sync> =
+                Arc::new(crate::admin_auth::AnyAuthorizer::new(vec![
+                    Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin)),
+                    Arc::new(StaticToken::new(TOKEN).unwrap()),
+                ]));
+            let app = crate::admin_api::with_auth_scoped(
+                Arc::new(
+                    super::super::MailboxAdminState::new(
+                        unreachable_pool(),
+                        gate.clone(),
+                        dir.path().join("mail"),
+                        Vec::new(),
+                    )
+                    .with_sessions(mailbox_users.clone())
+                    .with_admin_sessions(sessions.clone()),
+                )
+                .router(),
+                gate,
+                Some(sessions),
+            );
+            let uri = "/api/v1/admin/mailboxes/ann@own.test/impersonate";
+            assert_eq!(
+                status(&app, "POST", uri, None, "").await,
+                StatusCode::UNAUTHORIZED
+            );
+            // An API token is not an admin account.
+            assert_eq!(
+                status(&app, "POST", uri, Some(TOKEN), "").await,
+                StatusCode::FORBIDDEN
+            );
+            // A session without a recent step-up: the UI re-asks the password.
+            let request = Request::post(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {}", tokens[1]))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("reauth_required"));
+            // Past every gate: the mailbox lookup (the test database is down).
+            assert_eq!(
+                status(&app, "POST", uri, Some(&tokens[0]), "").await,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            // Nothing was recorded, so no code exists.
+            assert_eq!(mailbox_users.pending_codes(), 0);
         }
     }
 

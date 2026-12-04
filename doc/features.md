@@ -17,6 +17,30 @@
   marked `unscanned` right away. The classifier judges the HTML part when
   there is one (what mail clients show), and it sees rmail's own
   SPF/DKIM/DMARC results.
+  Clean ClamAV verdicts are cached by the SHA-256 of the exact message
+  bytes for 24 hours (at most 10,000 in memory; infected mail and errors
+  never; all forgotten when the ClamAV signature version changes), so one
+  message to many recipients or a resend is scanned once. Attachments are
+  not cached on their own: ClamAV has mail-context signatures, so a clean
+  verdict for a file alone does not clear the message it travels in.
+  Quarantine digests give each item the spam filter held (marked
+  `X-Rmail-Hold: spam` at hold time) a one-click release link
+  (valid 7 days, signed with a key derived from `RMAIL_SECRET_KEY_FILE`). It
+  opens a confirm page (opening it changes nothing); its button releases
+  that one message to that recipient, trains it as ham, and works once.
+  Phishing verdicts, mail-rule (admin policy) holds, imported entries and
+  entries held before this marker existed get no link and the endpoint
+  refuses them; mail-rule holds show as reason `policy`.
+- **Login protection**: failed logins count per client and account
+  (throttle) and per address (IMAP/ManageSieve bans). Password spraying is
+  detected over IMAP, SMTP AUTH, webmail, ManageSieve, DAV and ActiveSync:
+  one real client address (behind the web proxy: the forwarded address)
+  failing for 5 or more different accounts within 10 minutes, or 20 or more
+  accounts failing from 5 or more addresses within 10 minutes, blocks those
+  addresses from every mail login for 24 hours and mails the admins (notice addresses and the limit-notice
+  admin; at most one mail an hour, listing every detection). Addresses with
+  a successful login in the last 30 days are never blocked (shared NAT,
+  families); bans show and can be lifted on the sign-in log page.
 - **Delivery**: durable PostgreSQL-backed queue, outbound MX planning, DSN
   bounces, aliases, forwards, catch-all and redirect-only addresses, Sieve
   filters.
@@ -150,7 +174,18 @@
   DNS failure means no one-click for that request, and the reader falls
   back to the unsubscribe page or mailto link) and search hits highlighted in the plain-text view, pinned
   messages (listed first), coloured labels, folder colours and icons, and
-  collapsible subfolders whose unread mail counts on the parent. Pins and
+  collapsible subfolders whose unread mail counts on the parent. The folder
+  right-click menu also adds a folder to Favorites (listed at the top), moves
+  it up or down among its siblings, shows the unread or the total count, and
+  sets archive and retention policies: move mail to Archive after 1 or 5 years
+  (or a custom number of days), delete it after a week to 5 years (to Trash; in
+  Trash and Junk for good, counted from when the mail entered the folder),
+  "never delete", or "use the parent folder's
+  policy". The server applies policies hourly by arrival date (at most 10,000
+  messages per mailbox and run); they are stored with the webmail preferences
+  and follow a folder when it is renamed or deleted; an ID file
+  (`rmail-folder-id` in the folder's Maildir directory) ties each policy to its
+  folder, so a recreated folder of the same name gets none. Pins and
   labels are IMAP keywords, stored per folder in Dovecot's `dovecot-keywords`
   format (at most 26 per folder), so IMAP apps and migrated Dovecot mail share them.
   A message can become a To Do task (its note links back to the message) or
@@ -215,9 +250,26 @@
   center speaks English and German (automatic, or chosen in the settings menu); a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
   "Empty" on a mailbox moves all its messages to `deleted-mail/` (kept 30
   days) without removing the mailbox.
+- **Doctor** (`rmail doctor`, `GET /api/v1/admin/doctor`, "Doctor" card on
+  the overview): one OK/WARN/FAIL list with a hint per problem: configuration,
+  database reachable and schema version, TLS certificate (expiry, host name,
+  key matches), DNS records and DKIM key vs DNS per hosted domain (up to 20),
+  PTR and blocklist listing of the server IPs, free space and inodes of
+  `/data` and `BACKUP_DIR`, age of the newest complete backup and the last
+  verification in `BACKUP_DIR/.last-verify` (free text; "ok"/"fail" words
+  decide), queue (waiting, deferred, oldest), rspamd/ClamAV/Redis, alerting
+  recipients. The CLI exits 1 when any check fails, 0 otherwise.
+- **MTA-STS policy**: rmail serves `/.well-known/mta-sts.txt` (RFC 8461,
+  CRLF, `text/plain`) for every host name, so `mta-sts.<domain>` only needs
+  to reach rmail's HTTPS listener: `mode` from `MTA_STS_MODE`
+  (`testing` default, `enforce`, `none`), `mx: MAIL_HOSTNAME`, `max_age`
+  604800 for enforce, else 86400.
 - **DNS wizard and domain health** (servers -> DNS health): for each accepted
   domain the records to publish (MX, SPF, DKIM, DMARC, optional
-  autoconfig/autodiscover, PTR of the server IPs) with one-click copy, the
+  autoconfig/autodiscover, MTA-STS `_mta-sts` TXT with the exact `id` of the
+  policy rmail serves and the `mta-sts` CNAME, TLS-RPT `_smtp._tls` TXT, SRV
+  `_imaps`/`_submission`/`_submissions`/`_caldavs`/`_carddavs`/`_autodiscover`
+  (shown, not checked), PTR of the server IPs) with one-click copy, the
   live value and whether it matches, plus a 0-100 score with grade (MX, SPF
   including this server, DKIM, DMARC policy, forward-confirmed reverse DNS,
   blocklists); the grade also shows on the accepted domains list. **Test
@@ -227,9 +279,18 @@
   `postmaster@<domain>` to an outside address through normal submission
   (five send attempts per hour per admin, failed attempts included; checks
   without a recipient are unlimited) and follows its delivery in the message trace, all
-  from what rmail itself observes (`POST /api/v1/admin/setup-test`). MTA-STS,
-  TLS-RPT and DMARC `rua=` are not suggested because rmail serves none of
-  them. **Blocklist monitoring** checks the server's public IPs (entered on
+  from what rmail itself observes (`POST /api/v1/admin/setup-test`). With
+  "Also test receiving" (preselected by **Test mail flow** on the overview)
+  it also sends an inbound probe to the domain's own public MX on port 25 the
+  way an outside sender would (verified STARTTLS required, EHLO
+  `MAIL_HOSTNAME`, `MAIL FROM:<postmaster@domain>`, DKIM signed) to a random
+  single-use `rmail-probe-<hex>@domain`; the MX skips greylisting for that
+  name, runs its usual checks and filter, records the SPF/DKIM/DMARC and spam
+  verdict and deletes the probe, so no mailbox sees it. The result lists the
+  steps (MX/STARTTLS, SPF, DKIM, DMARC, spam, acceptance) next to the
+  outbound ones; an unreachable own MX is reported as a warning (hairpin NAT:
+  test from outside). Same five-per-hour limit. DMARC `rua=` is not suggested
+  because rmail does not process aggregate reports. **Blocklist monitoring** checks the server's public IPs (entered on
   that page, else the A/AAAA records of `MAIL_HOSTNAME`) every 6 hours and on
   "Check now" against zen.spamhaus.org, bl.spamcop.net and
   b.barracudacentral.org (editable); a refused query (127.255.255.x, as
@@ -247,7 +308,19 @@
   everywhere** ends the mailbox's webmail sessions (on other instances
   sharing the database within a minute, at their next check) and imported
   passkey session passwords; IMAP, SMTP, DAV and ActiveSync apps with a saved
-  password keep working until the password changes. **Shared mailboxes**: an
+  password keep working until the password changes. **Sign in as this
+  user** (full admin accounts only: not domain admins or API tokens, after
+  a fresh password/TOTP step-up) opens the webmail in a new tab with a
+  one-time code (60 s, in the URL fragment, exchanged by `POST
+  /api/v1/user/session/impersonate`) for a session of at most one hour that
+  is never renewed and counts toward the mailbox's 20 sessions. It reads and
+  sends mail like the user (an explicit grant without the password) but
+  cannot change the password, passkeys, app passwords, phone setup links or
+  other sessions; the webmail shows a red "Signed in as ... by admin ..."
+  banner with "End session", and the user's session list names the admin.
+  The audit log records the start (`mailbox.impersonate`: admin, mailbox,
+  IP) and an ended session (`mailbox.impersonate.end`); the user is not
+  notified. Disabled mailboxes are refused. **Shared mailboxes**: an
   admin lets other mailboxes open one read-only in their webmail (mailbox
   switcher at the top; no sending as it, no changes to its messages).
   Aliases and groups can get an **expiry date**: afterwards the address is
@@ -488,6 +561,11 @@
   User-Agent (`ITIP_CLIENT_AGENTS`, default Thunderbird, Evolution and eM
   Client) or per `SCHEDULE-AGENT=CLIENT`; Apple Calendar/iOS and DAVx5 rely
   on the server to send them.
+- **Version**: `0.1.<commits on main>+<short sha>`, computed by CI
+  (`scripts/version.sh`) and built in as `RMAIL_VERSION`; shown by
+  `rmail --version`, `/version`, the admin center footer and system page,
+  the webmail settings and the image label `org.opencontainers.image.version`
+  (`<crate version>-dev` for builds without it).
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
   The certificates page shows expiry, issuer, names and, with ACME, the last
@@ -508,8 +586,17 @@
   section in `doc/operations.md`.
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
-  left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
-  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
+  left out with `MESSAGE_TRACE_SUBJECTS=false`; refusals at RCPT and
+  greylisting are traced with the client address, at most 20 per client and
+  minute plus one "N more suppressed" row; a "why" column explains each
+  refusal in plain English; filters by sender, recipient, Message-ID, client
+  IP and time; a row opens a timeline of every event of that message, done
+  only once every recipient was delivered, bounced or refused, else
+  `partial`), login audit, backup/restore
+  (incremental, content-addressed file backups with a weekly SHA-256
+  verification and critical alert mail; mailboxes, folders or single messages
+  restored from the admin center back into their original folders, skipping
+  messages still there) and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
   required: without it rmail does not start, unless
   `RMAIL_ALLOW_PLAINTEXT_SECRETS=true` (labs and tests), which stores admin
   TOTP seeds and relay passwords as plaintext and logs a warning. Create one

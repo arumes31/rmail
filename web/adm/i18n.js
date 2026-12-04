@@ -204,8 +204,42 @@
     "Block a device to stop it syncing, or remove its partnership so it starts over.": "Ein Gerät sperren, damit es nicht mehr synchronisiert, oder seine Partnerschaft entfernen, damit es neu beginnt.",
     "Recent server log lines (sign-ins, delivery, errors). Kept in memory; docker logs and SYSLOG_TARGET keep the full history.":
       "Aktuelle Serverprotokollzeilen (Anmeldungen, Zustellung, Fehler). Im Speicher gehalten; docker logs und SYSLOG_TARGET behalten den vollständigen Verlauf.",
-    "Copies of mail, calendars, Sieve scripts, certificates, quarantine and DKIM keys in BACKUP_DIR. The PostgreSQL database is not included; dump it with pg_dump. Restore with: rmail backup restore <backup> <new data dir>, services stopped.":
-      "Kopien von E-Mails, Kalendern, Sieve-Skripten, Zertifikaten, Quarantäne und DKIM-Schlüsseln in BACKUP_DIR. Die PostgreSQL-Datenbank ist nicht enthalten; sichern Sie sie mit pg_dump. Wiederherstellen mit: rmail backup restore <Sicherung> <neues Datenverzeichnis>, bei gestoppten Diensten.",
+    "Copies of mail, calendars, Sieve scripts, certificates, quarantine and DKIM keys in BACKUP_DIR. Each backup stores only new contents; the newest is verified weekly. The PostgreSQL database is not included; dump it with pg_dump. Mailboxes, folders and messages are restored below; a full restore: rmail backup restore <backup> <new data dir>, services stopped.":
+      "Kopien von E-Mails, Kalendern, Sieve-Skripten, Zertifikaten, Quarantäne und DKIM-Schlüsseln in BACKUP_DIR. Jede Sicherung speichert nur neue Inhalte; die neueste wird wöchentlich geprüft. Die PostgreSQL-Datenbank ist nicht enthalten; sichern Sie sie mit pg_dump. Postfächer, Ordner und Nachrichten werden unten wiederhergestellt; vollständig: rmail backup restore <Sicherung> <neues Datenverzeichnis>, bei gestoppten Diensten.",
+    "ok: {backup}, {objects} objects, {time}": "ok: {backup}, {objects} Objekte, {time}",
+    "FAILED: {backup}, {detail}, {time}": "FEHLGESCHLAGEN: {backup}, {detail}, {time}",
+    "{failed} bad objects": "{failed} fehlerhafte Objekte",
+    "{mailbox}: {restored} restored, {skipped} still there, {failed} failed, {time}":
+      "{mailbox}: {restored} wiederhergestellt, {skipped} noch vorhanden, {failed} fehlgeschlagen, {time}",
+    "backup job running": "Sicherungsauftrag läuft",
+    "Last verification": "Letzte Prüfung",
+    "Object store": "Objektspeicher",
+    "{objects} objects, {size}": "{objects} Objekte, {size}",
+    "Last restore": "Letzte Wiederherstellung",
+    Format: "Format",
+    "Select a backup to verify it or to restore mailboxes, folders or messages from it.":
+      "Wählen Sie eine Sicherung, um sie zu prüfen oder Postfächer, Ordner oder Nachrichten daraus wiederherzustellen.",
+    restore: "Wiederherstellen",
+    "Verify this backup": "Diese Sicherung prüfen",
+    "Verification started. Refresh to see the result.": "Prüfung gestartet. Aktualisieren Sie, um das Ergebnis zu sehen.",
+    "This backup holds no mailboxes.": "Diese Sicherung enthält keine Postfächer.",
+    "Search headers": "Kopfzeilen durchsuchen",
+    "From, To or Subject; newest messages first.": "Von, An oder Betreff; neueste Nachrichten zuerst.",
+    "Restore from backup?": "Aus der Sicherung wiederherstellen?",
+    "{what} from {backup} go back into their original folders. Messages that are still there are skipped.":
+      "{what} aus {backup} kommen zurück in ihre ursprünglichen Ordner. Noch vorhandene Nachrichten werden übersprungen.",
+    "Restore started. Refresh to see the result.": "Wiederherstellung gestartet. Aktualisieren Sie, um das Ergebnis zu sehen.",
+    "No messages match.": "Keine passenden Nachrichten.",
+    "Showing {visible} of {total} messages": "{visible} von {total} Nachrichten",
+    "Show more": "Mehr anzeigen",
+    "Restore selected": "Auswahl wiederherstellen",
+    "Restore folder": "Ordner wiederherstellen",
+    Folder: "Ordner",
+    Restore: "Wiederherstellen",
+    "Restore mailbox": "Postfach wiederherstellen",
+    "Select messages first.": "Wählen Sie zuerst Nachrichten aus.",
+    "All messages of this folder": "Alle Nachrichten dieses Ordners",
+    "All messages of this mailbox": "Alle Nachrichten dieses Postfachs",
     "Flush cached Redis data.": "Zwischengespeicherte Redis-Daten leeren.",
     "MX, A/AAAA, SPF and DMARC of a domain, or the reverse DNS (PTR) of an IP address, as this server's resolver sees them.":
       "MX, A/AAAA, SPF und DMARC einer Domäne oder das Reverse-DNS (PTR) einer IP-Adresse, wie der Resolver dieses Servers sie sieht.",
@@ -363,6 +397,10 @@
     "Add to group": "Zu Gruppe hinzufügen",
     "Sign out everywhere": "Überall abmelden",
     "Sign out everywhere?": "Überall abmelden?",
+    "Sign in as this user": "Als dieser Benutzer anmelden",
+    "Sign in as this user?": "Als dieser Benutzer anmelden?",
+    "The webmail opens in a new tab, signed in as {address} for at most one hour, with full access to the mail. Password, passkeys, app passwords and sessions stay locked. The audit log records it; the user is not notified.": "Das Webmail öffnet sich in einem neuen Tab, höchstens eine Stunde lang als {address} angemeldet, mit vollem Zugriff auf die Mails. Passwort, Passkeys, App-Passwörter und Sitzungen bleiben gesperrt. Das Audit-Log hält es fest; der Benutzer wird nicht benachrichtigt.",
+    "Allow pop-ups for this page, then try again.": "Erlauben Sie Pop-ups für diese Seite und versuchen Sie es erneut.",
     "All webmail sessions of {address} end now (also passkey sign-ins). Not covered: mail apps using IMAP, SMTP, CalDAV/CardDAV or ActiveSync with a saved password keep working until the password is changed.":
       "Alle Webmail-Sitzungen von {address} enden sofort (auch Passkey-Anmeldungen). Nicht abgedeckt: Mail-Apps mit gespeichertem Passwort über IMAP, SMTP, CalDAV/CardDAV oder ActiveSync arbeiten weiter, bis das Passwort geändert wird.",
     "{count} session(s) ended.": "{count} Sitzung(en) beendet.",
@@ -504,6 +542,22 @@
     "Optional: an existing mailbox of the domain. Default: its postmaster address.":
       "Optional: ein vorhandenes Postfach der Domäne. Standard: ihre Postmaster-Adresse.",
     "Run test": "Test starten",
+    "Checks the domain with what this server sees itself; nothing is sent to outside checking services.":
+      "Prüft die Domäne mit dem, was dieser Server selbst sieht; nichts wird an externe Prüfdienste gesendet.",
+    "Also test receiving: send a probe to the domain's public MX (deleted on arrival)":
+      "Auch den Empfang testen: eine Probe an den öffentlichen MX der Domäne senden (wird bei Ankunft gelöscht)",
+    doctor: "Doktor",
+    "Run doctor": "Doktor starten",
+    "Test mail flow": "Mailfluss testen",
+    "Checking...": "Wird geprüft...",
+    "Checks configuration, database, certificate, DNS, blocklists, disks, backups, queue, sidecars and alerting.":
+      "Prüft Konfiguration, Datenbank, Zertifikat, DNS, Blocklisten, Speicher, Sicherungen, Warteschlange, Zusatzdienste und Alarmierung.",
+    "Inbound MX": "Eingehend: MX",
+    "Inbound SPF": "Eingehend: SPF",
+    "Inbound DKIM": "Eingehend: DKIM",
+    "Inbound DMARC": "Eingehend: DMARC",
+    "Inbound spam check": "Eingehend: Spamprüfung",
+    "Inbound delivery": "Eingehend: Annahme",
     "The check could not run or decide; read the finding and check again later.":
       "Die Prüfung konnte nicht laufen oder nicht entscheiden; den Befund lesen und später erneut prüfen.",
     "Testing...": "Wird getestet...",
@@ -1072,6 +1126,52 @@
     "Shared item": "Freigegebenes Element",
     "Shared with": "Freigegeben für",
     "Show every event of this message": "Alle Ereignisse dieser Nachricht anzeigen",
+    // Message trace: why column and timeline
+    Before: "Vor",
+    Why: "Warum",
+    Timeline: "Zeitverlauf",
+    partial: "teilweise",
+    "State: {state}": "Status: {state}",
+    "+{n} s": "+{n} s",
+    "+{n} min": "+{n} Min.",
+    "+{n} h": "+{n} Std.",
+    "+{n} days": "+{n} Tage",
+    "Held in the quarantine as suspected spam or by a mail rule.":
+      "In der Quarantäne zurückgehalten (Spamverdacht oder Mailregel).",
+    "The receiving server did not take it yet; the queue retries until it expires.":
+      "Der empfangende Server hat sie noch nicht angenommen; die Warteschlange versucht es weiter, bis sie abläuft.",
+    "The receiving server refused it for good; the sender got a bounce.":
+      "Der empfangende Server hat sie endgültig abgelehnt; der Absender hat eine Unzustellbarkeitsnachricht erhalten.",
+    "Many refusals from this client within one minute (a dictionary attack or a broken sender); they were counted, not logged one by one.":
+      "Viele Ablehnungen von diesem Client innerhalb einer Minute (Wörterbuchangriff oder fehlerhafter Absender); sie wurden gezählt, nicht einzeln protokolliert.",
+    "A virus was found in the message.": "In der Nachricht wurde ein Virus gefunden.",
+    "Greylisted: first mail from this sender. Real mail servers retry within minutes.":
+      "Greylisting: erste Mail dieses Absenders. Echte Mailserver versuchen es innerhalb von Minuten erneut.",
+    "The recipient's domain is not hosted here, and this sender may not relay through us.":
+      "Die Domain des Empfängers wird hier nicht gehostet, und dieser Absender darf nicht über uns weiterleiten.",
+    "A bounce to a forwarding (SRS) address that is invalid, expired or not a bounce.":
+      "Eine Rückmeldung an eine Weiterleitungsadresse (SRS), die ungültig oder abgelaufen ist, oder keine Rückmeldung.",
+    "The recipient address does not exist here.": "Die Empfängeradresse gibt es hier nicht.",
+    "The recipient's domain is disabled.": "Die Domain des Empfängers ist deaktiviert.",
+    "The recipient's mailbox is disabled.": "Das Postfach des Empfängers ist deaktiviert.",
+    "The recipient's mailbox is full.": "Das Postfach des Empfängers ist voll.",
+    "Too many recipients in one message; the sender should send the rest separately.":
+      "Zu viele Empfänger in einer Nachricht; der Absender sollte den Rest getrennt senden.",
+    "The recipient address is malformed.": "Die Empfängeradresse ist fehlerhaft.",
+    "Blocked by an administrator's block list.": "Durch die Sperrliste eines Administrators blockiert.",
+    "The sending server's address is on a public block list (DNSBL).":
+      "Die Adresse des sendenden Servers steht auf einer öffentlichen Sperrliste (DNSBL).",
+    "The sending server made too many errors and is paused for a while.":
+      "Der sendende Server hat zu viele Fehler gemacht und wird eine Weile pausiert.",
+    "The sender's domain asks receivers (DMARC) to refuse mail that fails its authentication checks.":
+      "Die Domain des Absenders verlangt (DMARC), Mails abzulehnen, die ihre Authentifizierungsprüfung nicht bestehen.",
+    "Refused as spam.": "Als Spam abgelehnt.",
+    "The sender must sign in to send through this server.":
+      "Der Absender muss sich anmelden, um über diesen Server zu senden.",
+    "A temporary problem; the sending server retries later.":
+      "Ein vorübergehendes Problem; der sendende Server versucht es später erneut.",
+    "Refused; see the server reply.": "Abgelehnt; siehe Serverantwort.",
+    "mail rule (admin policy)": "Mailregel (Admin-Richtlinie)",
     "Shown in the web mail header and on the quarantine page.":
       "Wird in der Kopfzeile des Webmails und auf der Quarantäneseite angezeigt.",
     "Signs in as": "Meldet sich an als",

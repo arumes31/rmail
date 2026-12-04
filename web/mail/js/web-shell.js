@@ -1,6 +1,6 @@
 // Rmail web client: shell. An ES module; web.js loads every module, then starts them.
 import { api, el, localSetting, shared, state, storage, t, toast } from "/assets/web-core.js";
-import { showSignIn, signOut, startSession } from "/assets/web-signin.js";
+import { savedImpersonation, showSignIn, signOut, startSession } from "/assets/web-signin.js";
 import { loadFolders } from "/assets/web-folders.js";
 import { conversations, isListed, loadMessages, visibleMessages } from "/assets/web-list.js";
 import { openMessage } from "/assets/web-reader.js";
@@ -259,10 +259,21 @@ export function boot() {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) checkMaintenance();
   });
-  if (saved) {
+  // An admin's "sign in as this user": a one-time code in the fragment (never
+  // sent to the server as a URL), removed before it is traded for a session.
+  const impersonation = /^#impersonate=([0-9a-f]{64})$/.exec(window.location.hash);
+  if (impersonation) {
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    api("/session/impersonate", { method: "POST", body: { code: impersonation[1] } })
+      .then((session) => startSession(session.token, session.address, session.impersonated_by))
+      .catch((error) => {
+        showSignIn();
+        toast(error.message, "error");
+      });
+  } else if (saved) {
     state.token = saved;
     api("/mail/folders")
-      .then(() => startSession(saved, ""))
+      .then(() => startSession(saved, "", savedImpersonation()))
       .catch(() => signOut(false));
   } else {
     showSignIn();

@@ -301,6 +301,7 @@ export async function openSettings(startRule) {
     }
   });
   personal.appendChild(changePassword);
+  if (prefs.version) personal.appendChild(node("p", "web-setting__hint", t("About: Rmail {version}", { version: prefs.version })));
   body.appendChild(personal);
   body.appendChild(await passkeySection());
   body.appendChild(sessionSection());

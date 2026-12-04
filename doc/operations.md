@@ -11,7 +11,14 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
 ## Production settings
 
 - **`OUTBOUND_DNS_SERVER`** (required): resolver for outbound MX lookups,
-  FCrDNS, MTA-STS and DNS health. Without it the outbound queue does not start.
+  FCrDNS, MTA-STS and DNS health; a comma-separated list (`ip` or
+  `ip:port`) is tried in order. Cloudflare `1.1.1.1` is appended as a
+  built-in last fallback unless listed; `OUTBOUND_DNS_FALLBACK=off` disables
+  it. A server that times out, answers SERVFAIL/REFUSED or cannot be reached
+  is tried last for 30 s. DNSBL lookups (`MX_DNSBL_ZONES`, blocklist
+  monitoring, `rmail healthcheck dnsbl`) and FCrDNS use only the first listed
+  server, never the fallback: blocklists refuse or poison public resolvers,
+  so a failing primary makes them fail open. Without it the outbound queue does not start.
   Prefer a local DNSSEC-validating resolver (for example unbound). Use the
   same recursive resolver for rspamd (compose `dns:`): Spamhaus refuses
   lookups that arrive through public or ISP forwarders (answer
@@ -35,14 +42,30 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   / Desktop networking does not). Otherwise every client shares one address,
   and ten failed logins from one device lock everyone out for 15 minutes.
 - **`LIMIT_NOTICE_ADMIN`** (required in the compose example): the admin
-  address that gets sending-limit notices, or `off` for none.
+  address that gets sending-limit notices and password-spraying alerts (at
+  most one an hour; also sent to every admin's notice address), or `off`.
+  The alerts are mailed only by an instance whose queue worker runs (they
+  go through the spool); otherwise, or with no address at all, they are
+  written to the log
+  (`login audit: password spraying: ...`). Spraying blocks (24 h, every mail
+  login) key on the real client address, so set `HTTP_TRUSTED_PROXIES` for
+  webmail/DAV behind a proxy and publish the mail ports directly (above);
+  addresses with a successful login in the last 30 days (table
+  `rmail.login_known_ips`, migration 57) are never blocked. Lift a block on
+  Reporting > sign-in log.
+- **Quarantine digest links** need `RMAIL_SECRET_KEY_FILE` (below): the
+  release-link key is derived from it, so changing the key voids links sent
+  before. Without it digests carry only the sign-in link. Used links are
+  remembered in memory; after a restart a used link can open the confirm
+  page again, but the released message is gone, so it releases nothing.
 - **`RMAIL_SECRET_KEY_FILE`** (required): the compose example mounts
   `./secret.key` as a secret. rmail refuses to start without it (unless
   `RMAIL_ALLOW_PLAINTEXT_SECRETS=true`, for labs and tests only) and when the
   file is accessible by group or others. The key is in no backup; keep a copy off the host together with
   `rmail.compose.env`, or the sealed values in every database dump are lost.
 - **Step-up for destructive admin actions**: deleting anything, emptying a
-  mailbox, wiping a mobile device or flushing Redis needs the admin's password
+  mailbox, wiping a mobile device, flushing Redis or signing in as a user
+  (full admin accounts only) needs the admin's password
   (and TOTP code) proven in the last 5 minutes (`POST
   /api/v1/admin/session/reauth`, also open to domain admins); the admin
   center asks for it and retries. API tokens are not asked. App passwords: at most 20 created per mailbox per
@@ -119,21 +142,26 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   Nginx Proxy Manager defaults to 1 MiB: add both to the host's custom config.
 - Always pass `X-Forwarded-For` (`proxy_set_header X-Forwarded-For
   $remote_addr;`) and list the proxy in `HTTP_TRUSTED_PROXIES`.
-- MTA-STS for your domains: publish `_mta-sts.example.com. TXT "v=STSv1;
-  id=20261120"` and serve `https://mta-sts.example.com/.well-known/mta-sts.txt`
-  from the proxy (a static file, valid certificate for `mta-sts.<domain>`):
+- MTA-STS for your domains: rmail serves the policy itself at
+  `/.well-known/mta-sts.txt` on any host name. Point `mta-sts.<domain>`
+  (CNAME to `MAIL_HOSTNAME`, or the proxy forwarding that path to rmail)
+  and make sure the certificate (rmail's or the proxy's) covers
+  `mta-sts.<domain>`, or senders cannot fetch the policy. Publish the TXT
+  record the DNS wizard shows, `_mta-sts.example.com. TXT "v=STSv1;
+  id=<id>"`: the id is derived from the policy, so it changes by itself when
+  `MTA_STS_MODE` or `MAIL_HOSTNAME` changes (republish it then). The policy:
 
   ```text
   version: STSv1
   mode: testing
   mx: mail.example.com
-  max_age: 604800
+  max_age: 86400
   ```
 
-  Switch to `mode: enforce` once TLS-RPT reports are clean, and change the
-  `id` whenever the file changes.
+  Set `MTA_STS_MODE=enforce` (max_age 604800) once TLS-RPT reports are
+  clean; `none` withdraws the policy.
 - TLS-RPT: `_smtp._tls.example.com. TXT "v=TLSRPTv1;
-  rua=mailto:tlsrpt@example.com"`.
+  rua=mailto:postmaster@example.com"` (the wizard suggests it).
 
 ## Backups and monitoring
 
@@ -145,12 +173,49 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
 - **Files**: with `BACKUP_INTERVAL_HOURS` (compose default 24) rmail backs up
   mail, DKIM keys, DAV, Sieve, TLS files and quarantine into
   `backups/files/rmail-<time>` whenever the newest backup is that old, keeping
-  `BACKUP_KEEP` (default 7). Every backup is a full copy (up to 1,000,000
-  files and 500 GiB), so size the disk for `BACKUP_KEEP` copies of the mail
-  store or lower `BACKUP_KEEP`. Each good run touches `backups/files/.last-ok`;
+  `BACKUP_KEEP` (default 7), up to 1,000,000 files and 500 GiB each.
+  Backups are incremental and content-addressed (format `rmail-backup 2`):
+  file contents live once in the shared store `backups/files/objects/<aa>/<sha256>`
+  and each `rmail-<time>/` holds only a manifest naming them, so every backup
+  still restores on its own (given `objects/`). A file whose device, inode, size and
+  mtime match the previous backup is not read again; mail is written once and
+  only renamed, so nothing is missed (a file rewritten in place with its old
+  size and mtime kept would be). Disk use is about one copy of the mail store
+  plus the mail received and deleted within the kept backups, and each
+  manifest (about 300 bytes per file, ~60 MB for 200,000 files). After a good
+  backup and pruning, objects no complete manifest references are deleted
+  (every directory next to `objects/` holding a manifest counts, whatever
+  its name; backup names may not start with a dot); an interrupted run
+  leaves no manifest, and an unreadable manifest stops the collection.
+  Backups, collection and mailbox restores take `objects/.lock`, also across
+  processes (`rmail backup create`). Older full-copy backups (`rmail-backup 1`, own `objects/`) are
+  still restored, verified and pruned, and age out with `BACKUP_KEEP`; the
+  first incremental backup after the upgrade stores everything once more.
+  Do not copy the backup directory file by file while a backup runs
+  (`objects/.lock` is held then). Each good run touches `backups/files/.last-ok`;
   when it is older than the interval plus 2 hours (or there has been none for
   that long since rmail started) rmail reports **degraded**
   and mails the admins (a critical alert), but the container stays healthy.
+  Once a week (and with "Verify this backup" on the admin backup page or
+  `rmail backup verify <backup>`) rmail re-reads every object of the newest
+  backup and checks its SHA-256; the result is in `backups/files/.last-verify`
+  and on the backup page, and a failure mails `LIMIT_NOTICE_ADMIN` (else
+  `OUTBOUND_POSTMASTER`) as a critical alert. The server also renames an
+  object whose contents no longer match its name to `<hash>.bad` (never on
+  a read error), so the next backup stores that file again; the collection
+  then deletes the `.bad` copy. The weekly check runs even
+  without `BACKUP_INTERVAL_HOURS` (backups then only on request).
+  **Restore into live mailboxes**: on the backup page pick a backup, then a
+  mailbox and folder; restore the whole mailbox, a folder, or messages picked
+  from the list (search From/To/Subject). Messages go back into their original
+  folders through a Maildir drop (`tmp/` then `new/` or `cur/` with their
+  flags); a message whose Maildir unique name or Message-ID is still in the
+  folder is skipped, so a restore can be repeated. Missing folders are
+  created and subscribed. `dovecot-uidlist`, keywords, mod-sequence and search
+  index files are never restored over live ones; restored messages get new
+  UIDs. Restores need a full admin, run one at a time with backups, and are in
+  the admin audit log (`backup.restore`). A mailbox whose home moved since the
+  backup is restored to its old path.
   Files are created under umask 077, so only uid 10001 (`RMAIL_UID`) and root
   can read them. These are not encrypted and the directory is
   writable by rmail, so a compromised host reaches them: copy `backups/` off
@@ -202,7 +267,15 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   messages in/out per hour (24 h) and per day (30 days), daily reject /
   quarantine / virus shares of inbound attempts, and the top senders,
   recipients, client IPs and domains for 24 h or 7 days (full admins and
-  viewers only; junk deliveries are not in the trace).
+  viewers only; junk deliveries are not in the trace). Refusals at RCPT
+  (unknown recipient, relay denied, mailbox full, ...) and greylisting count
+  as inbound rejections too; past 20 per client address and minute they are
+  stored as one "N more rejections suppressed" row, so a dictionary attack
+  cannot flood the table.
+- **ClamAV verdict cache**: clean verdicts by SHA-256 of the whole message,
+  in memory, per process, 10,000 entries, 24 h; rmail sends clamd one
+  `VERSION` request every 10 minutes while mail flows and drops the cache
+  when the signature version changes or cannot be read.
 
 ## Run migrations
 
@@ -277,6 +350,19 @@ Upgrade note (ops, 2026-11): the compose example now requires
 instead of root: run `sudo chown -R 999:999 backups/db` before updating, or
 dumps fail (its healthcheck turns unhealthy). Redis has a healthcheck and
 rspamd waits for it.
+
+The build carries a version, `0.1.<commits on main>+<short sha>`, shown by
+`rmail --version`, `/version`, the admin center footer and system page and
+the webmail settings. `scripts/update.sh` sets it on its own (compose passes
+`RMAIL_BUILD_VERSION` as the `RMAIL_VERSION` build arg); for a hand-made build
+run, in a full clone (not shallow):
+
+```sh
+docker build --build-arg RMAIL_VERSION=$(scripts/version.sh) --target runtime -t rmail:<sha> .
+```
+
+Without the argument the version reads `0.1.0-dev`. Published images carry it
+too, also as the `org.opencontainers.image.version` label.
 
 `scripts/test-update.sh` exercises both paths against a real PostgreSQL in a
 throwaway compose project (needs Docker; removes everything afterwards): a
@@ -471,15 +557,252 @@ Most phones start over by themselves after rmail rejects the old sync key; if
 one keeps showing a sync error, remove the account on the phone and add it
 again once.
 
+## Troubleshooting
+
+A short runbook for the usual incidents. Commands assume the compose example
+in the repository root; `dc` stands for
+`docker compose --env-file rmail.compose.env`. First steps every time:
+`dc ps` (health), `dc logs --tail 200 rmail` (startup errors and login audit
+lines), and the admin center overview (tiles for queue, certificate, disk,
+blocklists, scanners).
+
+### Expired certificate
+
+What rmail does: it reloads `TLS_CERT_FILE`/`TLS_KEY_FILE` every
+`TLS_RELOAD_INTERVAL` seconds (with `NPM_CERT_SYNC_ENABLED=true` it copies
+Nginx Proxy Manager's certificate every `NPM_CERT_SYNC_INTERVAL` seconds
+instead). A new file is used only when it is complete and valid now; an
+expired or broken one is rejected and the previous certificate keeps
+serving. At startup there is no previous one: rmail exits with "TLS initial
+material is invalid or unavailable" (`InvalidValidity` in the log for an
+expired certificate). Alerting and the certificates page warn before expiry.
+
+1. See what clients get (SMTP, IMAP, HTTPS):
+
+   ```sh
+   openssl s_client -connect mail.example.com:465 -servername mail.example.com </dev/null 2>/dev/null | openssl x509 -noout -subject -enddate
+   openssl s_client -starttls smtp -connect mail.example.com:25 </dev/null 2>/dev/null | openssl x509 -noout -enddate
+   openssl s_client -connect mail.example.com:993 </dev/null 2>/dev/null | openssl x509 -noout -enddate
+   openssl x509 -in certs/fullchain.pem -noout -enddate -ext subjectAltName
+   ```
+
+2. Renew at the source:
+   - **ACME in rmail**: servers > certificates shows the last attempt and its
+     error; fix the cause (port 80 reachable for HTTP-01, DNS API token for
+     DNS-01) and press "Renew now" (refused within 10 minutes of the last
+     attempt and during failure backoff).
+   - **Nginx Proxy Manager**: renew the certificate in NPM. With
+     `NPM_CERT_SYNC_ENABLED` rmail picks it up within one sync interval;
+     with a host copy job (for example a certsync cron/script), run it and
+     check that `certs/` (`RMAIL_CERTS`) holds the new `fullchain.pem` and
+     `privkey.pem`, readable by uid 10001.
+   - **Files**: copy the new `fullchain.pem` (leaf plus chain) and
+     `privkey.pem` into `certs/`.
+3. Wait one reload interval (or `dc restart rmail`) and repeat step 1.
+
+### rmail does not start
+
+1. `dc logs --tail 100 rmail`: rmail names the setting it refuses
+   (`<NAME> must ...`, missing `RMAIL_SECRET_KEY_FILE`, a key file readable by
+   group/others, TLS material, `cannot bind ...`).
+2. `dc run --rm rmail check-config` validates the environment without
+   network or file access.
+3. `dc ps`: rmail waits for `migrate`; when `migrate` failed, read
+   `dc logs migrate` (database reachable, `MIGRATION_DATABASE_URL`,
+   `RMAIL_MIGRATOR_PASSWORD`).
+4. After an update that does not come up, `scripts/update.sh` rolls back on
+   its own; otherwise start the previous image:
+   `docker tag rmail:previous rmail:latest && dc up -d --no-build rmail`.
+
+### Port already in use
+
+"cannot bind ..." in the log, or `docker compose up` failing with "address
+already in use":
+
+```sh
+sudo ss -ltnp | grep -E ':(25|80|143|443|465|587|993|4190|8080)\b'
+```
+
+Stop the other service (often a host Postfix/Exim on 25, a host Dovecot on
+143/993, or a second rmail stack), or change the published port in
+`compose.yaml`. Inside the container the `*_BIND` variables pick the
+addresses; ports below 1024 work because compose grants rmail
+`NET_BIND_SERVICE`, so keep that `cap_add`.
+
+### Database unreachable
+
+Symptoms: readiness `503`, "database unavailable" answers, `rmail healthcheck
+database` failing, the admin system page showing the database as not
+reachable.
+
+```sh
+dc ps postgres
+dc logs --tail 100 postgres
+dc exec rmail rmail healthcheck database
+dc exec postgres pg_isready -U postgres
+```
+
+Common causes: PostgreSQL out of disk (see below), a changed
+`RMAIL_APP_PASSWORD` in `rmail.compose.env` that no longer matches the role
+(set it back or `ALTER ROLE rmail_app PASSWORD ...`), too many connections
+(the system page lists them). Mail is not lost meanwhile: the MX answers
+`451` and senders retry; accepted mail is in the spool under `/data`.
+
+### Disk full
+
+`rmail healthcheck disk` fails (container unhealthy, alert "free space")
+below `MIN_FREE_BYTES` free on `/data` (compose default 2 GiB) or below 1 %
+free inodes.
+
+```sh
+df -h data backups postgres; df -i data
+du -xsh data/* | sort -h | tail
+docker system df
+```
+
+- `/data`: large mailboxes (quota page), `deleted-mail/` (archived mailboxes,
+  purged after 30 days; delete older ones by hand if needed), the queue
+  spool (see "Queue growing").
+- Backup disk: `backups/files` keeps `BACKUP_KEEP` full copies; lower it or
+  move old ones off the host. `backups/db/pre-update-*.dump` are never pruned.
+- Docker: old images (`docker image prune` removes dangling ones only; keep
+  `rmail:previous`).
+
+Raise `MIN_FREE_BYTES` rather than lower it: it is the margin that keeps
+delivery from failing halfway.
+
+### Queue growing
+
+Admin center: queue (filter by state, domain, age; open a job for its last
+error), overview tile, alert "queue backlog". The queue page's deferred
+reason is the remote server's answer or the local error.
+
+- Many jobs for one domain with `4xx`: the remote side throttles or
+  greylists; they retry on their own. Check that domain's MX with the DNS
+  lookup tool.
+- DNS errors for every domain: `OUTBOUND_DNS_SERVER` is down or wrong; test
+  with `dig @<resolver> mx gmail.com`.
+- Connection timeouts everywhere: outbound port 25 blocked by the provider,
+  or the IP is blocklisted (next section).
+- "Retry" makes a job due now; delete only spam that should not leave.
+  A spam wave from one account fills the queue too: see "Spam wave".
+
+### Outbound IP blocklisted
+
+Blocklist monitoring (servers > DNS health, every 6 hours or "Check now")
+shows a banner and overview tile when a server IP is listed; `rmail
+healthcheck dnsbl` checks from the CLI. "Check not possible" means the
+resolver is refused (Spamhaus refuses public resolvers): use your own
+`OUTBOUND_DNS_SERVER`.
+
+1. Find and stop the cause first: a compromised account (message trace by
+   sender, sending limits, sign-ins), an open form relaying through
+   submission, or a forwarding rule sending spam on.
+2. Request delisting at the list's own lookup page (Spamhaus:
+   check.spamhaus.org; SpamCop expires on its own after 24 h; Barracuda:
+   barracudacentral.org/rbl/removal-request).
+3. Check reverse DNS and DNS health (PTR, SPF, DKIM, DMARC) so the IP looks
+   like a mail server.
+
+### Spam wave / password spraying
+
+- **Inbound spam wave**: the quarantine page and traffic reports show it; add
+  the senders/domains to the block lists, tighten rspamd scores, and set
+  `MX_DNSBL_ZONES` if no IP list is checked yet.
+- **Outbound spam from an account**: in the mailbox, "Sign out everywhere",
+  change the password, revoke app passwords, disable the mailbox if needed;
+  delete its queued spam (queue, filter by sender). Its sending limits and
+  the message trace show the volume.
+- **Password spraying**: failed sign-ins are throttled per client and
+  account (permissions > security: attempts, window, block time) for SMTP,
+  IMAP, webmail, DAV and ActiveSync; the sign-ins page and the login audit
+  lines (`dc logs rmail | grep -i auth`) show the sources. Make sure
+  `HTTP_TRUSTED_PROXIES` is right, or one attacker locks out everyone behind
+  the proxy. Restrict the admin center with the admin IP allowlist and
+  require TOTP/passkeys (`ADMIN_REQUIRE_MFA`). Block persistent source
+  networks at the firewall.
+
+### Restore from backup
+
+Files (mail, DKIM keys, DAV, Sieve, TLS, quarantine) come from the file
+backups in `backups/files/rmail-<time>`; accounts and settings from the
+PostgreSQL dumps in `backups/db`. The outbound queue spool (`data/queue`:
+accepted mail not yet delivered) lives only on the filesystem and is in
+neither backup: keep the old `data/queue` whenever the old data directory
+still exists, because mail that was queued when the data was lost cannot be
+recovered (its senders saw it accepted). File backups are a manifest plus
+hashed objects, so always restore into a new directory first:
+
+```sh
+mkdir restore && sudo chown 10001:10001 restore
+dc run --rm -v "$PWD/restore:/restore" rmail backup restore /backups/rmail-<time> /restore/data
+```
+
+(`rmail backup restore <backup-dir> <new-data-dir>` refuses an existing
+target and checks every hash.)
+
+- **Whole server**: keep rmail stopped until both the database and the
+  files are back.
+
+  ```sh
+  dc down
+  dc up -d postgres
+  until dc exec -T postgres pg_isready -U rmail_bootstrap -d rmail; do sleep 2; done
+  dc exec -T postgres psql -v ON_ERROR_STOP=1 -U rmail_bootstrap -d rmail -c 'DROP SCHEMA IF EXISTS rmail CASCADE'
+  dc exec -T postgres pg_restore --exit-on-error -U rmail_bootstrap -d rmail < backups/db/<newest>.dump
+  mv data data.old && mv restore/data data
+  # Queued, undelivered mail is not in any backup: carry it over if it survived.
+  [ -d data.old/queue ] && rm -rf data/queue && mv data.old/queue data/queue
+  sudo chown -R 10001:10001 data
+  dc up -d
+  ```
+
+  (An `age`-encrypted dump: `age -d -i <key> <dump>.age | dc exec -T postgres
+  pg_restore ...`.)
+- **One mailbox**: copy `restore/data/domains/<domain>/<user>/Maildir`
+  over the live one's folders while the mailbox is not in use (or into a
+  new folder such as `.Restored/` with its own `cur/new/tmp`); IMAP and the
+  webmail see the files on the next refresh.
+- **One message**: find it in the restored Maildir (`grep -rl
+  'Message-ID: <...>' restore/data/domains/<domain>/<user>/Maildir`) and
+  copy the file into the live `Maildir/new/` (owner 10001).
+- A mailbox deleted in the admin center within 30 days is still under
+  `data/deleted-mail/`; move its folder back to `data/domains/<domain>/<user>`
+  after re-creating the mailbox.
+
+### DNS records missing
+
+Servers > DNS health (DNS wizard) lists, per domain, the records to publish
+(MX, SPF, DKIM, DMARC, optional autoconfig/autodiscover, PTR) with the live
+value and whether it matches; "Test setup" also verifies a DKIM signature
+against live DNS and can send a real test message. Publish what is marked
+missing at your DNS provider, wait for the TTL, and check again. The PTR
+record is set at the provider of the server's IP, not in the domain's zone.
+
+### Alerts not arriving
+
+1. Reporting > alerting: alerting is off by default; check it is on, the
+   channels are filled in, and press "Send test alert"
+   (`POST /api/v1/admin/alerts/test`).
+2. Mail alerts go through the queue with a null sender: look for them in the
+   queue and message trace; a remote server that refuses null senders or
+   a blocklisted IP stops them.
+3. Webhooks must be `https://` to a public address, answer within 10 s and
+   not redirect.
+4. The container itself dying cannot alert from inside: set `HEARTBEAT_URL`
+   to an external dead-man's switch, and alert on `backups/db/.last-ok` and
+   the container health from the host.
+
 ## Other commands
 
 | Command | Purpose |
 | --- | --- |
 | `rmail serve` | Run all configured listeners |
 | `rmail check-config` | Validate the configuration without network or file access |
+| `rmail doctor` | All server checks as one OK/WARN/FAIL list with hints; exit 1 on any FAIL (`docker compose exec rmail rmail doctor`) |
 | `rmail healthcheck [target]` | Health check; targets include `http`, `database`, `smtp`, `imap`, `rspamd`, `clamav`, `redis`, `disk`, `quota` |
 | `rmail quota ...` | Show and set user and domain quotas |
-| `rmail backup create\|restore ...` | File backup and restore of the data directory |
+| `rmail backup create\|restore\|verify ...` | File backup, full restore into a new data directory, and verification of the data directory backups |
 | `rmail admin notify <username> <address>\|off` | Set or remove an admin's notice address |
 | `rmail --version` | Print the version |
 
