@@ -72,8 +72,9 @@ impl Spray {
     /// most once a day per client).
     fn success(&mut self, client: IpAddr, now: u64) -> bool {
         self.failures.retain(|(_, ip, _)| *ip != client);
-        let written = self.known.get(&client).map_or(0, |(_, written)| *written);
-        let write = now.saturating_sub(written) >= 86_400;
+        let written = self.known.get(&client).map(|(_, written)| *written);
+        let write = written.is_none_or(|at| now.saturating_sub(at) >= 86_400);
+        let written = written.unwrap_or(now);
         if self.known.len() >= KNOWN_CLIENTS && !self.known.contains_key(&client) {
             self.known
                 .retain(|_, (at, _)| now.saturating_sub(*at) < SPRAY_EXEMPT_SECS);

@@ -191,13 +191,12 @@ async fn shared_auth_state_postgres_contract() {
         .execute(&app)
         .await
         .unwrap();
-    let known: Vec<String> = sqlx::query_scalar(
-        "SELECT * FROM rmail.login_known_ips_recent($1::inet[], 30)",
-    )
-    .bind(vec!["198.51.100.30".to_owned(), "198.51.100.31".to_owned()])
-    .fetch_all(&app)
-    .await
-    .unwrap();
+    let known: Vec<String> =
+        sqlx::query_scalar("SELECT * FROM rmail.login_known_ips_recent($1::inet[], 30)")
+            .bind(vec!["198.51.100.30".to_owned(), "198.51.100.31".to_owned()])
+            .fetch_all(&app)
+            .await
+            .unwrap();
     assert_eq!(known, ["198.51.100.30"]);
     assert!(
         sqlx::query("SELECT * FROM rmail.login_known_ips")

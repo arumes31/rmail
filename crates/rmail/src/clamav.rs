@@ -394,7 +394,10 @@ fn cacheable_attachments(message: &[u8]) -> Option<Vec<Attachment>> {
             return;
         };
         let offset = (body.as_ptr() as usize).wrapping_sub(start);
-        if offset.checked_add(body.len()).is_none_or(|end| end > message.len()) {
+        if offset
+            .checked_add(body.len())
+            .is_none_or(|end| end > message.len())
+        {
             doubt = true;
             return;
         }
@@ -799,22 +802,27 @@ mod tests {
         let attachment = pdf(b"report");
         let first = with_attachment("hello", &base64_lines(&attachment));
         // Miss: the whole message as before, then the attachment on its own.
-        assert_eq!(client.scan_message_at(&first, 1_000).await, ScanResult::Clean);
+        assert_eq!(
+            client.scan_message_at(&first, 1_000).await,
+            ScanResult::Clean
+        );
         filled(&client, 1).await;
         assert_eq!(scanned.lock().unwrap()[0], first);
         assert_eq!(scanned.lock().unwrap()[1], attachment);
         // Hit: another message with the same file scans only the rest.
         let second = with_attachment("other text with EICAR", &base64_lines(&attachment));
         let verdict = client.scan_message_at(&second, 2_000).await;
-        assert_eq!(verdict, ScanResult::Infected("Eicar-Test".into()), "the text is still scanned");
+        assert_eq!(
+            verdict,
+            ScanResult::Infected("Eicar-Test".into()),
+            "the text is still scanned"
+        );
         let reduced = scanned.lock().unwrap().last().unwrap().clone();
         assert!(reduced.len() < 1_000, "{}", reduced.len());
         assert!(String::from_utf8_lossy(&reduced).contains("Content-Disposition: attachment"));
         // After 24 hours the entry has expired: the whole message again.
         let count = scanned.lock().unwrap().len();
-        client
-            .scan_message_at(&first, 1_000 + CACHE_TTL_SECS)
-            .await;
+        client.scan_message_at(&first, 1_000 + CACHE_TTL_SECS).await;
         assert_eq!(scanned.lock().unwrap()[count], first);
     }
 
@@ -884,7 +892,8 @@ mod tests {
         let message = with_attachment("hi", &big);
         let found = cacheable_attachments(&message).unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(&message[found[0].range.clone()], big.as_bytes());
+        // The raw body, without the line break that belongs to the boundary.
+        assert_eq!(&message[found[0].range.clone()], big.trim_end().as_bytes());
         // The reduced message keeps every header and the text part.
         let reduced = without(&message, &found);
         assert!(reduced.starts_with(b"Subject: s\r\n"));
