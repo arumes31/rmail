@@ -146,10 +146,49 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
 - **Files**: with `BACKUP_INTERVAL_HOURS` (compose default 24) rmail backs up
   mail, DKIM keys, DAV, Sieve, TLS files and quarantine into
   `backups/files/rmail-<time>` whenever the newest backup is that old, keeping
-  `BACKUP_KEEP` (default 7). Every backup is a full copy (up to 1,000,000
-  files and 500 GiB), so size the disk for `BACKUP_KEEP` copies of the mail
-  store or lower `BACKUP_KEEP`. Each good run touches `backups/files/.last-ok`;
-  the rmail healthcheck fails when it is older than the interval plus 2 hours.
+  `BACKUP_KEEP` (default 7), up to 1,000,000 files and 500 GiB each.
+  Backups are incremental and content-addressed (format `rmail-backup 2`):
+  file contents live once in the shared store `backups/files/objects/<aa>/<sha256>`
+  and each `rmail-<time>/` holds only a manifest naming them, so every backup
+  still restores on its own (given `objects/`). A file whose device, inode, size and
+  mtime match the previous backup is not read again; mail is written once and
+  only renamed, so nothing is missed (a file rewritten in place with its old
+  size and mtime kept would be). Disk use is about one copy of the mail store
+  plus the mail received and deleted within the kept backups, and each
+  manifest (about 300 bytes per file, ~60 MB for 200,000 files). After a good
+  backup and pruning, objects no complete manifest references are deleted
+  (every directory next to `objects/` holding a manifest counts, whatever
+  its name; backup names may not start with a dot); an interrupted run
+  leaves no manifest, and an unreadable manifest stops the collection.
+  Backups, collection and mailbox restores take `objects/.lock`, also across
+  processes (`rmail backup create`). Older full-copy backups (`rmail-backup 1`, own `objects/`) are
+  still restored, verified and pruned, and age out with `BACKUP_KEEP`; the
+  first incremental backup after the upgrade stores everything once more.
+  Do not copy the backup directory file by file while a backup runs
+  (`objects/.lock` is held then). Each good run touches `backups/files/.last-ok`;
+  when it is older than the interval plus 2 hours (or there has been none for
+  that long since rmail started) rmail reports **degraded**
+  and mails the admins (a critical alert), but the container stays healthy.
+  Once a week (and with "Verify this backup" on the admin backup page or
+  `rmail backup verify <backup>`) rmail re-reads every object of the newest
+  backup and checks its SHA-256; the result is in `backups/files/.last-verify`
+  and on the backup page, and a failure mails `LIMIT_NOTICE_ADMIN` (else
+  `OUTBOUND_POSTMASTER`) as a critical alert. The server also renames an
+  object whose contents no longer match its name to `<hash>.bad` (never on
+  a read error), so the next backup stores that file again; the collection
+  then deletes the `.bad` copy. The weekly check runs even
+  without `BACKUP_INTERVAL_HOURS` (backups then only on request).
+  **Restore into live mailboxes**: on the backup page pick a backup, then a
+  mailbox and folder; restore the whole mailbox, a folder, or messages picked
+  from the list (search From/To/Subject). Messages go back into their original
+  folders through a Maildir drop (`tmp/` then `new/` or `cur/` with their
+  flags); a message whose Maildir unique name or Message-ID is still in the
+  folder is skipped, so a restore can be repeated. Missing folders are
+  created and subscribed. `dovecot-uidlist`, keywords, mod-sequence and search
+  index files are never restored over live ones; restored messages get new
+  UIDs. Restores need a full admin, run one at a time with backups, and are in
+  the admin audit log (`backup.restore`). A mailbox whose home moved since the
+  backup is restored to its old path.
   Files are created under umask 077, so only uid 10001 (`RMAIL_UID`) and root
   can read them. These are not encrypted and the directory is
   writable by rmail, so a compromised host reaches them: copy `backups/` off
@@ -158,7 +197,28 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   Restore-test them regularly (`rmail backup restore`).
 - **Health**: the rmail container's healthcheck runs `rmail healthcheck` and
   `rmail healthcheck disk`, which fails below `MIN_FREE_BYTES` free on `/data`
-  (compose default 2 GiB) or below 1% free inodes.
+  (compose default 2 GiB) or below 1% free inodes. An rspamd or ClamAV
+  sidecar that does not answer is printed as degraded and does not fail it.
+- **Degraded**: rmail serves mail but needs an operator when the certificate
+  has expired or expires within 7 days, rspamd or ClamAV do not answer, or
+  the file backup is overdue. `/readyz` still answers 200 with
+  `"status":"degraded"` and `"degraded_reasons"` (`certificate_expired`,
+  `certificate_expiring`, `rspamd_down`, `clamav_down`, `backup_overdue`);
+  `/api/v1/monitoring/health` adds `degraded` and `degraded_reasons`, the
+  metrics `rmail_degraded`, and the admin dashboard shows a banner.
+- **Admin notices** (always on, independent of the alerting settings): give
+  each admin a notice address (admin center, Permissions > admin accounts >
+  Notice address, or `rmail admin notify <username> <address>|off`). From 7
+  days before the certificate expires, and every day while it is expired,
+  every enabled admin with an address gets one mail a day, and one more when
+  a renewed certificate is in place. Critical alerts (file backup overdue,
+  free space below `MIN_FREE_BYTES`) go to the same addresses, once when they
+  start and once when they clear. With no admin address they go to
+  `LIMIT_NOTICE_ADMIN`, else `OUTBOUND_POSTMASTER`, else
+  `postmaster@MAIL_HOSTNAME`. The state is kept in `/data/alert-state.json`,
+  so a restart does not send them again. The dashboard shows a red banner
+  "Alerts are not reaching anyone" when alerting sends nowhere and no admin
+  has a notice address, or when recent alert mails could not be queued.
 - **Push alerts**: set `HEARTBEAT_URL` to an external dead-man's switch (for
   example a healthchecks.io check); rmail pings it every `HEARTBEAT_INTERVAL`
   seconds (default 60) and the service alerts when the pings stop.
@@ -706,5 +766,41 @@ record is set at the provider of the server's IP, not in the domain's zone.
 | `rmail check-config` | Validate the configuration without network or file access |
 | `rmail healthcheck [target]` | Health check; targets include `http`, `database`, `smtp`, `imap`, `rspamd`, `clamav`, `redis`, `disk`, `quota` |
 | `rmail quota ...` | Show and set user and domain quotas |
-| `rmail backup create\|restore ...` | File backup and restore of the data directory |
+| `rmail backup create\|restore\|verify ...` | File backup, full restore into a new data directory, and verification of the data directory backups |
+| `rmail admin notify <username> <address>\|off` | Set or remove an admin's notice address |
 | `rmail --version` | Print the version |
+
+## Troubleshooting
+
+Fatal startup errors name the cause, the file or address, a fix and the
+section below.
+
+### Expired certificate
+
+rmail starts anyway with an expired certificate (log line `warning:
+certificate ... expired on ...`), serves it, reports degraded and mails the
+admins every day. Clients warn or refuse to connect until it is renewed. Renew
+the certificate where it is issued and put the new files in place (`/certs`);
+rmail reloads them within `TLS_RELOAD_INTERVAL` without a restart. A key
+that does not match, a broken chain or unreadable files still stop startup.
+
+### rmail does not start
+
+Read the last `rmail:` line of `docker compose logs rmail`: it names the
+setting or file and the fix. Configuration errors name the variable in
+`rmail.compose.env`; TLS errors name the certificate or key file (missing
+mount, wrong path, key that does not match, incomplete chain).
+
+### Port already in use
+
+`cannot open the ... listener on <address>: the port is already in use`:
+another process (often an old mail server or a second rmail) holds the port.
+Stop it, or change the matching bind setting (`SMTP_BIND`, `IMAP_BIND`,
+`HTTP_BIND`, ...).
+
+### Database unreachable
+
+`the database is unreachable`: check that the PostgreSQL container runs and
+that `DATABASE_URL` (host, password) is right. `the database schema does not
+match`: run the migrations (`docker compose run --rm migrate`) and start
+again.

@@ -596,6 +596,7 @@ function loadPrefs(token, attempt) {
       state.canned = prefs.canned || [];
       state.labelColors = prefs.label_colors || {};
       state.folderStyles = prefs.folder_styles || {};
+      state.folderPolicies = prefs.folder_policies || {};
       if (state.folders.length) renderFolders();
       if (state.messages.length) renderList();
       if (!state.address && prefs.address) state.address = prefs.address;

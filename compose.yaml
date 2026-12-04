@@ -194,15 +194,14 @@ services:
       # A directory mount, so a renewal that replaces the files is picked up.
       - "${RMAIL_CERTS:-./certs}:/certs:ro"
     secrets: [rmail-secret-key]
-    # Server ports, free space and inodes on /data (mail and queue), and with
-    # scheduled file backups a last good one at most interval + 2 h old.
+    # Server ports, free space and inodes on /data (mail and queue). An
+    # overdue file backup or a sidecar that is down does not make rmail
+    # unhealthy: it reports "degraded" (/readyz, admin center) and mails the
+    # admins instead.
     healthcheck:
       test:
         - CMD-SHELL
-        - >-
-          rmail healthcheck && rmail healthcheck disk &&
-          { [ -z "$$BACKUP_INTERVAL_HOURS" ] ||
-          find /backups/.last-ok -mmin -$$(( ($$BACKUP_INTERVAL_HOURS + 2) * 60 )) | grep -q .; }
+        - rmail healthcheck && rmail healthcheck disk
       interval: 30s
       timeout: 10s
       retries: 3

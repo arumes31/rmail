@@ -126,7 +126,18 @@
   download, one-click List-Unsubscribe (opened by the browser, never fetched by
   the server) and search hits highlighted in the plain-text view, pinned
   messages (listed first), coloured labels, folder colours and icons, and
-  collapsible subfolders whose unread mail counts on the parent. Pins and
+  collapsible subfolders whose unread mail counts on the parent. The folder
+  right-click menu also adds a folder to Favorites (listed at the top), moves
+  it up or down among its siblings, shows the unread or the total count, and
+  sets archive and retention policies: move mail to Archive after 1 or 5 years
+  (or a custom number of days), delete it after a week to 5 years (to Trash; in
+  Trash and Junk for good, counted from when the mail entered the folder),
+  "never delete", or "use the parent folder's
+  policy". The server applies policies hourly by arrival date (at most 10,000
+  messages per mailbox and run); they are stored with the webmail preferences
+  and follow a folder when it is renamed or deleted; an ID file
+  (`rmail-folder-id` in the folder's Maildir directory) ties each policy to its
+  folder, so a recreated folder of the same name gets none. Pins and
   labels are IMAP keywords, stored per folder in Dovecot's `dovecot-keywords`
   format (at most 26 per folder), so IMAP apps and migrated Dovecot mail share them.
   A message can become a To Do task (its note links back to the message) or
@@ -465,10 +476,26 @@
   The certificates page shows expiry, issuer, names and, with ACME, the last
   attempt, its result and the next check; "Renew now" is audited and refused
   within 10 minutes of the last request or attempt and during failure backoff.
+  An expired file certificate does not stop startup: rmail serves it, reports
+  degraded and mails the admins daily until a renewed one is reloaded (a key
+  mismatch, broken chain or unreadable file still does).
+- **Degraded health and admin notices**: `/readyz`, the monitoring API and
+  the dashboard report "degraded" with reasons (expired or soon expiring
+  certificate, rspamd/ClamAV down, file backup overdue) while the container
+  stays healthy. Each admin account can have a notice address; certificate
+  expiry mails (from 7 days ahead, once a day) and critical alerts (backup
+  overdue, free space below `MIN_FREE_BYTES`) go to all of them even with
+  alerting off, falling back to `LIMIT_NOTICE_ADMIN`, `OUTBOUND_POSTMASTER`
+  or `postmaster@`. A red dashboard banner says when alerts reach nobody.
+  Fatal startup errors name the file or address, the fix and a runbook
+  section in `doc/operations.md`.
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
   left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
-  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
+  (incremental, content-addressed file backups with a weekly SHA-256
+  verification and critical alert mail; mailboxes, folders or single messages
+  restored from the admin center back into their original folders, skipping
+  messages still there) and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
   required: without it rmail does not start, unless
   `RMAIL_ALLOW_PLAINTEXT_SECRETS=true` (labs and tests), which stores admin
   TOTP seeds and relay passwords as plaintext and logs a warning. Create one
