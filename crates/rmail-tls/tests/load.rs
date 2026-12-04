@@ -392,3 +392,29 @@ fn fifo_is_rejected_without_waiting_for_a_writer() {
         TlsError::NotRegularFile
     );
 }
+
+#[test]
+fn startup_loader_accepts_only_an_expired_validity_period() {
+    let now = OffsetDateTime::now_utc();
+    let expired = fixture_with_validity(now - Duration::days(30), now - Duration::days(1));
+    assert_eq!(error(&expired), TlsError::InvalidValidity);
+    let (_, outside) = rmail_tls::load_allow_expired(&expired.files).unwrap();
+    assert!(outside);
+    let (_, outside) = rmail_tls::load_allow_expired(&fixture().files).unwrap();
+    assert!(!outside);
+    // A key that does not belong to the certificate is still refused.
+    fs::write(&expired.files.key_file, &fixture().key).unwrap();
+    assert_eq!(
+        rmail_tls::load_allow_expired(&expired.files).err(),
+        Some(TlsError::InvalidKeyOrMismatch)
+    );
+    // So are a missing file and a file that is no certificate.
+    fs::remove_file(&expired.files.key_file).unwrap();
+    assert_eq!(
+        rmail_tls::load_allow_expired(&expired.files).err(),
+        Some(TlsError::FileRead)
+    );
+    fs::write(&expired.files.key_file, &expired.key).unwrap();
+    fs::write(&expired.files.cert_file, b"not a certificate").unwrap();
+    assert!(rmail_tls::load_allow_expired(&expired.files).is_err());
+}

@@ -165,7 +165,9 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   first incremental backup after the upgrade stores everything once more.
   Do not copy the backup directory file by file while a backup runs
   (`objects/.lock` is held then). Each good run touches `backups/files/.last-ok`;
-  the rmail healthcheck fails when it is older than the interval plus 2 hours.
+  when it is older than the interval plus 2 hours (or there has been none for
+  that long since rmail started) rmail reports **degraded**
+  and mails the admins (a critical alert), but the container stays healthy.
   Once a week (and with "Verify this backup" on the admin backup page or
   `rmail backup verify <backup>`) rmail re-reads every object of the newest
   backup and checks its SHA-256; the result is in `backups/files/.last-verify`
@@ -194,7 +196,28 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   Restore-test them regularly (`rmail backup restore`).
 - **Health**: the rmail container's healthcheck runs `rmail healthcheck` and
   `rmail healthcheck disk`, which fails below `MIN_FREE_BYTES` free on `/data`
-  (compose default 2 GiB) or below 1% free inodes.
+  (compose default 2 GiB) or below 1% free inodes. An rspamd or ClamAV
+  sidecar that does not answer is printed as degraded and does not fail it.
+- **Degraded**: rmail serves mail but needs an operator when the certificate
+  has expired or expires within 7 days, rspamd or ClamAV do not answer, or
+  the file backup is overdue. `/readyz` still answers 200 with
+  `"status":"degraded"` and `"degraded_reasons"` (`certificate_expired`,
+  `certificate_expiring`, `rspamd_down`, `clamav_down`, `backup_overdue`);
+  `/api/v1/monitoring/health` adds `degraded` and `degraded_reasons`, the
+  metrics `rmail_degraded`, and the admin dashboard shows a banner.
+- **Admin notices** (always on, independent of the alerting settings): give
+  each admin a notice address (admin center, Permissions > admin accounts >
+  Notice address, or `rmail admin notify <username> <address>|off`). From 7
+  days before the certificate expires, and every day while it is expired,
+  every enabled admin with an address gets one mail a day, and one more when
+  a renewed certificate is in place. Critical alerts (file backup overdue,
+  free space below `MIN_FREE_BYTES`) go to the same addresses, once when they
+  start and once when they clear. With no admin address they go to
+  `LIMIT_NOTICE_ADMIN`, else `OUTBOUND_POSTMASTER`, else
+  `postmaster@MAIL_HOSTNAME`. The state is kept in `/data/alert-state.json`,
+  so a restart does not send them again. The dashboard shows a red banner
+  "Alerts are not reaching anyone" when alerting sends nowhere and no admin
+  has a notice address, or when recent alert mails could not be queued.
 - **Push alerts**: set `HEARTBEAT_URL` to an external dead-man's switch (for
   example a healthchecks.io check); rmail pings it every `HEARTBEAT_INTERVAL`
   seconds (default 60) and the service alerts when the pings stop.
@@ -494,4 +517,40 @@ again once.
 | `rmail healthcheck [target]` | Health check; targets include `http`, `database`, `smtp`, `imap`, `rspamd`, `clamav`, `redis`, `disk`, `quota` |
 | `rmail quota ...` | Show and set user and domain quotas |
 | `rmail backup create\|restore\|verify ...` | File backup, full restore into a new data directory, and verification of the data directory backups |
+| `rmail admin notify <username> <address>\|off` | Set or remove an admin's notice address |
 | `rmail --version` | Print the version |
+
+## Troubleshooting
+
+Fatal startup errors name the cause, the file or address, a fix and the
+section below.
+
+### Expired certificate
+
+rmail starts anyway with an expired certificate (log line `warning:
+certificate ... expired on ...`), serves it, reports degraded and mails the
+admins every day. Clients warn or refuse to connect until it is renewed. Renew
+the certificate where it is issued and put the new files in place (`/certs`);
+rmail reloads them within `TLS_RELOAD_INTERVAL` without a restart. A key
+that does not match, a broken chain or unreadable files still stop startup.
+
+### rmail does not start
+
+Read the last `rmail:` line of `docker compose logs rmail`: it names the
+setting or file and the fix. Configuration errors name the variable in
+`rmail.compose.env`; TLS errors name the certificate or key file (missing
+mount, wrong path, key that does not match, incomplete chain).
+
+### Port already in use
+
+`cannot open the ... listener on <address>: the port is already in use`:
+another process (often an old mail server or a second rmail) holds the port.
+Stop it, or change the matching bind setting (`SMTP_BIND`, `IMAP_BIND`,
+`HTTP_BIND`, ...).
+
+### Database unreachable
+
+`the database is unreachable`: check that the PostgreSQL container runs and
+that `DATABASE_URL` (host, password) is right. `the database schema does not
+match`: run the migrations (`docker compose run --rm migrate`) and start
+again.

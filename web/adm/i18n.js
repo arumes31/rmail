@@ -882,6 +882,24 @@
     "Certificate replaced.": "Zertifikat ersetzt.",
     "Chain (optional)": "Kette (optional)",
     "Change role": "Rolle ändern",
+    // Notice addresses, alert delivery and degraded health
+    "Notice address": "Benachrichtigungsadresse",
+    "Notice address saved.": "Benachrichtigungsadresse gespeichert.",
+    "Notice address removed.": "Benachrichtigungsadresse entfernt.",
+    "Certificate expiry notices and critical alerts go to every admin's notice address, even with alerting off. Empty removes it.":
+      "Hinweise zum Ablauf des Zertifikats und kritische Warnungen gehen an die Benachrichtigungsadresse jedes Admins, auch wenn die Warnungen aus sind. Leer entfernt sie.",
+    "Alerts are not reaching anyone": "Warnungen erreichen niemanden",
+    "Recent alert mails could not be queued.": "Die letzten Warn-E-Mails konnten nicht in die Warteschlange gestellt werden.",
+    "Alerting is off or has no recipients, and no admin account has a notice address. Certificate notices and critical alerts go to {to} only.":
+      "Warnungen sind aus oder haben keine Empfänger, und kein Admin-Konto hat eine Benachrichtigungsadresse. Zertifikatshinweise und kritische Warnungen gehen nur an {to}.",
+    "Set a notice address": "Benachrichtigungsadresse festlegen",
+    Degraded: "Eingeschränkt",
+    "The TLS certificate has expired; clients warn or refuse to connect. Renew it.":
+      "Das TLS-Zertifikat ist abgelaufen; Clients warnen oder verweigern die Verbindung. Erneuern Sie es.",
+    "The TLS certificate expires within 7 days.": "Das TLS-Zertifikat läuft in weniger als 7 Tagen ab.",
+    "rspamd does not answer: mail is not spam-checked.": "rspamd antwortet nicht: E-Mails werden nicht auf Spam geprüft.",
+    "ClamAV does not answer: mail is not virus-scanned.": "ClamAV antwortet nicht: E-Mails werden nicht auf Viren geprüft.",
+    "The last good file backup is overdue.": "Die letzte erfolgreiche Dateisicherung ist überfällig.",
     "Choose at least one domain.": "Wählen Sie mindestens eine Domäne.",
     "ClamAV (viruses)": "ClamAV (Viren)",
     "Clear karma?": "Karma zurücksetzen?",

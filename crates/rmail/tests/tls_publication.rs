@@ -110,7 +110,7 @@ async fn publishes_initial_and_rotated_raw_tls_retains_on_rejection_and_preserve
         TlsSource::File(paths.clone()),
         POLL,
         initial,
-        published,
+        (published, Default::default()),
         async {
             let _ = stopping.await;
         },

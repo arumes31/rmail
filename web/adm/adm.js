@@ -645,10 +645,14 @@
   // ---- Pages ---------------------------------------------------------------
 
   async function loadDashboard(main) {
-    const [overview, thresholds] = await Promise.all([
+    const [overview, thresholds, alerts] = await Promise.all([
       api("/overview"),
       api("/status/thresholds").catch((error) => (error.notConfigured ? null : Promise.reject(error))),
+      // Domain admins cannot read the alerting state; the dashboard works without it.
+      api("/alerts").catch(() => null),
     ]);
+    if (alerts?.delivery && (!alerts.delivery.reaching || alerts.delivery.failing)) main.appendChild(alertsUnreachableBanner(alerts.delivery));
+    if (alerts?.health?.status === "degraded") main.appendChild(degradedBanner(alerts.health.reasons || []));
     if (overview.maintenance?.enabled) main.appendChild(maintenanceBanner(overview.maintenance.message));
     if (overview.dnsbl?.listed) {
       const banner = node("div", "adm-banner");
@@ -664,6 +668,41 @@
     if (thresholds) main.appendChild(thresholdPanel(thresholds));
     main.appendChild(topPanel());
     main.appendChild(livePanel());
+  }
+
+  function alertsUnreachableBanner(delivery) {
+    const banner = node("div", "adm-banner adm-banner--bad");
+    banner.setAttribute("role", "alert");
+    // A queue failure is the more urgent cause: name it first.
+    const why = [
+      delivery.failing ? t("Recent alert mails could not be queued.") : "",
+      delivery.reaching ? "" : t("Alerting is off or has no recipients, and no admin account has a notice address. Certificate notices and critical alerts go to {to} only.", { to: (delivery.recipients || []).join(", ") }),
+    ]
+      .filter(Boolean)
+      .join(" ");
+    banner.append(icon("Warning"), node("strong", "", t("Alerts are not reaching anyone")), node("span", "", why));
+    const fix = node("a", "", t("Set a notice address"));
+    fix.href = "#/permissions/adminroles";
+    banner.appendChild(fix);
+    return banner;
+  }
+
+  const DEGRADED_REASONS = {
+    certificate_expired: "The TLS certificate has expired; clients warn or refuse to connect. Renew it.",
+    certificate_expiring: "The TLS certificate expires within 7 days.",
+    rspamd_down: "rspamd does not answer: mail is not spam-checked.",
+    clamav_down: "ClamAV does not answer: mail is not virus-scanned.",
+    backup_overdue: "The last good file backup is overdue.",
+  };
+
+  function degradedBanner(reasons) {
+    const banner = node("div", "adm-banner");
+    banner.setAttribute("role", "status");
+    banner.append(icon("Warning"), node("strong", "", t("Degraded")), node("span", "", reasons.map((reason) => t(DEGRADED_REASONS[reason] || reason)).join(" ")));
+    const open = node("a", "", t("Details"));
+    open.href = "#/reporting/status";
+    banner.appendChild(open);
+    return banner;
   }
 
   function maintenanceBanner(message) {
@@ -4088,6 +4127,7 @@
             icon: "Org",
             run: need((row) => roleDialog(row, save)),
           },
+          { label: "Notice address", icon: "Mail", run: need((row) => notifyDialog(row, save)) },
           {
             label: "Enable / disable",
             icon: "Blocked",
@@ -4130,12 +4170,24 @@
         detailSection(pane, "account", [
           ["Role", row.role],
           ["Domains", (row.admin.domains || []).join(", ") || "all"],
+          ["Notice address", row.admin.notify_email || "none"],
           ["Created", row.created],
           ["Last sign-in", row.lastLogin],
         ]);
       }
     );
     main.appendChild(view.element);
+  }
+
+  function notifyDialog(row, save) {
+    const wrapper = node("div", "adm-form adm-form--dialog");
+    const address = field(wrapper, "Notice address", input("email", row.admin.notify_email || ""), "Certificate expiry notices and critical alerts go to every admin's notice address, even with alerting off. Empty removes it.");
+    showDialog({
+      title: `Notice address for ${row.id}`,
+      body: wrapper,
+      confirmLabel: "Save",
+      onConfirm: () => save({ username: row.id, notify_email: address.value.trim() }, address.value.trim() ? "Notice address saved." : "Notice address removed."),
+    });
   }
 
   function adminDialog(row, save) {
