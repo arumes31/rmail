@@ -628,23 +628,16 @@ pub(super) async fn one_click_unsubscribe(
     };
     // The signature is checked again here, with the key in DNS: the reader
     // only looked at its tags.
-    let resolver = std::env::var("OUTBOUND_DNS_SERVER")
+    let resolver = crate::dns::outbound_resolver(|key| std::env::var(key).ok())
         .ok()
-        .and_then(|value| crate::queue_service::parse_dns_server(&value))
-        .and_then(|server| {
-            crate::dns::UdpTcpResolver::new(crate::dns::ResolverConfig {
-                server,
-                ..Default::default()
-            })
-            .ok()
-        });
+        .flatten();
     let Some(resolver) = resolver else {
         return reply(
             StatusCode::BAD_REQUEST,
             "one-click unsubscribe needs OUTBOUND_DNS_SERVER; use the unsubscribe page instead",
         );
     };
-    let Some(url) = verified_one_click(&raw, &authserv, &resolver).await else {
+    let Some(url) = verified_one_click(&raw, &authserv, &*resolver).await else {
         return reply(
             StatusCode::BAD_REQUEST,
             "this message has no verified one-click unsubscribe",
