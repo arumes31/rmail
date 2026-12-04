@@ -366,9 +366,7 @@ fn backups(dir: Option<&Path>) -> Finding {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|h| (1..=720).contains(h))
         .unwrap_or(24);
-    let verify = std::fs::read_to_string(dir.join(".last-verify"))
-        .ok()
-        .map(|text| text.chars().take(200).collect::<String>());
+    let verify = std::fs::read_to_string(dir.join(".last-verify")).ok();
     backup_finding(
         crate::backup_web::newest_backup_age(dir),
         Duration::from_secs(interval * 3_600),
@@ -397,15 +395,23 @@ fn backup_finding(newest: Option<Duration>, interval: Duration, verify: Option<&
             .unwrap_or("")
             .trim();
         let lower = line.to_ascii_lowercase();
-        let verdict = if ["fail", "error", "corrupt", "mismatch"]
-            .iter()
-            .any(|w| lower.contains(w))
+        // rmail's own stamp is JSON whose "ok" decides ("failed":0 must not read as a failure).
+        let json_ok = serde_json::from_str::<serde_json::Value>(text.trim())
+            .ok()
+            .and_then(|v| v.get("ok").and_then(serde_json::Value::as_bool));
+        let line: String = line.chars().take(200).collect();
+        let verdict = if json_ok == Some(false)
+            || json_ok.is_none()
+                && ["fail", "error", "corrupt", "mismatch"]
+                    .iter()
+                    .any(|w| lower.contains(w))
         {
             status = "fail";
             "failed"
-        } else if ["ok", "pass", "success", "verified"]
-            .iter()
-            .any(|w| lower.contains(w))
+        } else if json_ok == Some(true)
+            || ["ok", "pass", "success", "verified"]
+                .iter()
+                .any(|w| lower.contains(w))
         {
             "passed"
         } else {
@@ -677,6 +683,10 @@ mod tests {
             "fail"
         );
         assert_eq!(f(Some(day / 2), Some("1733000000")), "warn");
+        let stamp = r#"{"at":1796398609,"backup":"rmail-20261203-185010","failed":0,"ok":true}"#;
+        assert_eq!(f(Some(day / 2), Some(stamp)), "ok");
+        let bad = r#"{"at":1796398609,"backup":"rmail-20261203-185010","failed":2,"ok":false}"#;
+        assert_eq!(f(Some(day / 2), Some(bad)), "fail");
         let detail = backup_finding(Some(day / 2), day, Some("passed")).detail;
         assert!(detail.contains("last verification passed"), "{detail}");
     }
