@@ -47,6 +47,8 @@ impl std::error::Error for SecretError {}
 
 pub struct SecretBox {
     key: LessSafeKey,
+    /// Root of the MAC keys of [`mac_key`], kept apart from the cipher key.
+    mac: ring::hmac::Key,
 }
 
 impl SecretBox {
@@ -54,6 +56,7 @@ impl SecretBox {
         let key = UnboundKey::new(&AES_256_GCM, bytes).map_err(|_| SecretError::Invalid)?;
         Ok(Self {
             key: LessSafeKey::new(key),
+            mac: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes),
         })
     }
 
@@ -156,6 +159,20 @@ pub fn seal(context: &str, plain: &str) -> Result<String, SecretError> {
         Some(key) => key.seal(context, plain),
         None => Ok(plain.to_owned()),
     }
+}
+
+impl SecretBox {
+    /// An HMAC-SHA256 key for `context` (HMAC of the root key over the
+    /// context): every purpose gets its own key, none is the cipher key.
+    pub fn mac_key(&self, context: &str) -> ring::hmac::Key {
+        let derived = ring::hmac::sign(&self.mac, format!("rmail mac\0{context}").as_bytes());
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, derived.as_ref())
+    }
+}
+
+/// [`SecretBox::mac_key`] of the configured key; `Ok(None)` without one.
+pub fn mac_key(context: &str) -> Result<Option<ring::hmac::Key>, SecretError> {
+    Ok(global()?.map(|key| key.mac_key(context)))
 }
 
 /// Open a stored value (sealed or legacy plaintext).

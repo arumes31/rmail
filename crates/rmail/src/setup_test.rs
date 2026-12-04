@@ -43,6 +43,7 @@ use serde_json::json;
 use crate::admin_auth::AdminAuthorizer;
 use crate::dns::RecordType;
 use crate::dns_health::{DnsHealthState, Live};
+use crate::message_trace::message_outcome;
 
 const SENDS_PER_HOUR: u32 = 5;
 const PROBE_TTL: Duration = Duration::from_secs(300);
@@ -425,39 +426,6 @@ pub fn valid_recipient(value: &str) -> Option<String> {
     let domain = domain.to_ascii_lowercase();
     (!local.is_empty() && !local.contains('@') && crate::smtp_checks::valid_hostname(&domain))
         .then(|| format!("{local}@{domain}"))
-}
-
-/// Delivery state of the test message from its trace events (oldest first):
-/// the last event decides, a delivery event's detail is `status (via host)`.
-pub fn message_outcome(events: &[(String, String, String)]) -> serde_json::Value {
-    let last = events.last();
-    let state = match last.map(|(_, event, _)| event.as_str()) {
-        None => "pending",
-        Some("sent") => "queued",
-        Some("deferred") => "deferred",
-        Some("delivered") => "delivered",
-        Some("bounced" | "rejected") => "failed",
-        Some(_) => "queued",
-    };
-    let detail = last
-        .map(|(_, _, detail)| detail.as_str())
-        .unwrap_or_default();
-    let (response, host) = match detail
-        .strip_suffix(')')
-        .and_then(|d| d.rsplit_once(" (via "))
-    {
-        Some((response, host)) => (response, Some(host)),
-        None => (detail, None),
-    };
-    json!({
-        "state": state,
-        "done": matches!(state, "delivered" | "failed"),
-        "host": host,
-        "response": response,
-        // The queue does not record whether a delivery used TLS.
-        "tls": null,
-        "events": events.iter().map(|(at, event, detail)| json!({ "at": at, "event": event, "detail": detail })).collect::<Vec<_>>(),
-    })
 }
 
 fn message_id(id: &str, hostname: &str) -> String {

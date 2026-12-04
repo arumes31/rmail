@@ -17,6 +17,30 @@
   marked `unscanned` right away. The classifier judges the HTML part when
   there is one (what mail clients show), and it sees rmail's own
   SPF/DKIM/DMARC results.
+  Clean ClamAV verdicts are cached by the SHA-256 of the exact message
+  bytes for 24 hours (at most 10,000 in memory; infected mail and errors
+  never; all forgotten when the ClamAV signature version changes), so one
+  message to many recipients or a resend is scanned once. Attachments are
+  not cached on their own: ClamAV has mail-context signatures, so a clean
+  verdict for a file alone does not clear the message it travels in.
+  Quarantine digests give each item the spam filter held (marked
+  `X-Rmail-Hold: spam` at hold time) a one-click release link
+  (valid 7 days, signed with a key derived from `RMAIL_SECRET_KEY_FILE`). It
+  opens a confirm page (opening it changes nothing); its button releases
+  that one message to that recipient, trains it as ham, and works once.
+  Phishing verdicts, mail-rule (admin policy) holds, imported entries and
+  entries held before this marker existed get no link and the endpoint
+  refuses them; mail-rule holds show as reason `policy`.
+- **Login protection**: failed logins count per client and account
+  (throttle) and per address (IMAP/ManageSieve bans). Password spraying is
+  detected over IMAP, SMTP AUTH, webmail, ManageSieve, DAV and ActiveSync:
+  one real client address (behind the web proxy: the forwarded address)
+  failing for 5 or more different accounts within 10 minutes, or 20 or more
+  accounts failing from 5 or more addresses within 10 minutes, blocks those
+  addresses from every mail login for 24 hours and mails the admins (notice addresses and the limit-notice
+  admin; at most one mail an hour, listing every detection). Addresses with
+  a successful login in the last 30 days are never blocked (shared NAT,
+  families); bans show and can be lifted on the sign-in log page.
 - **Delivery**: durable PostgreSQL-backed queue, outbound MX planning, DSN
   bounces, aliases, forwards, catch-all and redirect-only addresses, Sieve
   filters.
@@ -517,7 +541,13 @@
   section in `doc/operations.md`.
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
-  left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
+  left out with `MESSAGE_TRACE_SUBJECTS=false`; refusals at RCPT and
+  greylisting are traced with the client address, at most 20 per client and
+  minute plus one "N more suppressed" row; a "why" column explains each
+  refusal in plain English; filters by sender, recipient, Message-ID, client
+  IP and time; a row opens a timeline of every event of that message, done
+  only once every recipient was delivered, bounced or refused, else
+  `partial`), login audit, backup/restore
   (incremental, content-addressed file backups with a weekly SHA-256
   verification and critical alert mail; mailboxes, folders or single messages
   restored from the admin center back into their original folders, skipping
