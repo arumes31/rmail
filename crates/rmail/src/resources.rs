@@ -24,6 +24,9 @@
 
 use std::path::Path;
 
+/// The decline comment for a series the conflict check cannot expand.
+const UNSUPPORTED: &str = "Recurrence rule not supported by automatic booking; please book single occurrences or contact the resource manager";
+
 /// How far ahead a REQUEST is checked for conflicts.
 pub const HORIZON_DAYS: i64 = 366;
 
@@ -128,6 +131,16 @@ fn request(
         return None;
     }
     let uid = crate::itip::event_value(&crate::itip::unfold(ics), "UID")?;
+    // Never checked against only part of its instances: no double booking.
+    if crate::freebusy::unsupported_recurrence(ics) {
+        let _guard = BOOKINGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path =
+            crate::itip::invite_path(dav_root, resource, ics, &[resource.to_owned()]).ok()?;
+        crate::itip::file_invite(&path, ics, resource, "DECLINED").ok()?;
+        return Some(("DECLINED", Some(UNSUPPORTED.to_owned())));
+    }
     let from = jiff::Timestamp::from_second(i64::try_from(now).ok()?).ok()?;
     // From the later of now and the event's start, so a far-off one is checked too.
     let anchor = crate::freebusy::first_start(ics).map_or(from, |start| start.max(from));
@@ -406,6 +419,62 @@ ATTENDEE:mailto:bob@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         );
         assert!(book(root, "bob@x.test", &hijack).is_empty());
         assert!(stored(root)[0].contains("ORGANIZER:mailto:team@x.test"));
+    }
+
+    #[test]
+    fn unsupported_recurrence_is_never_booked_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let monthly = invite(
+            "u1",
+            "ann@x.test",
+            "20261102T090000Z",
+            "20261102T100000Z",
+            0,
+            "REQUEST",
+            "RRULE:FREQ=MONTHLY;BYDAY=1MO
+",
+        );
+        let reply = reply_text(&book(root, "ann@x.test", &monthly)[0]);
+        assert!(reply.contains("PARTSTAT=DECLINED"), "{reply}");
+        assert!(
+            reply.contains("COMMENT:Recurrence rule not supported by automatic booking"),
+            "{reply}"
+        );
+        assert!(stored(root).is_empty());
+        // A booking already there with RDATE blocks everything after its start.
+        let cal = root.join("room@x.test/calendars/default");
+        std::fs::create_dir_all(&cal).unwrap();
+        std::fs::write(
+            cal.join("old.ics"),
+            "BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:old
+DTSTART:20261102T090000Z
+DTEND:20261102T100000Z
+RDATE:20261215T090000Z
+ORGANIZER:mailto:bob@x.test
+END:VEVENT
+END:VCALENDAR
+",
+        )
+        .unwrap();
+        let later = request_mail(
+            "u2",
+            "ann@x.test",
+            "20261210T090000Z",
+            "20261210T100000Z",
+            0,
+        );
+        assert!(reply_text(&book(root, "ann@x.test", &later)[0]).contains("PARTSTAT=DECLINED"));
+        let before = request_mail(
+            "u3",
+            "ann@x.test",
+            "20261101T090000Z",
+            "20261101T100000Z",
+            0,
+        );
+        assert!(reply_text(&book(root, "ann@x.test", &before)[0]).contains("PARTSTAT=ACCEPTED"));
     }
 
     #[test]

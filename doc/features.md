@@ -449,7 +449,10 @@
   resources) are busy, as time ranges with BUSY or BUSY-TENTATIVE only, never
   titles or details. Transparent and cancelled events do not count; recurring
   events are expanded within the asked range (the rules the web calendar
-  expands; others count at their first occurrence). Mailboxes of other domains
+  expands; a series using other rule parts, such as BYMONTHDAY, BYSETPOS,
+  monthly or yearly BYDAY or RDATE, counts as busy from its first instance to
+  the end of the asked range, so it may over-report but never misses one).
+  Mailboxes of other domains
   on the same server show their free/busy only when their owner ticked "Share
   my free/busy with users of other domains on this server" in the web
   calendar settings (off by default). Everything else (no such address, an
@@ -476,7 +479,12 @@
   same domain books, decided by the submission login, never by a header:
   invitations from other domains or from outside, and any delivered mail,
   are just filed in the resource's mailbox and change nothing. Anyone in the
-  domain can book. A REQUEST for single instances only is left as mail.
+  domain can book. A REQUEST for single instances only is left as mail. A
+  series with recurrence the check cannot expand (see free/busy) is declined
+  ("Recurrence rule not supported by automatic booking; please book single
+  occurrences or contact the resource manager"), and such a series already in
+  the resource calendar blocks every slot from its first instance on, so a
+  resource is never double-booked.
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
   The certificates page shows expiry, issuer, names and, with ACME, the last

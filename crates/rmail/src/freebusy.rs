@@ -11,11 +11,11 @@
 //!   BUSY-TENTATIVE. Recurring events are expanded within the range as the
 //!   web calendar expands them ([`crate::pim::expand`]).
 //!
-//! shortcut: a recurrence rule [`crate::pim::expand`] does not support
-//! (BYMONTHDAY, BYSETPOS, monthly BYDAY, ...) and RDATE count only at the
-//! first occurrence, so free/busy under-reports such series and a resource
-//! could be booked over one of their later instances; extend `expand` if
-//! clients write them.
+//! A series [`crate::pim::expand`] cannot expand (BYMONTHDAY, BYSETPOS,
+//! monthly or yearly BYDAY, RDATE, any other rule part) counts as BUSY from
+//! its first instance to the end of the asked range: free/busy over-reports
+//! such series rather than miss an instance, so a resource is never booked
+//! over one ([`unsupported_recurrence`] lets bookings refuse them).
 
 use std::path::Path;
 
@@ -137,6 +137,21 @@ pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&s
         let rule = event
             .get("RRULE")
             .filter(|_| event.get("RECURRENCE-ID").is_none());
+        let tentative = value("STATUS").as_deref() == Some("TENTATIVE");
+        let master = event.get("RECURRENCE-ID").is_none();
+        if master
+            && (event.get("RDATE").is_some() || rule.is_some_and(|(_, _, r)| !rule_supported(r)))
+        {
+            // Conservative: busy from the first instance on.
+            if let Some(s) = instant(start).filter(|s| *s < to) {
+                out.push(Busy {
+                    start: s.max(from),
+                    end: to,
+                    tentative,
+                });
+            }
+            continue;
+        }
         let starts = match rule {
             Some((_, _, rule)) => {
                 let mut excluded = overrides.clone();
@@ -150,7 +165,6 @@ pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&s
             }
             None => vec![start],
         };
-        let tentative = value("STATUS").as_deref() == Some("TENTATIVE");
         for at in starts {
             let (Some(s), Some(e)) = (instant(at), shift(at, length).and_then(instant)) else {
                 continue;
@@ -165,6 +179,24 @@ pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&s
         }
     }
     out
+}
+
+/// Whether [`crate::pim::expand`] can expand `rule`.
+fn rule_supported(rule: &str) -> bool {
+    let day = time::Date::from_calendar_date(2000, time::Month::January, 3).ok();
+    day.is_some_and(|d| crate::pim::expand(rule, (d, None), false, &[], None, Some(d)).is_some())
+}
+
+/// Whether a (not cancelled) series in `text` uses recurrence that
+/// [`crate::pim::expand`] cannot expand (see the module notes).
+pub fn unsupported_recurrence(text: &str) -> bool {
+    crate::pim::vevents(text).iter().any(|e| {
+        e.get("RECURRENCE-ID").is_none()
+            && e.get("STATUS")
+                .is_none_or(|(_, _, v)| !v.trim().eq_ignore_ascii_case("CANCELLED"))
+            && (e.get("RDATE").is_some()
+                || e.get("RRULE").is_some_and(|(_, _, r)| !rule_supported(r)))
+    })
 }
 
 /// The start of the series (or single event) in `text`, the first VEVENT
@@ -488,6 +520,59 @@ DTSTART;TZID=Europe/Vienna:20260713T090000\r\nDTEND;TZID=Europe/Vienna:20260713T
             periods(&winter),
             [("20260105T080000Z".into(), "20260105T090000Z".into(), false)]
         );
+    }
+
+    #[test]
+    fn unsupported_series_count_as_busy_from_their_start() {
+        let text = cal("BEGIN:VEVENT
+UID:m
+DTSTART:20261110T090000Z
+DTEND:20261110T100000Z
+RRULE:FREQ=MONTHLY;BYMONTHDAY=10,20
+END:VEVENT
+");
+        assert!(unsupported_recurrence(&text));
+        let busy = texts_busy(
+            [text.as_str()],
+            at("20261101T000000Z"),
+            at("20261201T000000Z"),
+            None,
+        );
+        assert_eq!(
+            periods(&busy),
+            [("20261110T090000Z".into(), "20261201T000000Z".into(), false)]
+        );
+        for supported in [
+            "RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4",
+            "RRULE:FREQ=DAILY;INTERVAL=2",
+        ] {
+            let text = cal(&format!(
+                "BEGIN:VEVENT
+UID:s
+DTSTART:20261110T090000Z
+DTEND:20261110T100000Z
+{supported}
+END:VEVENT
+"
+            ));
+            assert!(!unsupported_recurrence(&text), "{supported}");
+        }
+        for unsupported in [
+            "RDATE:20261201T090000Z",
+            "RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=3",
+            "RRULE:FREQ=MONTHLY;BYSETPOS=-1;BYDAY=FR",
+        ] {
+            let text = cal(&format!(
+                "BEGIN:VEVENT
+UID:s
+DTSTART:20261110T090000Z
+DTEND:20261110T100000Z
+{unsupported}
+END:VEVENT
+"
+            ));
+            assert!(unsupported_recurrence(&text), "{unsupported}");
+        }
     }
 
     #[test]
