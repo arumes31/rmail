@@ -94,8 +94,9 @@ impl BackupAlert {
             &self.hostname,
         );
         recipients.extend(self.to.clone());
-        recipients.sort();
-        recipients.dedup();
+        // One mail per mailbox: compare addresses case-insensitively.
+        recipients.sort_by_key(|address| address.to_ascii_lowercase());
+        recipients.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         recipients
     }
 
@@ -194,7 +195,9 @@ impl BackupWeb {
         let (subject, body) = (subject.to_owned(), body.to_owned());
         runtime.spawn(async move {
             let recipients = alert.recipients().await;
-            alert.send(&recipients, &subject, &body);
+            // Spool writes fsync: keep them off the async workers.
+            let _ =
+                tokio::task::spawn_blocking(move || alert.send(&recipients, &subject, &body)).await;
         });
     }
 }
@@ -867,6 +870,15 @@ mod tests {
             pool: None,
         };
         let recipients = alert.recipients().await;
+        let twice = BackupAlert {
+            to: Some("OPS@X.TEST".into()),
+            ..alert.clone()
+        };
+        let mut both = recipients.clone();
+        both.extend(twice.recipients().await);
+        both.sort_by_key(|a| a.to_ascii_lowercase());
+        both.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        assert_eq!(both.len(), recipients.len(), "case-insensitive");
         assert!(recipients.contains(&"ops@x.test".to_owned()));
         let mut sorted = recipients.clone();
         sorted.dedup();
