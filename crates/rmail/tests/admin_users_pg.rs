@@ -128,6 +128,70 @@ async fn admin_users_postgres_contract() {
         .unwrap_err();
     assert_eq!(code(error), "22023");
 
+    // Notice addresses (0056): the app writes through its function, the CLI
+    // (owner) directly; both keep a hyphenated local part and refuse junk.
+    let set: bool = sqlx::query_scalar("SELECT rmail.admin_users_set_notify_email($1,$2)")
+        .bind(ADMIN)
+        .bind("first-last@example.test")
+        .fetch_one(&mut app)
+        .await
+        .expect("app sets a notice address");
+    assert!(set);
+    let listed: Vec<String> = sqlx::query_scalar("SELECT rmail.admin_notify_addresses()")
+        .fetch_all(&mut app)
+        .await
+        .unwrap();
+    assert_eq!(listed, ["first-last@example.test"]);
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT username, notify_email FROM rmail.admin_notify_list()")
+            .fetch_all(&mut app)
+            .await
+            .unwrap();
+    assert!(rows.contains(&(ADMIN.to_owned(), Some("first-last@example.test".to_owned()))));
+    for bad in [
+        "a b@example.test",
+        "x@y@example.test",
+        "a@example.test
+Bcc: c@x.test",
+    ] {
+        let error = sqlx::query("SELECT rmail.admin_users_set_notify_email($1,$2)")
+            .bind(ADMIN)
+            .bind(bad)
+            .execute(&mut app)
+            .await
+            .unwrap_err();
+        assert_eq!(code(error), "22023", "{bad:?}");
+        let error = sqlx::query("UPDATE rmail.admin_users SET notify_email=$2 WHERE username=$1")
+            .bind(ADMIN)
+            .bind(bad)
+            .execute(&mut owner)
+            .await
+            .unwrap_err();
+        assert_eq!(code(error), "23514", "{bad:?}");
+    }
+    sqlx::query("UPDATE rmail.admin_users SET notify_email=NULLIF($2,'') WHERE username=$1")
+        .bind(ADMIN)
+        .bind("ops-team@example.test")
+        .execute(&mut owner)
+        .await
+        .expect("CLI path keeps a hyphenated address");
+    let error = sqlx::query("SELECT rmail.admin_notify_addresses()")
+        .execute(&mut dovecot)
+        .await
+        .unwrap_err();
+    assert_eq!(code(error), "42501");
+    let cleared: bool = sqlx::query_scalar("SELECT rmail.admin_users_set_notify_email($1,'')")
+        .bind(ADMIN)
+        .fetch_one(&mut app)
+        .await
+        .unwrap();
+    assert!(cleared);
+    let listed: Vec<String> = sqlx::query_scalar("SELECT rmail.admin_notify_addresses()")
+        .fetch_all(&mut app)
+        .await
+        .unwrap();
+    assert!(listed.is_empty());
+
     // CHECK keeps mailbox-style and non-normalized names out of the table.
     for username in ["admin@example.test", "Admin", "", "a b"] {
         let error =
