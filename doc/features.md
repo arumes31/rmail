@@ -464,7 +464,10 @@
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
   left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
-  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
+  (incremental, content-addressed file backups with a weekly SHA-256
+  verification and critical alert mail; mailboxes, folders or single messages
+  restored from the admin center back into their original folders, skipping
+  messages still there) and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
   required: without it rmail does not start, unless
   `RMAIL_ALLOW_PLAINTEXT_SECRETS=true` (labs and tests), which stores admin
   TOTP seeds and relay passwords as plaintext and logs a warning. Create one
