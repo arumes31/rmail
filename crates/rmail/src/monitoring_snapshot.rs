@@ -108,7 +108,8 @@ pub fn queue_section(
     policy
         .validate()
         .map_err(|_| SnapshotError::Queue(QueueError::InvalidPolicy))?;
-    let listing = spool.list(limits.max_jobs)?;
+    // Heads only: the counts never need a message payload.
+    let listing = spool.list_heads(limits.max_jobs, |_| true)?;
     let mut section = QueueSection {
         messages: listing.jobs.len(),
         truncated: listing.truncated,

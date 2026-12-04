@@ -555,6 +555,12 @@ async fn show(State(state): State<Arc<DoctorState>>, headers: HeaderMap) -> Resp
     Json(json!({ "failed": failed(&checks), "checks": checks })).into_response()
 }
 
+/// The configuration finding: the core settings, then the DNS/MTA-STS ones
+/// (`OUTBOUND_DNS_SERVER`, `MTA_STS_MODE`) the server would refuse at start.
+fn configuration(core: Result<(), String>, dns: Option<&str>) -> Result<(), String> {
+    core.and_then(|()| dns.map_or(Ok(()), |why| Err(why.to_owned())))
+}
+
 /// `rmail doctor`: the checks against the environment of this container.
 pub async fn cli() -> Result<bool, String> {
     let env = |key: &str| std::env::var(key).ok();
@@ -574,24 +580,28 @@ pub async fn cli() -> Result<bool, String> {
     let hostname = config
         .as_ref()
         .map_or_else(|_| "localhost".to_owned(), |c| c.mail_hostname.clone());
+    let tls_files = config.as_ref().ok().and_then(|c| c.tls.clone());
     let authorizer: Arc<dyn AdminAuthorizer + Send + Sync> =
         Arc::new(crate::admin_auth::AnyAuthorizer::new(Vec::new()));
-    let dns = match DnsHealthState::from_lookup(env, hostname, authorizer) {
+    let dns = DnsHealthState::from_lookup(env, hostname, authorizer);
+    let config = configuration(
+        config.as_ref().map(|_| ()).map_err(ToString::to_string),
+        dns.as_ref().err().copied(),
+    );
+    let dns = match dns {
         Ok(dns) => {
             let dns = dns.with_dnsbl(pool.clone());
             if let Some(monitor) = dns.dnsbl() {
+                monitor.load_settings().await;
                 monitor.check().await;
             }
             Some(Arc::new(dns))
         }
-        Err(why) => {
-            eprintln!("rmail doctor: {why}");
-            None
-        }
+        Err(_) => None,
     };
     let inputs = Inputs {
-        config: config.as_ref().map(|_| ()).map_err(ToString::to_string),
-        tls: config.as_ref().ok().and_then(|c| c.tls.clone()),
+        config,
+        tls: tls_files,
         pool,
         dns,
         // open, not create: never touch the live server's spool.
@@ -608,6 +618,40 @@ pub async fn cli() -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_invalid_dns_or_mta_sts_setting_fails_the_configuration() {
+        let authorizer: Arc<dyn AdminAuthorizer + Send + Sync> =
+            Arc::new(crate::admin_auth::AnyAuthorizer::new(Vec::new()));
+        let dns = DnsHealthState::from_lookup(
+            |k| (k == "MTA_STS_MODE").then(|| "strict".to_owned()),
+            "mail.example.test".into(),
+            authorizer,
+        );
+        let config = configuration(Ok(()), dns.as_ref().err().copied());
+        assert!(config.as_ref().unwrap_err().contains("MTA_STS_MODE"));
+        assert_eq!(configuration(Ok(()), None), Ok(()));
+        assert_eq!(
+            configuration(Err("core".into()), Some("dns")),
+            Err("core".into())
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let findings = run(&Inputs {
+            config,
+            pool: None,
+            dns: None,
+            tls: None,
+            data_dir: dir.path().to_owned(),
+            backup_dir: None,
+            queue: None,
+        })
+        .await;
+        assert_eq!(
+            (findings[0].check.as_str(), findings[0].status),
+            ("Configuration", "fail")
+        );
+        assert!(failed(&findings));
+    }
 
     #[test]
     fn database_schema_versions() {

@@ -1001,6 +1001,26 @@ body
     }
 
     #[tokio::test]
+    async fn ipv6_dns_servers_are_accepted_bare_and_with_a_port() {
+        for server in [
+            "2001:db8::53",
+            "[2001:db8::53]:5353",
+            "10.0.0.53, 2001:db8::53",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let values = BTreeMap::from([
+                ("OUTBOUND_QUEUE_ENABLED", "true"),
+                ("OUTBOUND_DNS_SERVER", server),
+                ("OUTBOUND_POOL", "off"),
+            ]);
+            let service = QueueService::from_lookup(root.path(), "mail.example.test", |key| {
+                values.get(key).map(|value| (*value).to_owned())
+            });
+            assert!(matches!(service, Ok(Some(_))), "{server}");
+        }
+    }
+
+    #[tokio::test]
     async fn environment_parsing_is_explicit_and_disabled_by_default() {
         let root = tempfile::tempdir().unwrap();
         let disabled =

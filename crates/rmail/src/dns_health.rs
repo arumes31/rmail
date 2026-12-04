@@ -501,18 +501,56 @@ pub struct Publish {
 /// lookup failed, timed out or there is no resolver.
 pub(crate) type Live = Result<Vec<String>, ()>;
 
-/// Whether two `k=v; ...` records carry the same tags (spacing and order aside).
-fn same_tags(left: &str, right: &str) -> bool {
-    let tags = |record: &str| {
-        let mut tags: Vec<String> = record
-            .split(';')
-            .map(|tag| tag.split_whitespace().collect::<String>())
-            .filter(|tag| !tag.is_empty())
-            .collect();
-        tags.sort();
-        tags
+/// The `k=v` tags of a TXT record in order; `None` when a tag is malformed.
+fn txt_tags(record: &str) -> Option<Vec<(String, String)>> {
+    record
+        .split(';')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(|tag| {
+            let (key, value) = tag.split_once('=')?;
+            let (key, value) = (key.trim(), value.trim());
+            (!key.is_empty() && !value.is_empty()).then(|| (key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+/// An `_mta-sts` record (RFC 8461 §3.1): `v=STSv1` first, then an `id` of
+/// 1-32 alphanumerics equal to the expected one.
+fn sts_record_matches(record: &str, expected: &str) -> bool {
+    let id = |record: &str| {
+        let tags = txt_tags(record)?;
+        tags.first().filter(|(k, v)| k == "v" && v == "STSv1")?;
+        tags.iter()
+            .find(|(k, _)| k == "id")
+            .map(|(_, v)| v.clone())
+            .filter(|v| (1..=32).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric()))
     };
-    tags(left) == tags(right)
+    id(record).is_some_and(|found| Some(found) == id(expected))
+}
+
+/// A TLS-RPT record (RFC 8460 §3): `v=TLSRPTv1` first and a `rua` of
+/// `mailto:` or `https:` addresses.
+fn valid_tlsrpt(record: &str) -> bool {
+    let Some(tags) = txt_tags(record) else {
+        return false;
+    };
+    tags.first()
+        .is_some_and(|(k, v)| k == "v" && v == "TLSRPTv1")
+        && tags
+            .iter()
+            .find(|(k, _)| k == "rua")
+            .is_some_and(|(_, rua)| {
+                rua.split(',').map(str::trim).all(|uri| {
+                    let lower = uri.to_ascii_lowercase();
+                    lower
+                        .strip_prefix("mailto:")
+                        .is_some_and(|address| address.contains('@') && !address.ends_with('@'))
+                        || lower
+                            .strip_prefix("https://")
+                            .is_some_and(|rest| !rest.is_empty())
+                })
+            })
 }
 
 fn publish(
@@ -963,16 +1001,14 @@ pub(crate) async fn evaluate_domain(state: &DnsHealthState, domain: &str) -> ser
     );
     let sts_ok = sts_txt
         .as_ref()
-        .is_ok_and(|records| records.iter().any(|r| same_tags(r, &sts_value)));
+        .is_ok_and(|records| records.iter().any(|r| sts_record_matches(r, &sts_value)));
     records.push(Publish {
         optional: true,
         ..publish("TXT", sts_name, sts_value, &sts_txt, sts_ok)
     });
-    let tlsrpt_ok = tlsrpt_txt.as_ref().is_ok_and(|records| {
-        records
-            .iter()
-            .any(|r| r.trim().to_ascii_lowercase().starts_with("v=tlsrptv1"))
-    });
+    let tlsrpt_ok = tlsrpt_txt
+        .as_ref()
+        .is_ok_and(|records| records.iter().any(|r| valid_tlsrpt(r)));
     records.push(Publish {
         optional: true,
         ..publish(
@@ -1335,6 +1371,34 @@ mod tests {
     }
 
     #[test]
+    fn mta_sts_and_tlsrpt_records_need_valid_syntax() {
+        let expected = "v=STSv1; id=abc123";
+        assert!(sts_record_matches("v=STSv1;id=abc123", expected));
+        assert!(sts_record_matches(" v=STSv1 ; id=abc123 ; ", expected));
+        // v= must come first; wrong id, bad id, missing or malformed tags do not match.
+        assert!(!sts_record_matches("id=abc123; v=STSv1", expected));
+        assert!(!sts_record_matches("v=STSv1; id=abc124", expected));
+        assert!(!sts_record_matches(
+            "v=STSv1; id=abc-123",
+            "v=STSv1; id=abc-123"
+        ));
+        assert!(!sts_record_matches("v=STSv1", expected));
+        assert!(!sts_record_matches("v=STSv1; id", expected));
+
+        assert!(valid_tlsrpt(
+            "v=TLSRPTv1; rua=mailto:postmaster@example.com"
+        ));
+        assert!(valid_tlsrpt(
+            "v=TLSRPTv1;rua=mailto:a@example.com,https://reports.example.com/tlsrpt"
+        ));
+        assert!(!valid_tlsrpt("rua=mailto:a@example.com; v=TLSRPTv1"));
+        assert!(!valid_tlsrpt("v=TLSRPTv1"));
+        assert!(!valid_tlsrpt("v=TLSRPTv1; rua=ftp://example.com"));
+        assert!(!valid_tlsrpt("v=TLSRPTv1; rua=mailto:"));
+        assert!(!valid_tlsrpt("v=TLSRPTv1; rua=http://example.com/x"));
+    }
+
+    #[test]
     fn score_and_grade() {
         let c = |name: &'static str, status| check(name, status, "", Vec::new());
         let all = |status| {
@@ -1425,7 +1489,7 @@ mod tests {
         dns.insert(
             "_mta-sts.example.com",
             RecordType::Txt,
-            vec![Record::Txt(format!("id={id};v=STSv1"))],
+            vec![Record::Txt(format!("v=STSv1;id={id}"))],
         )
         .unwrap();
         let app = wizard_state(Some(Arc::new(dns)));
@@ -1455,7 +1519,7 @@ mod tests {
             find("SRV", "_autodiscover._tcp.example.com")["status"],
             "unchecked"
         );
-        // MTA-STS id from the served policy; the tags may be in any order.
+        // MTA-STS id from the served policy; spacing around tags is free.
         let sts = find("TXT", "_mta-sts.example.com");
         assert_eq!(sts["value"], format!("v=STSv1; id={id}"));
         assert_eq!(

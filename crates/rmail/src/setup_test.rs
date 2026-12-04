@@ -884,20 +884,6 @@ async fn run(
                     }
                 },
             };
-            // It sends real mail: charged per admin, never released.
-            if state
-                .sends
-                .reserve(
-                    &format!("setup-test|{actor}"),
-                    crate::failure_throttle::now_ms(),
-                )
-                .is_err()
-            {
-                return error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too many test messages; try again later or leave the address empty",
-                );
-            }
             Some((from, to))
         }
     };
@@ -913,19 +899,24 @@ async fn run(
                 "the inbound test needs a domain of this server",
             );
         }
-        if state
+    }
+    // Real mail, charged per admin and never released; only after every check
+    // passed, and both messages at once or neither.
+    let messages = u32::from(send.is_some()) + u32::from(request.inbound);
+    if messages > 0
+        && state
             .sends
-            .reserve(
+            .reserve_n(
                 &format!("setup-test|{actor}"),
+                messages,
                 crate::failure_throttle::now_ms(),
             )
             .is_err()
-        {
-            return error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many test messages; try again later",
-            );
-        }
+    {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many test messages; try again later or leave the address empty",
+        );
     }
     let (health, dkim, tls) = tokio::join!(
         crate::dns_health::evaluate_domain(&state.dns, &domain),
@@ -1380,6 +1371,14 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{to} {from:?}");
         }
+        // A valid outbound address with a refused inbound part (no domain list
+        // here) is refused as a whole and charges nothing either.
+        let (status, _) = post(
+            true,
+            json!({ "domain": "example.test", "send_to": "x@example.net", "inbound": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, body) = post(true, json!({ "domain": "Example.TEST." })).await;
         assert_eq!(status, StatusCode::OK);

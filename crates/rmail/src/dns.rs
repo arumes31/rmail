@@ -1307,6 +1307,18 @@ mod tests {
             outbound_servers("1.1.1.1:5353,10.0.0.2", true),
             Some(vec![s("1.1.1.1:5353"), s("10.0.0.2:53")])
         );
+        assert_eq!(
+            outbound_servers("2001:db8::53", false),
+            Some(vec![s("[2001:db8::53]:53")])
+        );
+        assert_eq!(
+            outbound_servers("[2001:db8::53]:5353, 2001:db8::54", true),
+            Some(vec![
+                s("[2001:db8::53]:5353"),
+                s("[2001:db8::54]:53"),
+                FALLBACK_SERVER
+            ])
+        );
         assert_eq!(outbound_servers("10.0.0.2,nope", true), None);
         assert_eq!(outbound_servers(" , ", true), None);
         assert_eq!(outbound_servers("10.0.0.2:0", true), None);
