@@ -123,6 +123,11 @@
   HIGHESTMODSEQ follow). An
   APPEND with 8-bit header bytes from a client that did not enable
   UTF8=ACCEPT is still accepted (so migrations of old mail keep working).
+  SEARCH BODY and TEXT look at the decoded text: text parts decoded from
+  base64/quoted-printable and their charset (TEXT also the RFC 2047-decoded
+  header fields), case-insensitive substrings as RFC 9051 defines them
+  ("port" finds "report"), within the same `max_search_bytes` read budget;
+  the webmail's word-start index is not used for IMAP.
 - **Webmail** at `/web/`: conversation view, inline images, forwarding with
   attachments, all attachments as one ZIP, folder subscriptions shared with
   IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard
@@ -130,8 +135,12 @@
   Ctrl/Shift+click, Ctrl+A) to move (also by drag and drop onto a folder),
   delete or flag them together, search in the current folder, all folders
   (without Trash and Junk) or all folders with Trash and Junk (operators
-  `from:` `to:` `subject:` `body:` `has:attachment` `is:unread`
-  `is:flagged` `before:`/`after:` and "phrases"; words match from their start,
+  `from:` `to:` `cc:` (To or Cc, like `to:`) `subject:` `body:`
+  `has:attachment` `is:unread` `is:flagged` `before:`/`after:`
+  `larger:`/`smaller:` (`200K`, `5M`, `1G`), `in:<folder>` (searches that
+  folder) and "phrases", listed by the `?` next to the search box, with
+  contact and recent-correspondent suggestions while typing `from:`, `to:`
+  or `cc:`; words match from their start,
   ignoring case and accents, so "muller" finds "Müller" and "invoic" finds
   "invoices" but "port" does not find "report"; an advanced search form, text
   attachments searched too (not PDFs), the text of large mail too (up to
@@ -146,9 +155,24 @@
   off, filtered, created from a message and run on the mail already in the
   Inbox, or a hand-written Sieve script), passkey sign-in, a list of the account's signed-in browser sessions (browser, IP, last use; sign out one or all others), a sender check
   badge from the MX's own Authentication-Results (with lookalike-sender
-  warnings), printing, PDF and image previews, message source and `.eml`
-  download, one-click List-Unsubscribe (opened by the browser, never fetched by
-  the server) and search hits highlighted in the plain-text view, pinned
+  warnings), printing, attachment previews (PDF and images; text, logs and
+  code by file name up to 2 MiB as plain text; CSV as a table of at most 500
+  rows; an attached `.eml` as its decoded headers and plain text, never its
+  HTML; MP3/OGG/WAV/MP4/WebM up to 50 MiB in `<audio>`/`<video>` from a
+  `blob:` URL; SVG and HTML are never previewed), message source and `.eml`
+  download, List-Unsubscribe (a `mailto:` link opens a prefilled message, an
+  `https:` link opens in the browser; RFC 8058 one-click when the message has
+  `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, our own
+  Authentication-Results say `dkim=pass` and `dmarc=pass` and a DKIM-Signature of the From
+  domain (or a parent domain) lists both List-Unsubscribe fields in `h=`:
+  after a confirmation the server POSTs `List-Unsubscribe=One-Click` itself,
+  https only, to public addresses only (checked again after DNS), no
+  redirects, no cookies, 10 s, only the status line read, 10 per account and
+  hour, then offers "Block sender" and "Move to Junk". Before the POST the
+  server verifies that covering signature itself with the key in DNS (via
+  `OUTBOUND_DNS_SERVER`; simple or relaxed canonicalization, no `l=`); a
+  DNS failure means no one-click for that request, and the reader falls
+  back to the unsubscribe page or mailto link) and search hits highlighted in the plain-text view, pinned
   messages (listed first), coloured labels, folder colours and icons, and
   collapsible subfolders whose unread mail counts on the parent. The folder
   right-click menu also adds a folder to Favorites (listed at the top), moves
@@ -169,7 +193,19 @@
   Junk; refused while a hand-written Sieve script is in use); a banner marks
   the first message from someone who is not a contact, not trusted and not
   in the newest 200 sent messages; invitations show overlapping events of
-  your own calendar. New mail arrives by push (`GET /api/v1/user/mail/events`,
+  your own calendar. Sending holds every message 10 s in the queue (its Date
+  header is the end of the hold; the queue is woken then) with "Sent — Undo"
+  for those 10 s: Undo cancels it like a scheduled send (back to Drafts, the
+  Sent copy removed) and reopens it in the compose pane, Bcc included. Send
+  later offers "In 1 hour", "Tomorrow 8:00", "Monday 8:00" (local time) or a
+  picked time. Snooze (later today = 3 hours, tomorrow 8:00, next Monday
+  8:00 or a picked time, up to a year) moves mail to a "Snoozed" folder,
+  visible to IMAP apps, and records the time in `rmail-snooze.json` in the
+  account's own Maildir, keyed by the Maildir file name so it survives
+  restarts and moves; a once-a-minute sweep moves due mail back to the Inbox
+  unread, and mail an IMAP app moved out of Snoozed just loses its entry.
+  The reader shows "Snoozed until …" with "Unsnooze"; shared mailboxes are
+  never snoozed. New mail arrives by push (`GET /api/v1/user/mail/events`,
   read with `fetch` so the token stays in the Authorization header; at most
   3 streams per account and 200 in all, ended after 10 minutes or when the
   session ends) with polling as the fallback.
@@ -179,6 +215,15 @@
   deploy, so a deploy replaces it; it never intercepts or stores API
   responses, mail or attachments, so nothing is readable offline. The token
   still lives only in the tab's sessionStorage.
+  Web Push (opt-in per browser in Settings): when a new message appears in
+  the Inbox, the server sends a push without any payload (VAPID only, the
+  P-256 key JMAP push uses, kept sealed in PostgreSQL), so the push service
+  learns nothing about the mail; the service worker shows a generic "New
+  mail" notification that opens webmail. Subscriptions are stored per
+  account in `rmail.webmail_push_subscriptions` (endpoint only, at most 10
+  browsers), checked every 15 s, at most one push per browser and minute
+  across instances, and deleted when the push service answers 404 or 410;
+  push service URLs must be https and resolve to public addresses.
 - **Web admin**: admin center at `/adm/` for domains, mailboxes,
   aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP and
   passkeys for admins, and API tokens. Its settings pages show the running configuration

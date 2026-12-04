@@ -39,3 +39,29 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(caches.match(request).then((cached) => cached || fetch(request)));
   }
 });
+
+// "New mail" Web Push. A push carries no content at all (the server sends
+// none), so the notification text is fixed; a click opens or focuses webmail.
+self.addEventListener("push", (event) => {
+  const german = (self.navigator.language || "").toLowerCase().startsWith("de");
+  event.waitUntil(
+    self.registration.showNotification("Rmail", {
+      body: german ? "Neue E-Mail" : "New mail",
+      tag: "rmail-new-mail",
+      icon: "/assets/icon-192.png",
+    })
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windows) => {
+      const open = windows.find((client) => {
+        const path = new URL(client.url).pathname;
+        return path === "/web" || path.startsWith(PAGE);
+      });
+      return open ? open.focus() : self.clients.openWindow(PAGE);
+    })
+  );
+});

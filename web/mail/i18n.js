@@ -91,8 +91,6 @@
     Search: "Suchen",
     Events: "Termine",
     "(no title)": "(ohne Titel)",
-    "Or type operators in the box: from: to: subject: body: has:attachment is:unread is:flagged after: before: (YYYY-MM-DD) and \"phrases\". Words match from their start, ignoring case and accents. Dates are the day the mail arrived. Text attachments are searched too, PDFs are not.":
-      "Oder Operatoren ins Suchfeld eingeben: from: to: subject: body: has:attachment is:unread is:flagged after: before: (JJJJ-MM-TT) und \"Wortgruppen\". Wörter passen ab ihrem Anfang, ohne Rücksicht auf Groß-/Kleinschreibung und Akzente. Datum ist der Eingangstag der E-Mail. Textanhänge werden mit durchsucht, PDFs nicht.",
     "Find a folder": "Ordner suchen",
     "No other folders": "Keine weiteren Ordner",
     // Message menu and bulk selection
@@ -220,7 +218,7 @@
     "Bold (Ctrl+B)": "Fett (Strg+B)",
     "Bulleted list": "Aufzählung",
     "Cancel sending": "Senden abbrechen",
-    "Choose a time within the next 30 days.": "Wählen Sie einen Zeitpunkt innerhalb der nächsten 30 Tage.",
+    "Choose a time within the next {days} days.": "Wählen Sie einen Zeitpunkt innerhalb der nächsten {days} Tage.",
     "Clear formatting": "Formatierung entfernen",
     Discard: "Verwerfen",
     "Draft discarded.": "Entwurf verworfen.",
@@ -828,11 +826,54 @@
     "Copied.": "Kopiert.",
     "Copying failed. Select the password and copy it.": "Kopieren fehlgeschlagen. Markieren und kopieren Sie das Kennwort.",
     "App password for \"{name}\". Enter it in the app now: it is not shown again.": "App-Kennwort für „{name}“. Geben Sie es jetzt in der App ein: Es wird nicht noch einmal angezeigt.",
+    // Snooze
+    Snooze: "Zurückstellen",
+    "Snooze…": "Zurückstellen…",
+    "Snooze until": "Zurückstellen bis",
+    Unsnooze: "Nicht mehr zurückstellen",
+    "Later today": "Später heute",
+    "Next week": "Nächste Woche",
+    "Snoozed until {time}.": "Zurückgestellt bis {time}.",
+    // Search help and operators
+    "Search help": "Hilfe zur Suche",
+    "Larger than (e.g. 5M)": "Größer als (z. B. 5M)",
+    "Smaller than (e.g. 200K)": "Kleiner als (z. B. 200K)",
+    "Any (see Search in)": "Beliebig (siehe Suchen in)",
+    "In folder": "Im Ordner",
+    "Or type operators in the box; the ? button lists them. Words match from their start, ignoring case and accents. Text attachments are searched too, PDFs are not.": "Oder geben Sie Operatoren in das Feld ein; die Schaltfläche ? listet sie auf. Wörter passen ab ihrem Anfang, ohne Rücksicht auf Groß-/Kleinschreibung und Akzente. Textanlagen werden mitdurchsucht, PDFs nicht.",
+    "Combine them with spaces: a message must match every part (there is no OR). Plain words are looked for in senders, recipients, subject and text, from the start of a word, ignoring case and accents.": "Mit Leerzeichen kombinieren: Eine Nachricht muss jeden Teil erfüllen (es gibt kein ODER). Einfache Wörter werden in Absendern, Empfängern, Betreff und Text gesucht, ab dem Wortanfang, ohne Rücksicht auf Groß-/Kleinschreibung und Akzente.",
+    Sender: "Absender",
+    "To or Cc": "An oder Cc",
+    "Message text only": "Nur im Nachrichtentext",
+    "To or Cc (like to:)": "An oder Cc (wie to:)",
+    "Arrived on or after that day (YYYY-MM-DD)": "Eingegangen an oder nach diesem Tag (JJJJ-MM-TT)",
+    "Arrived before that day": "Eingegangen vor diesem Tag",
+    "Larger than (K, M or G)": "Größer als (K, M oder G)",
+    "Smaller than (K, M or G)": "Kleiner als (K, M oder G)",
+    "Search that folder instead": "Stattdessen diesen Ordner durchsuchen",
+    "Words in this order": "Wörter in dieser Reihenfolge",
+    // Send later and undo send
+    "In 1 hour": "In 1 Stunde",
+    "Too late: the message has already been sent.": "Zu spät: Die Nachricht wurde bereits gesendet.",
+    // Attachment previews
+    "Only part of the table is shown: at most {rows} rows and {columns} columns.": "Nur ein Teil der Tabelle wird angezeigt: höchstens {rows} Zeilen und {columns} Spalten.",
+    Date: "Datum",
+    "Attachments: {names}": "Anlagen: {names}",
+    "This file is too large to preview. Download it instead.": "Diese Datei ist für eine Vorschau zu groß. Laden Sie sie stattdessen herunter.",
+    // One-click unsubscribe
+    "Unsubscribe from {sender}? Rmail asks the sender's mailing list server to remove you; no page opens.": "Von {sender} abmelden? Rmail bittet den Verteilerserver des Absenders, Sie auszutragen; es öffnet sich keine Seite.",
+    "You are unsubscribed. Mail already on its way may still arrive.": "Sie sind abgemeldet. Bereits versandte Mails können noch ankommen.",
+    "Unsubscribed.": "Abgemeldet.",
+    Unsubscribed: "Abgemeldet",
+    // Web Push
+    "Notify this device of new mail, also when webmail is closed": "Dieses Gerät über neue Mails benachrichtigen, auch wenn Webmail geschlossen ist",
+    "Notifications are blocked for this site in the browser settings.": "Benachrichtigungen sind für diese Seite in den Browsereinstellungen blockiert.",
+    "Notifications are not available on this server.": "Benachrichtigungen sind auf diesem Server nicht verfügbar.",
   };
 
   // Names of the standard top-level folders (the folder "Archive" is a noun,
   // the toolbar's "Archive" a verb, so folders get their own table).
-  const DE_FOLDERS = { INBOX: "Posteingang", Sent: "Gesendet", Drafts: "Entwürfe", Trash: "Papierkorb", Junk: "Junk", Archive: "Archiv" };
+  const DE_FOLDERS = { INBOX: "Posteingang", Sent: "Gesendet", Drafts: "Entwürfe", Trash: "Papierkorb", Junk: "Junk", Archive: "Archiv", Snoozed: "Zurückgestellt" };
 
   const TABLES = { de: DE };
   const FOLDERS = { de: DE_FOLDERS };
