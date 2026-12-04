@@ -832,6 +832,7 @@ mod tests {
                 data_root: None,
                 certificate_file: None,
                 filter: None,
+                health: Default::default(),
             },
             None,
             "mail.own.test".into(),

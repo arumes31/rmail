@@ -679,6 +679,12 @@ body.adm {
   color: var(--mt-warning-text);
 }
 
+.adm-banner--bad {
+  border-color: var(--mt-danger);
+  background: var(--mt-danger);
+  color: #fff;
+}
+
 .adm-banner a {
   margin-left: auto;
   color: inherit;

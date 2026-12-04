@@ -1,6 +1,12 @@
 use axum::Router;
 use sqlx::PgPool;
 
+/// Build version: `RMAIL_VERSION` set by CI/scripts/version.sh at compile time, else `<crate>-dev`.
+pub const VERSION: &str = match option_env!("RMAIL_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
+};
+
 pub mod acme;
 pub mod activesync;
 pub mod admin_api;
@@ -20,6 +26,7 @@ pub mod alias_store;
 pub mod antispam;
 mod authority_guard;
 pub mod backup;
+pub mod backup_restore;
 pub mod backup_web;
 pub mod bounce;
 pub mod clamav;
@@ -42,6 +49,7 @@ pub mod dns_health;
 pub mod dnsbl_monitor;
 pub mod dovecot_stats;
 pub mod failure_throttle;
+pub mod folder_policy;
 pub mod greylist;
 pub mod heartbeat;
 pub mod http_guard;
@@ -80,6 +88,7 @@ pub mod monitoring_thresholds;
 pub mod mta_sts;
 pub mod mx;
 pub mod ops_checks;
+pub mod ops_health;
 pub mod org_settings;
 pub mod outbound;
 pub mod outbound_smtp;
@@ -120,6 +129,7 @@ pub mod spam_admin;
 pub mod spam_learn;
 pub mod spam_policy;
 pub mod srs;
+pub mod startup_hint;
 pub mod stats;
 pub mod stats_redis;
 pub mod status_web;

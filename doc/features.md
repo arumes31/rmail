@@ -37,8 +37,8 @@
   one real client address (behind the web proxy: the forwarded address)
   failing for 5 or more different accounts within 10 minutes, or 20 or more
   accounts failing from 5 or more addresses within 10 minutes, blocks those
-  addresses from every mail login for 24 hours and mails the limit-notice
-  admin (at most one mail an hour, listing every detection). Addresses with
+  addresses from every mail login for 24 hours and mails the admins (notice addresses and the limit-notice
+  admin; at most one mail an hour, listing every detection). Addresses with
   a successful login in the last 30 days are never blocked (shared NAT,
   families); bans show and can be lifted on the sign-in log page.
 - **Delivery**: durable PostgreSQL-backed queue, outbound MX planning, DSN
@@ -150,7 +150,18 @@
   download, one-click List-Unsubscribe (opened by the browser, never fetched by
   the server) and search hits highlighted in the plain-text view, pinned
   messages (listed first), coloured labels, folder colours and icons, and
-  collapsible subfolders whose unread mail counts on the parent. Pins and
+  collapsible subfolders whose unread mail counts on the parent. The folder
+  right-click menu also adds a folder to Favorites (listed at the top), moves
+  it up or down among its siblings, shows the unread or the total count, and
+  sets archive and retention policies: move mail to Archive after 1 or 5 years
+  (or a custom number of days), delete it after a week to 5 years (to Trash; in
+  Trash and Junk for good, counted from when the mail entered the folder),
+  "never delete", or "use the parent folder's
+  policy". The server applies policies hourly by arrival date (at most 10,000
+  messages per mailbox and run); they are stored with the webmail preferences
+  and follow a folder when it is renamed or deleted; an ID file
+  (`rmail-folder-id` in the folder's Maildir directory) ties each policy to its
+  folder, so a recreated folder of the same name gets none. Pins and
   labels are IMAP keywords, stored per folder in Dovecot's `dovecot-keywords`
   format (at most 26 per folder), so IMAP apps and migrated Dovecot mail share them.
   A message can become a To Do task (its note links back to the message) or
@@ -226,7 +237,19 @@
   everywhere** ends the mailbox's webmail sessions (on other instances
   sharing the database within a minute, at their next check) and imported
   passkey session passwords; IMAP, SMTP, DAV and ActiveSync apps with a saved
-  password keep working until the password changes. **Shared mailboxes**: an
+  password keep working until the password changes. **Sign in as this
+  user** (full admin accounts only: not domain admins or API tokens, after
+  a fresh password/TOTP step-up) opens the webmail in a new tab with a
+  one-time code (60 s, in the URL fragment, exchanged by `POST
+  /api/v1/user/session/impersonate`) for a session of at most one hour that
+  is never renewed and counts toward the mailbox's 20 sessions. It reads and
+  sends mail like the user (an explicit grant without the password) but
+  cannot change the password, passkeys, app passwords, phone setup links or
+  other sessions; the webmail shows a red "Signed in as ... by admin ..."
+  banner with "End session", and the user's session list names the admin.
+  The audit log records the start (`mailbox.impersonate`: admin, mailbox,
+  IP) and an ended session (`mailbox.impersonate.end`); the user is not
+  notified. Disabled mailboxes are refused. **Shared mailboxes**: an
   admin lets other mailboxes open one read-only in their webmail (mailbox
   switcher at the top; no sending as it, no changes to its messages).
   Aliases and groups can get an **expiry date**: afterwards the address is
@@ -467,11 +490,29 @@
   User-Agent (`ITIP_CLIENT_AGENTS`, default Thunderbird, Evolution and eM
   Client) or per `SCHEDULE-AGENT=CLIENT`; Apple Calendar/iOS and DAVx5 rely
   on the server to send them.
+- **Version**: `0.1.<commits on main>+<short sha>`, computed by CI
+  (`scripts/version.sh`) and built in as `RMAIL_VERSION`; shown by
+  `rmail --version`, `/version`, the admin center footer and system page,
+  the webmail settings and the image label `org.opencontainers.image.version`
+  (`<crate version>-dev` for builds without it).
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
   The certificates page shows expiry, issuer, names and, with ACME, the last
   attempt, its result and the next check; "Renew now" is audited and refused
   within 10 minutes of the last request or attempt and during failure backoff.
+  An expired file certificate does not stop startup: rmail serves it, reports
+  degraded and mails the admins daily until a renewed one is reloaded (a key
+  mismatch, broken chain or unreadable file still does).
+- **Degraded health and admin notices**: `/readyz`, the monitoring API and
+  the dashboard report "degraded" with reasons (expired or soon expiring
+  certificate, rspamd/ClamAV down, file backup overdue) while the container
+  stays healthy. Each admin account can have a notice address; certificate
+  expiry mails (from 7 days ahead, once a day) and critical alerts (backup
+  overdue, free space below `MIN_FREE_BYTES`) go to all of them even with
+  alerting off, falling back to `LIMIT_NOTICE_ADMIN`, `OUTBOUND_POSTMASTER`
+  or `postmaster@`. A red dashboard banner says when alerts reach nobody.
+  Fatal startup errors name the file or address, the fix and a runbook
+  section in `doc/operations.md`.
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
   left out with `MESSAGE_TRACE_SUBJECTS=false`; refusals at RCPT and
@@ -481,7 +522,10 @@
   IP and time; a row opens a timeline of every event of that message, done
   only once every recipient was delivered, bounced or refused, else
   `partial`), login audit, backup/restore
-  and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
+  (incremental, content-addressed file backups with a weekly SHA-256
+  verification and critical alert mail; mailboxes, folders or single messages
+  restored from the admin center back into their original folders, skipping
+  messages still there) and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
   required: without it rmail does not start, unless
   `RMAIL_ALLOW_PLAINTEXT_SECRETS=true` (labs and tests), which stores admin
   TOTP seeds and relay passwords as plaintext and logs a warning. Create one

@@ -35,7 +35,7 @@ async fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match (args.first().and_then(|s| s.to_str()), args.len()) {
         (Some("check-config"), 1) => {
-            let config = Config::from_env().map_err(|e| e.to_string())?;
+            let config = Config::from_env().map_err(rmail::startup_hint::config)?;
             config.database_url.parse::<PgConnectOptions>()
                 .map_err(|_| "invalid PostgreSQL connection configuration")?;
             println!("configuration valid (syntax only; no services contacted)");
@@ -51,14 +51,16 @@ async fn run() -> Result<(), String> {
         (Some("migrate"), 1) => {
             let url = std::env::var("MIGRATION_DATABASE_URL")
                 .map_err(|_| "MIGRATION_DATABASE_URL is required and must be valid Unicode")?;
-            rmail::migration::run(&url).await.map_err(str::to_owned)?;
+            rmail::migration::run(&url)
+                .await
+                .map_err(|error| format!("{error}; see doc/operations.md#database-unreachable"))?;
             println!("database migrations complete");
             Ok(())
         }
         (Some("healthcheck"), 1) => healthcheck(None).await,
         (Some("healthcheck"), 2) => healthcheck(args.get(1).and_then(|s| s.to_str())).await,
         (Some("--version"), 1) => {
-            println!("rmail {} (development foundation)", env!("CARGO_PKG_VERSION"));
+            println!("rmail {}", rmail::VERSION);
             Ok(())
         }
         _ => Err("usage: rmail serve | migrate | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | check-config | healthcheck [target] | --version".into()),
@@ -71,7 +73,7 @@ async fn serve() -> Result<(), String> {
     if rmail::log_capture::install(log_ring.clone()).is_err() {
         eprintln!("rmail: log capture unavailable; the admin log viewer stays empty");
     }
-    let config = Config::from_env().map_err(|e| e.to_string())?;
+    let config = Config::from_env().map_err(rmail::startup_hint::config)?;
     if let Some(domain) = &config.auth_default_domain {
         rmail::failure_throttle::set_default_domain(domain);
     }
@@ -124,7 +126,7 @@ async fn serve() -> Result<(), String> {
         rmail::maildir_sink::install_store_quota(&layout.mail, std::sync::Arc::new(config));
     }
     let http_settings = rmail::HttpSettings {
-        version: format!("rmail {} {}", env!("CARGO_PKG_VERSION"), config.mode),
+        version: format!("rmail {} {}", rmail::VERSION, config.mode),
         hostname: config.mail_hostname.clone(),
         monitoring: config.monitoring.clone(),
         storage_path: layout.root.clone(),
@@ -146,12 +148,18 @@ async fn serve() -> Result<(), String> {
         dav_enabled: true,
         activesync_enabled: true,
         started_at: std::time::Instant::now(),
+        health: rmail::ops_health::Health::new(
+            config.tls.as_ref().map(|tls| tls.cert_file.clone()),
+            rmail::ops_health::Backup::from_lookup(|key| std::env::var(key).ok()),
+        ),
     };
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .acquire_timeout(Duration::from_secs(2))
         .connect_lazy(&config.database_url)
         .map_err(|_| "invalid PostgreSQL connection configuration")?;
+    // Lazy pool: say once, with the fix, when the database is not usable.
+    tokio::spawn(rmail::startup_hint::check_database(pool.clone()));
     // Background loops over the shared spools run in one instance at a time.
     let instance_lock = |key| {
         config
@@ -171,7 +179,13 @@ async fn serve() -> Result<(), String> {
                 .acquire_timeout(Duration::from_secs(2))
                 .connect(url)
                 .await
-                .map_err(|_| "cannot connect the Dovecot passdb database")?;
+                .map_err(|_| {
+                    rmail::startup_hint::database(
+                        "cannot connect the Dovecot passdb database",
+                        "DOVECOT_DATABASE_URL",
+                        false,
+                    )
+                })?;
             let auth = rmail::login_passdb::PassdbAuth::new(
                 connected.clone(),
                 rmail::login_passdb::PassdbPolicy {
@@ -303,7 +317,7 @@ async fn serve() -> Result<(), String> {
         let npm_sync = config.npm_sync;
         let (source, initial) = tokio::time::timeout(
             Duration::from_secs(10),
-            tokio::task::spawn_blocking(move || -> Result<_, &'static str> {
+            tokio::task::spawn_blocking(move || -> Result<_, String> {
                 if let Some(npm) = npm_sync {
                     let copier = Arc::new(
                         rmail_tls::npm::NpmCopier::open(&npm.source_dir, &files)
@@ -320,32 +334,37 @@ async fn serve() -> Result<(), String> {
                             );
                             loaded
                         }
-                        Err(_) => return Err("TLS NPM certificate source integrity failed"),
+                        Err(_) => return Err("TLS NPM certificate source integrity failed".into()),
                     };
                     Ok((TlsSource::Npm(copier), initial))
                 } else {
                     // Disabled NPM never opens a copier or touches its source/state.
-                    let initial = rmail_tls::load(&files).map_err(|error| {
-                        // The variant only (e.g. InvalidValidity for an expired certificate).
-                        eprintln!("rmail: {error}");
-                        "TLS initial material is invalid or unavailable"
-                    })?;
+                    // An expired certificate is served (degraded, with notices) rather
+                    // than leaving every client without TLS; reloads stay strict.
+                    let (initial, outside_validity) = rmail_tls::load_allow_expired(&files)
+                        .map_err(|error| rmail::startup_hint::tls(error, &files))?;
+                    if outside_validity {
+                        eprintln!(
+                            "rmail: {}",
+                            rmail::startup_hint::expiry_warning(
+                                &files.cert_file,
+                                Some(initial.not_after),
+                            )
+                        );
+                    }
                     Ok((TlsSource::File(files), initial))
                 }
             }),
         )
         .await
         .map_err(|_| "TLS initial material read timed out")?
-        .map_err(|_| "TLS initial material task failed")?
-        .map_err(str::to_owned)?;
-        let listener = tokio::net::TcpListener::bind(config.http_bind)
-            .await
-            .map_err(|_| "cannot bind TLS listener")?
+        .map_err(|_| "TLS initial material task failed")??;
+        let listener = rmail::startup_hint::listen("HTTPS", config.http_bind)
+            .await?
             .into_std()
             .map_err(|_| "cannot prepare TLS listener")?;
-        let health_listener = tokio::net::TcpListener::bind(config.health_bind)
-            .await
-            .map_err(|_| "cannot bind loopback health listener")?;
+        let health_listener =
+            rmail::startup_hint::listen("loopback health", config.health_bind).await?;
         // Bind every enabled endpoint before starting any task. A collision must
         // fail startup rather than leave a partially running mail/status service.
         let mut mail_listeners = Vec::new();
@@ -354,54 +373,32 @@ async fn serve() -> Result<(), String> {
             (config.smtps_bind, rmail::mx::TlsMode::Implicit),
         ] {
             if let Some(address) = address {
-                let listener = tokio::net::TcpListener::bind(address)
-                    .await
-                    .map_err(|_| "cannot bind SMTP/submission listener")?;
+                let listener = rmail::startup_hint::listen("SMTP/submission", address).await?;
                 mail_listeners.push((listener, mode));
             }
         }
         // Port 25 is the inbound MX path (local recipients, accept-then-queue).
         let mx_listener = match config.smtp_bind {
-            Some(address) => Some(
-                tokio::net::TcpListener::bind(address)
-                    .await
-                    .map_err(|_| "cannot bind SMTP (MX) listener")?,
-            ),
+            Some(address) => Some(rmail::startup_hint::listen("SMTP (MX)", address).await?),
             None => None,
         };
         let imap_listener = if let Some(address) = config.imap_bind {
-            Some(
-                tokio::net::TcpListener::bind(address)
-                    .await
-                    .map_err(|_| "cannot bind IMAP listener")?,
-            )
+            Some(rmail::startup_hint::listen("IMAP", address).await?)
         } else {
             None
         };
         let imaps_listener = if let Some(address) = config.imaps_bind {
-            Some(
-                tokio::net::TcpListener::bind(address)
-                    .await
-                    .map_err(|_| "cannot bind IMAPS listener")?,
-            )
+            Some(rmail::startup_hint::listen("IMAPS", address).await?)
         } else {
             None
         };
         let sieve_listener = if let Some(address) = config.sieve_bind {
-            Some(
-                tokio::net::TcpListener::bind(address)
-                    .await
-                    .map_err(|_| "cannot bind ManageSieve listener")?,
-            )
+            Some(rmail::startup_hint::listen("ManageSieve", address).await?)
         } else {
             None
         };
         let lmtp_listener = if let Some(address) = config.lmtp_bind {
-            Some(
-                tokio::net::TcpListener::bind(address)
-                    .await
-                    .map_err(|_| "cannot bind LMTP listener")?,
-            )
+            Some(rmail::startup_hint::listen("LMTP", address).await?)
         } else {
             None
         };
@@ -499,6 +496,12 @@ async fn serve() -> Result<(), String> {
             );
         }
         services.spawn(rmail::mailbox_admin::purge_deleted_mail_loop(
+            layout.mail.clone(),
+            stop.subscribe(),
+        ));
+        // Webmail folder policies: archive and delete old mail hourly.
+        services.spawn(rmail::folder_policy::run(
+            pool.clone(),
             layout.mail.clone(),
             stop.subscribe(),
         ));
@@ -736,9 +739,7 @@ async fn serve() -> Result<(), String> {
                 )?;
                 router = router.merge(manager.tokens().router());
                 if let Some(bind) = http_bind {
-                    let listener = tokio::net::TcpListener::bind(bind)
-                        .await
-                        .map_err(|_| "cannot bind ACME_HTTP_BIND listener")?;
+                    let listener = rmail::startup_hint::listen("ACME_HTTP_BIND", bind).await?;
                     let challenges = manager.tokens().router();
                     let acme_stop = stop.subscribe();
                     services.spawn(async move {
@@ -1058,6 +1059,8 @@ async fn serve() -> Result<(), String> {
                     )
                     // "Sign out everywhere" ends the mailbox's webmail sessions.
                     .with_sessions(users.clone())
+                    // "Sign in as this user" needs an admin account session.
+                    .with_admin_sessions(admin_sessions.clone())
                     .with_device_setup(device_setup.clone()),
                 )
                 .router(),
@@ -1137,8 +1140,9 @@ async fn serve() -> Result<(), String> {
                     filter: Some(rmail::mx::ContentFilter::from_lookup(|key| {
                         std::env::var(key).ok()
                     })?),
+                    health: http_settings.health.clone(),
                 },
-                Some(alert_mailer),
+                Some(alert_mailer.clone()),
                 config.mail_hostname.clone(),
                 Some(pool.clone()),
                 gate_authorizer.clone(),
@@ -1208,11 +1212,21 @@ async fn serve() -> Result<(), String> {
                             )
                         })
                         .map(|backups| {
-                            let backups = std::sync::Arc::new(backups);
-                            if let Some(interval) = backup_interval {
-                                services
-                                    .spawn(backups.clone().schedule(interval, stop.subscribe()));
-                            }
+                            // A failed weekly verification mails the limit-notice admin.
+                            let alert = rmail::submit::LimitNotices::from_lookup(
+                                |key| std::env::var(key).ok(),
+                                &config.mail_hostname,
+                            )
+                            .ok()
+                            .and_then(|notices| notices.admin)
+                            .map(|to| rmail::backup_web::BackupAlert {
+                                mailer: alert_mailer.clone(),
+                                hostname: config.mail_hostname.clone(),
+                                to,
+                            });
+                            let backups = std::sync::Arc::new(backups.with_alert(alert));
+                            services
+                                .spawn(backups.clone().schedule(backup_interval, stop.subscribe()));
                             backups.router()
                         })
                         .unwrap_or_default(),
@@ -1252,7 +1266,7 @@ async fn serve() -> Result<(), String> {
             source,
             reload_interval,
             initial,
-            published,
+            (published, http_settings.health.clone()),
             stop_requested(stop.subscribe()),
         ));
         let health_stop = stop.subscribe();
@@ -1667,8 +1681,8 @@ async fn serve() -> Result<(), String> {
         }
         // Spraying alerts are mailed only when a queue worker here delivers
         // the spool and an admin address is set; otherwise they are logged.
-        let spray_mail = match (&queue, spray_alert_recipient(&config.mail_hostname)) {
-            (Some(_), Some(admin)) => {
+        let spray_spool = match &queue {
+            Some(_) => {
                 let spool = rmail::alias_forward::QueueForwarder::new(
                     rmail::queue_spool::QueueSpool::create(&layout.queue)
                         .map_err(|_| "cannot open the queue spool for security alerts")?,
@@ -1677,12 +1691,13 @@ async fn serve() -> Result<(), String> {
                 .map_err(|_| "invalid security alert queue policy")?;
                 let spool: std::sync::Arc<dyn rmail::alias_forward::AliasForwarder + Send + Sync> =
                     std::sync::Arc::new(spool);
-                Some((spool, admin))
+                Some(spool)
             }
-            _ => None,
+            None => None,
         };
         tokio::spawn(login_audit.clone().spray_alert_loop(
-            spray_mail,
+            spray_spool,
+            spray_alert_recipient(&config.mail_hostname),
             config.mail_hostname.clone(),
             stop.subscribe(),
         ));
@@ -1728,9 +1743,7 @@ async fn serve() -> Result<(), String> {
         drop(services);
         first.and(drained)
     } else {
-        let listener = tokio::net::TcpListener::bind(config.http_bind)
-            .await
-            .map_err(|_| "cannot bind HTTP listener")?;
+        let listener = rmail::startup_hint::listen("HTTP", config.http_bind).await?;
         eprintln!(
             "development HTTP status service listening on {}; mail functionality is not ready",
             config.http_bind
@@ -1758,9 +1771,9 @@ async fn serve() -> Result<(), String> {
     result.map_err(str::to_owned)
 }
 
-/// Who gets password-spraying alerts: the limit-notice admin
-/// (`LIMIT_NOTICE_ADMIN`, else `OUTBOUND_POSTMASTER`; `off` sends none).
-/// shortcut: one address; switch to the per-admin notify helper once it exists.
+/// Password-spraying alerts go to every admin's notice address and to this
+/// one: the limit-notice admin (`LIMIT_NOTICE_ADMIN`, else
+/// `OUTBOUND_POSTMASTER`; `off` adds none).
 /// An invalid setting only turns the mail off here (logged): submission, which
 /// owns `LIMIT_NOTICE_ADMIN`, reports it when it is configured.
 fn spray_alert_recipient(hostname: &str) -> Option<String> {
@@ -2248,21 +2261,28 @@ async fn check_server() -> Result<(), String> {
                 .map_err(|e| format!("{} service probe failed: {e}", check.0))?;
         }
     }
+    // A sidecar that is down degrades the server (reported on /readyz and in
+    // the admin center) but keeps the container healthy: mail still flows.
+    let mut degraded = false;
     if !is_truthy("DISABLE_CLAMAV")
         && (std::env::var("CLAMAV_HOST").is_ok() || std::env::var("CLAMAV_PORT").is_ok())
+        && let Err(e) = check_clamav().await
     {
-        check_clamav()
-            .await
-            .map_err(|e| format!("clamav service probe failed: {e}"))?;
+        println!("healthcheck: degraded: clamav service probe failed: {e}");
+        degraded = true;
     }
     if !is_truthy("DISABLE_RSPAMD")
         && (std::env::var("RSPAMD_HOST").is_ok() || std::env::var("RSPAMD_PORT").is_ok())
+        && let Err(e) = check_rspamd().await
     {
-        check_rspamd()
-            .await
-            .map_err(|e| format!("rspamd service probe failed: {e}"))?;
+        println!("healthcheck: degraded: rspamd service probe failed: {e}");
+        degraded = true;
     }
-    println!("healthcheck: server is healthy");
+    if degraded {
+        println!("healthcheck: server is serving (degraded)");
+    } else {
+        println!("healthcheck: server is healthy");
+    }
     Ok(())
 }
 

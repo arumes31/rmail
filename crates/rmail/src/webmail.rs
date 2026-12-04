@@ -9,6 +9,8 @@
 //! POST /api/v1/user/mail/folders/delete {"name"}             with its messages
 //! POST /api/v1/user/mail/folders/subscribe {"name","subscribed"}  shared with IMAP
 //! POST /api/v1/user/mail/folders/empty  {"name"}             Trash and Junk only
+//! POST /api/v1/user/mail/folders/policy {"name","archive","archive_days","retention","retention_days"}
+//!                                 see crate::folder_policy
 //! POST /api/v1/user/mail/folders/read   {"name"}             marks every message read
 //! GET  /api/v1/user/mail/messages?folder=INBOX&offset=0&limit=50   newest first, with "thread"
 //! GET  /api/v1/user/mail/message?folder=INBOX&uid=7                marks it read;
@@ -246,6 +248,7 @@ impl WebmailState {
                 post(subscribe_folder),
             )
             .route("/api/v1/user/mail/folders/empty", post(empty_folder))
+            .route("/api/v1/user/mail/folders/policy", post(set_folder_policy))
             .route("/api/v1/user/mail/folders/read", post(read_folder))
             .route("/api/v1/user/mail/messages", get(messages))
             .route("/api/v1/user/mail/message", get(message))
@@ -2587,6 +2590,36 @@ From: Gus <gus@example.org>\r\nSubject: Quarterly memo\r\n\r\npineapple\r\n--m--
     }
 
     #[tokio::test]
+    async fn folder_policies_are_checked() {
+        let (_dir, router, token, _) = setup();
+        let token = Some(token.as_str());
+        let path = "/api/v1/user/mail/folders/policy";
+        for bad in [
+            r#"{"name":"Junk","archive":"never"}"#,
+            r#"{"name":"Junk","archive":"days","archive_days":0}"#,
+            r#"{"name":"Junk","retention":"days","retention_days":36501}"#,
+            r#"{"name":"Nope","retention":"never"}"#,
+        ] {
+            let (status, _, _) = call(&router, "POST", path, token, Some(bad)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        // Valid, but this test server has no database to keep it in.
+        let good = r#"{"name":"Junk","archive":"inherit","retention":"days","retention_days":30}"#;
+        let (status, _, _) = call(&router, "POST", path, token, Some(good)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let style = r##"{"folder_styles":{"Junk":{"favorite":true,"order":3,"count":"all"}}}"##;
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/styles",
+            token,
+            Some(style),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn label_colours_and_folder_styles_are_checked() {
         let (_dir, router, token, _) = setup();
         let token = Some(token.as_str());
@@ -2621,7 +2654,7 @@ From: Gus <gus@example.org>\r\nSubject: Quarterly memo\r\n\r\npineapple\r\n--m--
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         // Valid, but this test server has no database to keep it in.
-        let good = r##"{"label_colors":{"Work":"#d13438"},"folder_styles":{"Junk":{"color":"#0078d4","icon":"Work"}}}"##;
+        let good = r##"{"label_colors":{"Work":"#d13438"},"folder_styles":{"Junk":{"color":"#0078d4","icon":"Work","favorite":true,"order":2,"count":"total"}}}"##;
         let (status, _, _) = call(
             &router,
             "POST",

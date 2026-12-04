@@ -100,6 +100,41 @@ async fn monitoring_health_is_200_even_when_the_database_is_unavailable() {
     assert_eq!(json["services"]["http"]["status"], "ok");
     assert_eq!(json["services"]["database"]["status"], "critical");
     assert_eq!(json["instance"]["version"], "0.1.0 FREE");
+    assert_eq!(json["degraded"], false);
+}
+
+#[tokio::test]
+async fn an_expired_certificate_and_a_down_sidecar_report_degraded() {
+    let directory = tempfile::tempdir().unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["mail.example.test".into()]).unwrap();
+    params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(90);
+    params.not_after = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+    let file = directory.path().join("fullchain.pem");
+    std::fs::write(&file, params.self_signed(&key).unwrap().pem()).unwrap();
+    let health = rmail::ops_health::Health::new(Some(file), None);
+    health.set_sidecars_down(vec!["clamav"]);
+    let response = request(
+        http_router(
+            unavailable_database(),
+            HttpSettings {
+                health,
+                ..settings()
+            },
+        ),
+        "GET",
+        "/api/v1/monitoring/health",
+        "",
+        Some("0123456789abcdef0123456789abcdef"),
+    )
+    .await;
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["degraded"], true);
+    assert_eq!(
+        json["degraded_reasons"],
+        serde_json::json!(["certificate_expired", "clamav_down"])
+    );
 }
 
 #[tokio::test]

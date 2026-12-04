@@ -400,10 +400,8 @@ impl LoginAuditor {
     /// Without `mail` they are logged.
     pub async fn spray_alert_loop(
         self: std::sync::Arc<Self>,
-        mail: Option<(
-            std::sync::Arc<dyn crate::alias_forward::AliasForwarder + Send + Sync>,
-            String,
-        )>,
+        queue: Option<std::sync::Arc<dyn crate::alias_forward::AliasForwarder + Send + Sync>>,
+        fallback: Option<String>,
         hostname: String,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
@@ -425,18 +423,30 @@ impl LoginAuditor {
             if alerts.is_empty() {
                 continue;
             }
-            let Some((queue, admin)) = &mail else {
+            // Every admin's notice address, plus LIMIT_NOTICE_ADMIN.
+            let mut admins = match self.shared.get() {
+                Some((pool, _)) => crate::ops_health::admin_notify_addresses(pool)
+                    .await
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            admins.extend(fallback.clone());
+            admins.sort();
+            admins.dedup();
+            let Some(queue) = queue.as_ref().filter(|_| !admins.is_empty()) else {
                 for alert in &alerts {
                     eprintln!("login audit: password spraying: {alert}");
                 }
                 continue;
             };
-            let message = spray_alert_message(&hostname, admin, &alerts, now);
             // Null sender: an alert never bounces back into a loop.
-            if queue
-                .publish(None, std::slice::from_ref(admin), &message)
-                .is_ok()
-            {
+            let queued = admins.iter().all(|admin| {
+                let message = spray_alert_message(&hostname, admin, &alerts, now);
+                queue
+                    .publish(None, std::slice::from_ref(admin), &message)
+                    .is_ok()
+            });
+            if queued {
                 last_sent = Some(now);
             } else {
                 eprintln!("login audit: the password-spraying alert could not be queued");

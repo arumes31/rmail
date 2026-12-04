@@ -397,6 +397,13 @@ fn migrations() -> Migrator {
             false,
         ),
         Migration::new(
+            56,
+            "admin notify email".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0056_admin_notify_email.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
             57,
             "login known ips".into(),
             MigrationType::Simple,
@@ -451,6 +458,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=55).chain([57]).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=57).collect::<Vec<_>>());
     }
 }
