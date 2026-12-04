@@ -621,7 +621,7 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE:mailto:room@x.test\r\nEND:VEVENT\r\nEND:
                 rule,
             );
             let reply = reply_of(root, "ann@x.test", &mail);
-            assert!(reply.contains(comment), "{uid}: {reply}");
+            assert!(reply.contains(comment));
         }
         assert!(stored(root).is_empty());
         // A bounded series is checked over all its instances: the last one clashes.
