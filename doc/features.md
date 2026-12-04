@@ -493,6 +493,19 @@
   The certificates page shows expiry, issuer, names and, with ACME, the last
   attempt, its result and the next check; "Renew now" is audited and refused
   within 10 minutes of the last request or attempt and during failure backoff.
+  An expired file certificate does not stop startup: rmail serves it, reports
+  degraded and mails the admins daily until a renewed one is reloaded (a key
+  mismatch, broken chain or unreadable file still does).
+- **Degraded health and admin notices**: `/readyz`, the monitoring API and
+  the dashboard report "degraded" with reasons (expired or soon expiring
+  certificate, rspamd/ClamAV down, file backup overdue) while the container
+  stays healthy. Each admin account can have a notice address; certificate
+  expiry mails (from 7 days ahead, once a day) and critical alerts (backup
+  overdue, free space below `MIN_FREE_BYTES`) go to all of them even with
+  alerting off, falling back to `LIMIT_NOTICE_ADMIN`, `OUTBOUND_POSTMASTER`
+  or `postmaster@`. A red dashboard banner says when alerts reach nobody.
+  Fatal startup errors name the file or address, the fix and a runbook
+  section in `doc/operations.md`.
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
   left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
