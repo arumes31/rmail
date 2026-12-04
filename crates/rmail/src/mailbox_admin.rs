@@ -1082,10 +1082,8 @@ async fn impersonate(
         Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
         Err(error) => return db_error(error),
     }
-    let Some(code) = users.impersonation_code(&address, &admin) else {
-        return reply(StatusCode::SERVICE_UNAVAILABLE, "try again in a minute");
-    };
-    crate::admin_audit::record(
+    // Never an unrecorded sign-in: the code exists only after the audit row commits.
+    if crate::admin_audit::try_record(
         &state.pool,
         &headers,
         client_ip(client),
@@ -1093,7 +1091,17 @@ async fn impersonate(
         &address,
         json!({ "admin": admin, "session_secs": 3600 }),
     )
-    .await;
+    .await
+    .is_err()
+    {
+        return reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the audit log is unavailable, not signed in",
+        );
+    }
+    let Some(code) = users.impersonation_code(&address, &admin) else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "try again in a minute");
+    };
     Json(json!({ "code": code })).into_response()
 }
 
@@ -2355,6 +2363,7 @@ mod tests {
                 domains: Vec::new(),
             };
             let now = crate::failure_throttle::now_ms();
+            let mailbox_users = users(dir.path());
             let mut tokens = Vec::new();
             // Now, and 6 minutes ago: past the step-up window, still live.
             for at in [now, now - 6 * 60 * 1000] {
@@ -2377,7 +2386,7 @@ mod tests {
                         dir.path().join("mail"),
                         Vec::new(),
                     )
-                    .with_sessions(users(dir.path()))
+                    .with_sessions(mailbox_users.clone())
                     .with_admin_sessions(sessions.clone()),
                 )
                 .router(),
@@ -2410,6 +2419,8 @@ mod tests {
                 status(&app, "POST", uri, Some(&tokens[0]), "").await,
                 StatusCode::SERVICE_UNAVAILABLE
             );
+            // Nothing was recorded, so no code exists.
+            assert_eq!(mailbox_users.pending_codes(), 0);
         }
     }
 

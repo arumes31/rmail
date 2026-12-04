@@ -630,9 +630,13 @@ resolver is refused (Spamhaus refuses public resolvers): use your own
 ### Restore from backup
 
 Files (mail, DKIM keys, DAV, Sieve, TLS, quarantine) come from the file
-backups in `backups/files/rmail-<time>`; accounts, settings and the queue
-metadata from the PostgreSQL dumps in `backups/db`. File backups are a
-manifest plus hashed objects, so always restore into a new directory first:
+backups in `backups/files/rmail-<time>`; accounts and settings from the
+PostgreSQL dumps in `backups/db`. The outbound queue spool (`data/queue`:
+accepted mail not yet delivered) lives only on the filesystem and is in
+neither backup: keep the old `data/queue` whenever the old data directory
+still exists, because mail that was queued when the data was lost cannot be
+recovered (its senders saw it accepted). File backups are a manifest plus
+hashed objects, so always restore into a new directory first:
 
 ```sh
 mkdir restore && sudo chown 10001:10001 restore
@@ -642,10 +646,24 @@ dc run --rm -v "$PWD/restore:/restore" rmail backup restore /backups/rmail-<time
 (`rmail backup restore <backup-dir> <new-data-dir>` refuses an existing
 target and checks every hash.)
 
-- **Whole server**: stop the stack (`dc down`), restore the newest database
-  dump (`pg_restore --clean` into the `rmail` database as the owner), move
-  the old `data/` aside, move `restore/data` in its place
-  (`chown -R 10001:10001`), `dc up -d`.
+- **Whole server**: keep rmail stopped until both the database and the
+  files are back.
+
+  ```sh
+  dc down
+  dc up -d postgres
+  until dc exec -T postgres pg_isready -U rmail_bootstrap -d rmail; do sleep 2; done
+  dc exec -T postgres psql -v ON_ERROR_STOP=1 -U rmail_bootstrap -d rmail -c 'DROP SCHEMA IF EXISTS rmail CASCADE'
+  dc exec -T postgres pg_restore --exit-on-error -U rmail_bootstrap -d rmail < backups/db/<newest>.dump
+  mv data data.old && mv restore/data data
+  # Queued, undelivered mail is not in any backup: carry it over if it survived.
+  [ -d data.old/queue ] && rm -rf data/queue && mv data.old/queue data/queue
+  sudo chown -R 10001:10001 data
+  dc up -d
+  ```
+
+  (An `age`-encrypted dump: `age -d -i <key> <dump>.age | dc exec -T postgres
+  pg_restore ...`.)
 - **One mailbox**: copy `restore/data/domains/<domain>/<user>/Maildir`
   over the live one's folders while the mailbox is not in use (or into a
   new folder such as `.Restored/` with its own `cur/new/tmp`); IMAP and the

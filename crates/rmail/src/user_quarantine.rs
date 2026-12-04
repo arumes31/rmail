@@ -506,6 +506,12 @@ impl UserQuarantineState {
         Some(code)
     }
 
+    /// How many "sign in as" codes wait to be exchanged.
+    #[cfg(test)]
+    pub(crate) fn pending_codes(&self) -> usize {
+        self.codes.lock().map_or(0, |codes| codes.len())
+    }
+
     /// The pending sign-in of an unused, unexpired code; it is used up either way.
     fn take_code(&self, code: &str) -> Option<PendingImpersonation> {
         let pending = self.codes.lock().ok()?.remove(&hash(code))?;

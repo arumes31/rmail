@@ -541,27 +541,39 @@ export async function passkeySection() {
   return section;
 }
 
-export function startSession(token, address) {
+// The admin of an admin "sign in as" session, kept for reloads of this tab
+// (same lifetime as the token in sessionStorage).
+const IMPERSONATED_KEY = "rmail.web.impersonated";
+export function savedImpersonation() {
+  try {
+    return window.sessionStorage.getItem(IMPERSONATED_KEY);
+  } catch (_) {
+    return null;
+  }
+}
+function saveImpersonation(admin) {
+  try {
+    if (admin) window.sessionStorage.setItem(IMPERSONATED_KEY, admin);
+    else window.sessionStorage.removeItem(IMPERSONATED_KEY);
+  } catch (_) {
+    // Blocked storage: the banner lasts for this page only.
+  }
+}
+
+// `impersonatedBy`: the admin from the sign-in answer, so the banner never
+// waits for (or depends on) /mail/prefs.
+export function startSession(token, address, impersonatedBy) {
   state.token = token;
   state.address = address || "";
+  state.impersonatedBy = impersonatedBy || null;
   storage("set", token);
+  saveImpersonation(state.impersonatedBy);
   const overlay = el("web-signin");
   if (overlay) overlay.remove();
   document.body.classList.add("web--in");
   el("web-me-name").textContent = state.address || t("Signed in");
-  api("/mail/prefs")
-    .then((prefs) => {
-      state.signature = prefs.signature || "";
-      state.canned = prefs.canned || [];
-      state.labelColors = prefs.label_colors || {};
-      state.folderStyles = prefs.folder_styles || {};
-      if (state.folders.length) renderFolders();
-      if (state.messages.length) renderList();
-      if (!state.address && prefs.address) state.address = prefs.address;
-      el("web-me-name").textContent = prefs.display_name || prefs.mailbox_name || state.address || t("Signed in");
-      showImpersonation(prefs.impersonated_by);
-    })
-    .catch(() => {});
+  showImpersonation(state.impersonatedBy);
+  loadPrefs(token, 0);
   el("web-search").disabled = false;
   el("web-unread-toggle").disabled = false;
   el("web-thread-toggle").disabled = false;
@@ -572,6 +584,32 @@ export function startSession(token, address) {
   loadFolders().then(() => openFolder(state.folder));
   streamMail();
   loadSharedMailboxes();
+}
+
+// Preferences of `token`'s session; an answer that arrives after that
+// session ended is dropped. Retried a few times when it fails.
+function loadPrefs(token, attempt) {
+  api("/mail/prefs")
+    .then((prefs) => {
+      if (state.token !== token) return;
+      state.signature = prefs.signature || "";
+      state.canned = prefs.canned || [];
+      state.labelColors = prefs.label_colors || {};
+      state.folderStyles = prefs.folder_styles || {};
+      if (state.folders.length) renderFolders();
+      if (state.messages.length) renderList();
+      if (!state.address && prefs.address) state.address = prefs.address;
+      el("web-me-name").textContent = prefs.display_name || prefs.mailbox_name || state.address || t("Signed in");
+      if (prefs.impersonated_by) {
+        state.impersonatedBy = prefs.impersonated_by;
+        saveImpersonation(state.impersonatedBy);
+      }
+      // Again: the banner names the address, which a restored session learns here.
+      showImpersonation(state.impersonatedBy);
+    })
+    .catch(() => {
+      if (state.token === token && attempt < 3) window.setTimeout(() => loadPrefs(token, attempt + 1), 5000);
+    });
 }
 
 // An admin signed in as this user: a red banner for the whole session.
@@ -649,6 +687,8 @@ export async function signOut(revoke) {
   if (revoke && state.token) await api("/session", { method: "DELETE" }).catch(() => {});
   state.token = null;
   state.shared = null;
+  state.impersonatedBy = null;
+  saveImpersonation(null);
   document.getElementById("web-impersonation")?.remove();
   el("web-delegated").hidden = true;
   document.getElementById("web-mailbox")?.remove();

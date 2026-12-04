@@ -101,7 +101,9 @@ jobs:
           # scripts/version.sh counts the commits.
           fetch-depth: 0
       - name: Playwright smoke tests (device lab, Chromium)
-        run: RMAIL_BUILD_VERSION=$(sh scripts/version.sh) sh scripts/test-ui.sh
+        run: |
+          version=$(sh scripts/version.sh)
+          RMAIL_BUILD_VERSION=$version sh scripts/test-ui.sh
       - name: Trivy (fixable HIGH/CRITICAL fail the build)
         # The image goes in through stdin: no Docker socket inside the scanner.
         run: |

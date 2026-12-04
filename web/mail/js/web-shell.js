@@ -1,6 +1,6 @@
 // Rmail web client: shell. An ES module; web.js loads every module, then starts them.
 import { api, el, localSetting, shared, state, storage, t, toast } from "/assets/web-core.js";
-import { showSignIn, signOut, startSession } from "/assets/web-signin.js";
+import { savedImpersonation, showSignIn, signOut, startSession } from "/assets/web-signin.js";
 import { loadFolders } from "/assets/web-folders.js";
 import { conversations, isListed, loadMessages, visibleMessages } from "/assets/web-list.js";
 import { openMessage } from "/assets/web-reader.js";
@@ -265,7 +265,7 @@ export function boot() {
   if (impersonation) {
     window.history.replaceState(null, "", window.location.pathname + window.location.search);
     api("/session/impersonate", { method: "POST", body: { code: impersonation[1] } })
-      .then((session) => startSession(session.token, session.address))
+      .then((session) => startSession(session.token, session.address, session.impersonated_by))
       .catch((error) => {
         showSignIn();
         toast(error.message, "error");
@@ -273,7 +273,7 @@ export function boot() {
   } else if (saved) {
     state.token = saved;
     api("/mail/folders")
-      .then(() => startSession(saved, ""))
+      .then(() => startSession(saved, "", savedImpersonation()))
       .catch(() => signOut(false));
   } else {
     showSignIn();

@@ -78,18 +78,34 @@ pub async fn record(
     target: &str,
     detail: serde_json::Value,
 ) {
+    if try_record(pool, headers, client_ip, action, target, detail)
+        .await
+        .is_err()
+    {
+        eprintln!("rmail: admin audit write failed for action {action}");
+    }
+}
+
+/// [`record`] for actions that must not happen unrecorded: `Err` when the
+/// entry was not committed, so the caller refuses.
+pub async fn try_record(
+    pool: &PgPool,
+    headers: &HeaderMap,
+    client_ip: Option<IpAddr>,
+    action: &str,
+    target: &str,
+    detail: serde_json::Value,
+) -> Result<(), sqlx::Error> {
     let target = truncate_target(target);
-    let result = sqlx::query("SELECT rmail.admin_audit_record($1,$2,$3,$4::inet,$5)")
+    sqlx::query("SELECT rmail.admin_audit_record($1,$2,$3,$4::inet,$5)")
         .bind(actor(headers))
         .bind(action)
         .bind(target)
         .bind(client_ip.map(|ip| ip.to_string()))
         .bind(detail)
         .execute(pool)
-        .await;
-    if result.is_err() {
-        eprintln!("rmail: admin audit write failed for action {action}");
-    }
+        .await
+        .map(|_| ())
 }
 
 /// At most [`MAX_TARGET_BYTES`] bytes of `target`, cut at a char boundary.
