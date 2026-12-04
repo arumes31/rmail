@@ -70,11 +70,55 @@ const VERIFY_EVERY: u64 = 7 * 86_400;
 const MAX_PAGE: usize = 100;
 const MAX_SELECTED: usize = 1000;
 
-/// Where a failed verification is announced.
+/// Where a failed verification is announced: every admin's notice address
+/// (from `pool`) plus `to` (`LIMIT_NOTICE_ADMIN`), as the other critical alerts.
+#[derive(Clone)]
 pub struct BackupAlert {
     pub mailer: Arc<dyn crate::alias_forward::AliasForwarder + Send + Sync>,
     pub hostname: String,
-    pub to: String,
+    pub to: Option<String>,
+    pub pool: Option<sqlx::PgPool>,
+}
+
+impl BackupAlert {
+    async fn recipients(&self) -> Vec<String> {
+        let admins = match &self.pool {
+            Some(pool) => crate::ops_health::admin_notify_addresses(pool)
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut recipients = crate::ops_health::notice_recipients(
+            admins,
+            |key| std::env::var(key).ok(),
+            &self.hostname,
+        );
+        recipients.extend(self.to.clone());
+        // One mail per mailbox: compare addresses case-insensitively.
+        recipients.sort_by_key(|address| address.to_ascii_lowercase());
+        recipients.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        recipients
+    }
+
+    fn send(&self, recipients: &[String], subject: &str, body: &str) {
+        for to in recipients {
+            let message = crate::submit::notice_message(
+                &self.hostname,
+                to,
+                subject,
+                body,
+                crate::util::unix_now(),
+            );
+            // Null sender: an alert never bounces back into a loop.
+            if self
+                .mailer
+                .publish(None, std::slice::from_ref(to), &message)
+                .is_err()
+            {
+                eprintln!("rmail: the backup alert mail could not be queued");
+            }
+        }
+    }
 }
 
 pub struct BackupWeb {
@@ -138,29 +182,23 @@ impl BackupWeb {
             .with_state(self)
     }
 
-    /// The one place a failed verification is announced: a mail to
-    /// `LIMIT_NOTICE_ADMIN` through the queue (switch to a shared ops alert
-    /// helper here once there is one).
+    /// The one place a failed verification is announced (see [`BackupAlert`]).
     fn alert(&self, subject: &str, body: &str) {
         eprintln!("rmail: {subject}");
-        let Some(alert) = &self.alert else {
+        let Some(alert) = self.alert.clone() else {
             return;
         };
-        let message = crate::submit::notice_message(
-            &alert.hostname,
-            &alert.to,
-            subject,
-            body,
-            crate::util::unix_now(),
-        );
-        // Null sender: an alert never bounces back into a loop.
-        if alert
-            .mailer
-            .publish(None, std::slice::from_ref(&alert.to), &message)
-            .is_err()
-        {
-            eprintln!("rmail: the backup alert mail could not be queued");
-        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            eprintln!("rmail: the backup alert mail could not be queued (no runtime)");
+            return;
+        };
+        let (subject, body) = (subject.to_owned(), body.to_owned());
+        runtime.spawn(async move {
+            let recipients = alert.recipients().await;
+            // Spool writes fsync: keep them off the async workers.
+            let _ =
+                tokio::task::spawn_blocking(move || alert.send(&recipients, &subject, &body)).await;
+        });
     }
 }
 
@@ -805,6 +843,54 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Outbox(Mutex<Vec<Vec<String>>>);
+
+    impl crate::alias_forward::AliasForwarder for Outbox {
+        fn publish(
+            &self,
+            sender: Option<&str>,
+            recipients: &[String],
+            _message: &[u8],
+        ) -> Result<(), crate::alias_forward::ForwardError> {
+            assert!(sender.is_none(), "alerts use the null sender");
+            self.0.lock().unwrap().push(recipients.to_vec());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_alert_goes_to_each_recipient_once() {
+        let outbox = Arc::new(Outbox::default());
+        let alert = BackupAlert {
+            mailer: outbox.clone(),
+            hostname: "mx.test".into(),
+            to: Some("ops@x.test".into()),
+            pool: None,
+        };
+        let recipients = alert.recipients().await;
+        let twice = BackupAlert {
+            to: Some("OPS@X.TEST".into()),
+            ..alert.clone()
+        };
+        let mut both = recipients.clone();
+        both.extend(twice.recipients().await);
+        both.sort_by_key(|a| a.to_ascii_lowercase());
+        both.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        assert_eq!(both.len(), recipients.len(), "case-insensitive");
+        assert!(recipients.contains(&"ops@x.test".to_owned()));
+        let mut sorted = recipients.clone();
+        sorted.dedup();
+        assert_eq!(sorted, recipients, "deduplicated");
+        alert.send(&recipients, "subject", "body");
+        let sent = outbox.0.lock().unwrap().clone();
+        assert_eq!(sent.len(), recipients.len());
+        assert!(
+            sent.iter().all(|one| one.len() == 1),
+            "one mail per recipient"
+        );
+    }
 
     #[test]
     fn prune_keeps_the_newest_complete_backups_only() {

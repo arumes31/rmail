@@ -1238,17 +1238,19 @@ async fn serve() -> Result<(), String> {
                             )
                         })
                         .map(|backups| {
-                            // A failed weekly verification mails the limit-notice admin.
-                            let alert = rmail::submit::LimitNotices::from_lookup(
+                            // A failed weekly verification mails every admin notice
+                            // address and the limit-notice admin.
+                            let to = rmail::submit::LimitNotices::from_lookup(
                                 |key| std::env::var(key).ok(),
                                 &config.mail_hostname,
                             )
                             .ok()
-                            .and_then(|notices| notices.admin)
-                            .map(|to| rmail::backup_web::BackupAlert {
+                            .and_then(|notices| notices.admin);
+                            let alert = Some(rmail::backup_web::BackupAlert {
                                 mailer: alert_mailer.clone(),
                                 hostname: config.mail_hostname.clone(),
                                 to,
+                                pool: Some(pool.clone()),
                             });
                             let backups = std::sync::Arc::new(backups.with_alert(alert));
                             services
