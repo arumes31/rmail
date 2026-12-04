@@ -470,21 +470,31 @@
   nobody knows, so it cannot sign in (an admin who sets a password can sign in
   as it, e.g. to read its mail). When a user of the resource's domain invites
   it (web calendar, CalDAV, ActiveSync or a client that mails invitations
-  itself through submission), the resource answers at once: a free slot (its
-  calendar over the next 366 days, every instance of a series) is filed in
+  itself through submission), the resource answers: a free slot is filed in
   its calendar and accepted, a taken one is declined with a comment naming
-  only the time of the booking in the way. Updates move the booking (or give
-  it up when the new time is taken), cancellations remove it. Only mail
-  submitted by the signed-in organiser (or one of its send-as aliases) of the
-  same domain books, decided by the submission login, never by a header:
-  invitations from other domains or from outside, and any delivered mail,
-  are just filed in the resource's mailbox and change nothing. Anyone in the
-  domain can book. A REQUEST for single instances only is left as mail. A
-  series with recurrence the check cannot expand (see free/busy) is declined
-  ("Recurrence rule not supported by automatic booking; please book single
-  occurrences or contact the resource manager"), and such a series already in
-  the resource calendar blocks every slot from its first instance on, so a
-  resource is never double-booked.
+  only the time of the booking in the way. Every instance of the request is
+  checked against every booking over the request's whole span, and a booking
+  always occupies the resource, even one marked "show as free". Updates move
+  the booking (or give it up when the new time is taken), cancellations
+  remove it. Requests the check cannot cover completely are declined with a
+  comment instead of guessed: no end or nothing ahead, an open-ended series
+  (no COUNT or UNTIL), a series reaching more than five years past its start
+  or over 500 instances, recurrence the expander cannot handle (BYMONTHDAY,
+  BYSETPOS, monthly or yearly BYDAY, RDATE: "Recurrence rule not supported by
+  automatic booking; please book single occurrences or contact the resource
+  manager"), or a resource calendar too full to read for that span. Such a
+  series already in a resource calendar blocks every slot from its first
+  instance on, so a resource is never double-booked. Check and write hold a
+  file lock in the resource's calendar folder, also across instances sharing
+  the data directory. Only mail sent by the signed-in organiser (or one of
+  its send-as aliases) of the same domain books, decided by the submission
+  login, never by a header. Immediate sends book in submission; scheduled
+  sends ("Send later", and the undo-send hold) book when the queue releases
+  them, as the mailbox that scheduled them, so a send cancelled in time books
+  nothing. Invitations from other domains or from outside, and any delivered
+  mail, are just filed in the resource's mailbox and change nothing. Anyone
+  in the domain can book. A REQUEST for single instances only is left as
+  mail.
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
   The certificates page shows expiry, issuer, names and, with ACME, the last
