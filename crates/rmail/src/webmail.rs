@@ -1880,6 +1880,17 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         )
         .unwrap();
         assert!(check(raw(&good), &down).await.is_none());
+        // A List-Unsubscribe added on top of a validly signed message: DKIM
+        // still verifies (it covers the bottom one), so one-click must refuse.
+        let injected =
+            format!("{auth}{good}List-Unsubscribe: <https://evil.example/x>\r\n{head}\r\n{body}");
+        assert!(check(injected, &dns).await.is_none());
+        // A signature that does not cover From does not count (RFC 6376 5.4).
+        let no_from = sign(
+            "shop.example",
+            &[" list-unsubscribe", "list-unsubscribe-post", "subject"],
+        );
+        assert!(check(raw(&no_from), &dns).await.is_none());
     }
 
     #[tokio::test]

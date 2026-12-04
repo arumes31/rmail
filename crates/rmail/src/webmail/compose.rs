@@ -772,6 +772,9 @@ pub(crate) fn compose_draft(from: &str, draft: PhoneDraft) -> Result<Vec<u8>, &'
 }
 
 /// A scheduled send of the signed-in user still waiting in the queue.
+/// A scheduled send due within this many seconds can no longer be cancelled.
+const CANCEL_MARGIN_SECS: u64 = 2;
+
 pub(super) fn own_scheduled(job: &crate::queue_spool::QueueJob, address: &str, now: u64) -> bool {
     job.held(now)
         && job
@@ -849,7 +852,10 @@ pub(super) async fn cancel_scheduled(
     blocking(move || {
         let gone = || reply(StatusCode::NOT_FOUND, "no such scheduled message");
         let job = spool.load(&request.id).map_err(|_| gone())?;
-        if !own_scheduled(&job, &address, crate::util::unix_now()) {
+        // A margin: a job due this instant may already be with the queue worker.
+        // shortcut: not a claim; a cancel stalled > CANCEL_MARGIN_SECS between this
+        // check and the remove can still lose to the worker. Upgrade with a spool lease.
+        if !own_scheduled(&job, &address, crate::util::unix_now() + CANCEL_MARGIN_SECS) {
             return Err(gone());
         }
         spool.remove(&job.id).map_err(|_| gone())?;
