@@ -135,7 +135,9 @@
   "never delete", or "use the parent folder's
   policy". The server applies policies hourly by arrival date (at most 10,000
   messages per mailbox and run); they are stored with the webmail preferences
-  and follow a folder when it is renamed or deleted. Pins and
+  and follow a folder when it is renamed or deleted; an ID file
+  (`rmail-folder-id` in the folder's Maildir directory) ties each policy to its
+  folder, so a recreated folder of the same name gets none. Pins and
   labels are IMAP keywords, stored per folder in Dovecot's `dovecot-keywords`
   format (at most 26 per folder), so IMAP apps and migrated Dovecot mail share them.
   A message can become a To Do task (its note links back to the message) or

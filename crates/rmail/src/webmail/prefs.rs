@@ -702,16 +702,22 @@ pub(super) async fn set_folder_policy(
         Err(response) => return response,
     };
     let folder = request.name.clone();
-    let validity = match tokio::task::spawn_blocking(move || {
+    let identity = match tokio::task::spawn_blocking(move || {
         // Own folders only: the job never touches a shared mailbox.
         if mailbox.is_shared_folder(&folder) {
             return Err(MailboxError::NotFound);
         }
-        mailbox.uid_validity(&folder)
+        let Some(validity) = mailbox.uid_validity(&folder)? else {
+            return Ok(None);
+        };
+        let root = mailbox.own_maildir().ok_or(MailboxError::Unavailable)?;
+        let id = crate::folder_policy::folder_id(root, &folder, true)
+            .ok_or(MailboxError::Unavailable)?;
+        Ok(Some((validity, id)))
     })
     .await
     {
-        Ok(Ok(Some(validity))) => validity,
+        Ok(Ok(Some(identity))) => identity,
         Ok(Ok(None) | Err(MailboxError::NotFound)) => {
             return reply(StatusCode::BAD_REQUEST, "check the folder name");
         }
@@ -725,8 +731,8 @@ pub(super) async fn set_folder_policy(
     // INBOX matches in any case; the job looks it up as `INBOX`.
     let name = crate::folder_policy::canonical(&name);
     // Binds the policy to this folder: a later folder of the same name
-    // (recreated, or renamed over IMAP) gets a new UIDVALIDITY and no policy.
-    policy.uid_validity = validity;
+    // (recreated, or renamed over IMAP) has no such ID marker and no policy.
+    (policy.uid_validity, policy.folder_id) = identity;
     let result = update_policies(pool, &address, move |policies| {
         if policy.is_empty() {
             policies.remove(&name);
@@ -793,8 +799,8 @@ pub(super) async fn update_policies(
 }
 
 /// After a folder rename (`to`) or delete (`None`): move or drop the policies
-/// of the folder and its subfolders. (Should this fail, the UIDVALIDITY in each
-/// policy still keeps a new folder of the old name from inheriting it.)
+/// as [`crate::folder_policy::follow`] says. (Should this fail, the folder ID
+/// in each policy still keeps a new folder of the old name from inheriting it.)
 pub(super) async fn follow_policies(
     state: &WebmailState,
     headers: &HeaderMap,
@@ -806,21 +812,7 @@ pub(super) async fn follow_policies(
     };
     let (from, to) = (from.to_owned(), to.map(str::to_owned));
     let result = update_policies(pool, &address, move |policies| {
-        let moved: Vec<String> = policies
-            .keys()
-            .filter(|name| crate::folder_policy::within(name, &from))
-            .cloned()
-            .collect();
-        if moved.is_empty() {
-            return false;
-        }
-        for name in moved {
-            let policy = policies.remove(&name);
-            if let (Some(to), Some(policy)) = (&to, policy) {
-                policies.insert(format!("{to}{}", &name[from.len()..]), policy);
-            }
-        }
-        true
+        crate::folder_policy::follow(policies, &from, to.as_deref())
     })
     .await;
     if result.is_err() {
