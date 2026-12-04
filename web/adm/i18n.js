@@ -1058,6 +1058,7 @@
     Before: "Vor",
     Why: "Warum",
     Timeline: "Zeitverlauf",
+    partial: "teilweise",
     "State: {state}": "Status: {state}",
     "+{n} s": "+{n} s",
     "+{n} min": "+{n} Min.",

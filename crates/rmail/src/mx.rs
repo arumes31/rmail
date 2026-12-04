@@ -1496,7 +1496,12 @@ impl MxSink {
             ));
             match verdict {
                 Ok(verdict) => {
-                    filtered = verdict.headers.into_bytes();
+                    filtered = Vec::new();
+                    // Provenance for digest release links: the spam filter held it.
+                    if verdict.quarantine {
+                        filtered.extend_from_slice(crate::quarantine_store::SPAM_HOLD.as_bytes());
+                    }
+                    filtered.extend_from_slice(verdict.headers.as_bytes());
                     filtered.extend_from_slice(message);
                     message = &filtered;
                     spam_quarantine = verdict.quarantine;
@@ -1828,7 +1833,12 @@ async fn scan_retry_one(
     merge_classifier(&mut verdict, outcome);
     match (verdict.quarantine, quarantine) {
         (true, Some(store)) => {
-            let message = [verdict.headers.as_bytes(), &payload].concat();
+            let message = [
+                crate::quarantine_store::SPAM_HOLD.as_bytes(),
+                verdict.headers.as_bytes(),
+                &payload,
+            ]
+            .concat();
             store.hold(sender.as_deref(), &recipients, &message)?;
             scan.delete(&item.id, None)?;
         }
@@ -3252,9 +3262,20 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut command = [0u8; 10];
-            stream.read_exact(&mut command).unwrap();
+            // The verdict cache asks for the signature version first.
+            let mut stream = loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut command = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read_exact(&mut byte).is_ok() && byte[0] != 0 {
+                    command.push(byte[0]);
+                }
+                if command == b"zVERSION" {
+                    let _ = stream.write_all(b"ClamAV 1.4.0/1\0");
+                    continue;
+                }
+                break stream;
+            };
             loop {
                 let mut length = [0u8; 4];
                 stream.read_exact(&mut length).unwrap();

@@ -17,20 +17,20 @@
   marked `unscanned` right away. The classifier judges the HTML part when
   there is one (what mail clients show), and it sees rmail's own
   SPF/DKIM/DMARC results.
-  ClamAV results for attachments are cached: a clean attachment (canonical
-  base64, 16 KiB or more) is remembered by the SHA-256 of its content for 24
-  hours (at most 10,000 in memory; infected files and errors never; all of
-  them forgotten when the ClamAV signature version changes). A message whose
-  cacheable attachments are all known clean is scanned without their bodies
-  (headers, text and every other part still are); any other message is
-  scanned whole, and its new attachments once more on their own in the
-  background to fill the cache.
-  Quarantine digests give each spam-score item a one-click release link
+  Clean ClamAV verdicts are cached by the SHA-256 of the exact message
+  bytes for 24 hours (at most 10,000 in memory; infected mail and errors
+  never; all forgotten when the ClamAV signature version changes), so one
+  message to many recipients or a resend is scanned once. Attachments are
+  not cached on their own: ClamAV has mail-context signatures, so a clean
+  verdict for a file alone does not clear the message it travels in.
+  Quarantine digests give each item the spam filter held (marked
+  `X-Rmail-Hold: spam` at hold time) a one-click release link
   (valid 7 days, signed with a key derived from `RMAIL_SECRET_KEY_FILE`). It
   opens a confirm page (opening it changes nothing); its button releases
   that one message to that recipient, trains it as ham, and works once.
-  Phishing verdicts and mail-rule (admin policy) holds get no link and the
-  endpoint refuses them; mail-rule holds show as reason `policy`.
+  Phishing verdicts, mail-rule (admin policy) holds, imported entries and
+  entries held before this marker existed get no link and the endpoint
+  refuses them; mail-rule holds show as reason `policy`.
 - **Login protection**: failed logins count per client and account
   (throttle) and per address (IMAP/ManageSieve bans). Password spraying is
   detected over IMAP, SMTP AUTH, webmail, ManageSieve, DAV and ActiveSync:
@@ -478,7 +478,9 @@
   greylisting are traced with the client address, at most 20 per client and
   minute plus one "N more suppressed" row; a "why" column explains each
   refusal in plain English; filters by sender, recipient, Message-ID, client
-  IP and time; a row opens a timeline of every event of that message), login audit, backup/restore
+  IP and time; a row opens a timeline of every event of that message, done
+  only once every recipient was delivered, bounced or refused, else
+  `partial`), login audit, backup/restore
   and encrypted secrets at rest (`RMAIL_SECRET_KEY_FILE`). The key file is
   required: without it rmail does not start, unless
   `RMAIL_ALLOW_PLAINTEXT_SECRETS=true` (labs and tests), which stores admin

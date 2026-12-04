@@ -833,12 +833,9 @@ impl RecipientSink for SubmitSink {
             .block_on(auth.authenticate_mail_client(login, password))
         {
             Ok(Some(grant)) => grant,
-            Ok(None)
-            | Err(
-                SmtpAuthError::InvalidInput
-                | SmtpAuthError::LimitExceeded
-                | SmtpAuthError::UnsupportedCredential,
-            ) => {
+            // Size or cost limits: no password verdict, not counted as spraying.
+            Err(SmtpAuthError::LimitExceeded) => return AuthResult::Rejected,
+            Ok(None) | Err(SmtpAuthError::InvalidInput | SmtpAuthError::UnsupportedCredential) => {
                 throttle.fail_login(&keys);
                 return AuthResult::Rejected;
             }

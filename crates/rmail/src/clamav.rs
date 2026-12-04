@@ -226,45 +226,24 @@ impl ClamAvClient {
     }
 }
 
-/// Attachment scan cache for [`ClamAvClient::scan_message`].
+/// Cache of clean verdicts for [`ClamAvClient::scan_message`].
 ///
-/// Clean verdicts of attachments are kept by SHA-256 of their decoded bytes
+/// Clean verdicts are kept by SHA-256 of the exact message bytes scanned,
 /// for [`CACHE_TTL_SECS`], at most [`CACHE_ENTRIES`] (least recently used
-/// dropped first), in memory only. Infected results and errors are never
-/// cached, and the whole cache is dropped when the daemon's `VERSION`
-/// (engine and signature database), checked every [`VERSION_CHECK_SECS`],
-/// changes or cannot be read.
+/// dropped first), in memory only. Identical messages (one message to many
+/// recipients, resends, retries after a deferral) are scanned once. Infected
+/// results and errors are never cached, and the whole cache is dropped when
+/// the daemon's `VERSION` (engine and signature database), checked every
+/// [`VERSION_CHECK_SECS`], changes or cannot be read.
 ///
-/// A hit saves work only when every cacheable attachment of a message is a
-/// hit: then the message is scanned with those attachment bodies cut out
-/// (headers, text and HTML parts and any other part stay). Otherwise the
-/// whole message is scanned as before, and after a clean verdict the
-/// uncached attachments are scanned once more on their own, in the
-/// background, to fill the cache.
-///
-/// Trade-off: a repeated attachment costs one extra scan the first time it
-/// is seen and none for 24 hours after that (newsletters, invoices and
-/// forwards repeat the same files). What is not rescanned is exactly bytes
-/// ClamAV already found clean with the same signatures; a signature added
-/// for them within the day is missed until the database version changes,
-/// which clears the cache. Only canonical base64 bodies of at least
-/// [`MIN_CACHED_BYTES`] qualify, so our decoding cannot differ from a mail
-/// client's; any parse doubt (overlapping or foreign ranges) scans the
-/// whole message.
-#[derive(Debug)]
+/// Why not per attachment: ClamAV has mail-context signatures (they match
+/// on headers, MIME structure or several parts together), so a clean verdict
+/// for an attachment scanned on its own says nothing about the message it
+/// travels in. Every byte of every message is therefore scanned at least
+/// once per signature version; only a byte-identical message is skipped.
+#[derive(Debug, Default)]
 pub struct ScanCache {
     state: std::sync::Mutex<CacheState>,
-    /// Background attachment scans running at once (fills are skipped beyond).
-    fills: std::sync::Arc<tokio::sync::Semaphore>,
-}
-
-impl Default for ScanCache {
-    fn default() -> Self {
-        Self {
-            state: Default::default(),
-            fills: std::sync::Arc::new(tokio::sync::Semaphore::new(FILLS)),
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -272,7 +251,7 @@ struct CacheState {
     /// Daemon version the entries belong to, and when it was last read.
     version: Option<String>,
     checked_at: u64,
-    /// Bumped on every clear; a fill started before is not stored.
+    /// Bumped on every clear; a scan started before is not stored.
     generation: u64,
     /// SHA-256 -> (stored at, last used tick).
     entries: std::collections::HashMap<[u8; 32], (u64, u64)>,
@@ -282,9 +261,6 @@ struct CacheState {
 pub const CACHE_TTL_SECS: u64 = 24 * 3600;
 pub const CACHE_ENTRIES: usize = 10_000;
 pub const VERSION_CHECK_SECS: u64 = 600;
-/// Smaller attachments stay in the scanned message: caching them saves little.
-pub const MIN_CACHED_BYTES: usize = 16 * 1024;
-const FILLS: usize = 2;
 
 impl ScanCache {
     fn hit(&self, hash: &[u8; 32], now: u64) -> bool {
@@ -330,12 +306,12 @@ impl ScanCache {
         state.entries.insert(hash, (now, tick));
     }
 
-    /// The generation to fill under when the daemon still runs `version`;
-    /// a different version clears the cache first.
+    /// The generation to store under while the daemon runs `version`;
+    /// a different (or unknown) version clears the cache first.
     fn set_version(&self, version: Option<String>, now: u64) -> Option<u64> {
         let mut state = self.state.lock().ok()?;
         state.checked_at = now;
-        if state.version != version {
+        if state.version != version || version.is_none() {
             state.entries.clear();
             state.generation += 1;
             state.version = version.clone();
@@ -351,91 +327,19 @@ impl ScanCache {
     }
 }
 
-/// A cacheable attachment: its raw body's byte range in the message and the
-/// SHA-256 and bytes of its decoded content.
-struct Attachment {
-    range: std::ops::Range<usize>,
-    hash: [u8; 32],
-    decoded: Vec<u8>,
-}
-
-/// Canonical base64 (only the alphabet and line breaks, correct padding,
-/// no trailing bits), else `None`: one meaning for every decoder.
-fn strict_base64(body: &[u8]) -> Option<Vec<u8>> {
-    use base64::Engine as _;
-    let compact: Vec<u8> = body
-        .iter()
-        .copied()
-        .filter(|b| *b != b'\r' && *b != b'\n')
-        .collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(compact)
-        .ok()
-}
-
-/// The cacheable attachments of `message` in order, or `None` when there is
-/// none or the structure is in doubt (then the whole message is scanned).
-fn cacheable_attachments(message: &[u8]) -> Option<Vec<Attachment>> {
-    use sha2::{Digest, Sha256};
-    let mut found = Vec::new();
-    let mut doubt = false;
-    let start = message.as_ptr() as usize;
-    crate::mime::deep_leaves(message, &mut |headers, media_type, body| {
-        let encoding = crate::mime::header(headers, "content-transfer-encoding").unwrap_or("");
-        if !encoding.trim().eq_ignore_ascii_case("base64")
-            || media_type.starts_with("text/")
-            || media_type.starts_with("message/")
-            || media_type.starts_with("multipart/")
-            || body.len() < MIN_CACHED_BYTES
-        {
-            return;
-        }
-        let Some(decoded) = strict_base64(body) else {
-            return;
-        };
-        let offset = (body.as_ptr() as usize).wrapping_sub(start);
-        if offset
-            .checked_add(body.len())
-            .is_none_or(|end| end > message.len())
-        {
-            doubt = true;
-            return;
-        }
-        found.push(Attachment {
-            range: offset..offset + body.len(),
-            hash: Sha256::digest(&decoded).into(),
-            decoded,
-        });
-    });
-    found.sort_by_key(|a| a.range.start);
-    let overlapping = found.windows(2).any(|w| w[0].range.end > w[1].range.start);
-    (!doubt && !overlapping && !found.is_empty()).then_some(found)
-}
-
-/// `message` without the bytes of `attachments` (sorted, disjoint).
-fn without(message: &[u8], attachments: &[Attachment]) -> Vec<u8> {
-    let mut reduced = Vec::with_capacity(message.len());
-    let mut at = 0;
-    for attachment in attachments {
-        reduced.extend_from_slice(&message[at..attachment.range.start]);
-        at = attachment.range.end;
-    }
-    reduced.extend_from_slice(&message[at..]);
-    reduced
-}
-
 impl ClamAvClient {
-    /// [`Self::scan`] of a whole message, using the attachment cache (see
-    /// [`ScanCache`]). Same verdicts; any cache or parse doubt scans the
-    /// whole message.
+    /// [`Self::scan`] of a whole message, skipping a byte-identical message
+    /// found clean under the same signature version (see [`ScanCache`]).
     pub async fn scan_message(&self, message: &[u8]) -> ScanResult {
         self.scan_message_at(message, crate::util::unix_now()).await
     }
 
     async fn scan_message_at(&self, message: &[u8], now: u64) -> ScanResult {
-        let Some(attachments) = cacheable_attachments(message) else {
-            return self.scan(message).await;
-        };
+        use sha2::{Digest, Sha256};
+        // Limits first: an oversized message is an error, cached or not.
+        if let Err(error) = self.check_limits(message.len()) {
+            return ScanResult::Error(error);
+        }
         let generation = match self.cache.fresh(now) {
             Some(generation) => generation,
             None => {
@@ -447,33 +351,13 @@ impl ClamAvClient {
         let Some(generation) = generation else {
             return self.scan(message).await;
         };
-        let misses: Vec<Attachment> = attachments
-            .iter()
-            .filter(|a| !self.cache.hit(&a.hash, now))
-            .map(|a| Attachment {
-                range: a.range.clone(),
-                hash: a.hash,
-                decoded: a.decoded.clone(),
-            })
-            .collect();
-        if misses.is_empty() {
-            return self.scan(&without(message, &attachments)).await;
+        let hash: [u8; 32] = Sha256::digest(message).into();
+        if self.cache.hit(&hash, now) {
+            return ScanResult::Clean;
         }
         let verdict = self.scan(message).await;
-        // Fill only after a clean whole-message verdict, and only with what
-        // an attachment's own scan finds clean.
-        if verdict == ScanResult::Clean
-            && let Ok(permit) = self.cache.fills.clone().try_acquire_owned()
-        {
-            let client = self.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                for attachment in misses {
-                    if client.scan(&attachment.decoded).await == ScanResult::Clean {
-                        client.cache.insert(attachment.hash, generation, now);
-                    }
-                }
-            });
+        if verdict == ScanResult::Clean {
+            self.cache.insert(hash, generation, now);
         }
         verdict
     }
@@ -757,73 +641,43 @@ mod tests {
         }
     }
 
-    fn base64_lines(data: &[u8]) -> String {
-        use base64::Engine as _;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(data);
-        encoded
-            .as_bytes()
-            .chunks(76)
-            .map(|line| format!("{}\r\n", std::str::from_utf8(line).unwrap()))
-            .collect()
+    fn message(text: &str) -> Vec<u8> {
+        format!("Subject: s\r\nMessage-ID: <a@b>\r\n\r\n{text}\r\n").into_bytes()
     }
 
-    fn with_attachment(text: &str, attachment: &str) -> Vec<u8> {
-        format!(
-            "Subject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
-             --b\r\nContent-Type: text/plain\r\n\r\n{text}\r\n\
-             --b\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\n\
-             Content-Transfer-Encoding: base64\r\n\r\n{attachment}--b--\r\n"
-        )
-        .into_bytes()
-    }
-
-    fn pdf(marker: &[u8]) -> Vec<u8> {
-        let mut data = vec![b'%'; MIN_CACHED_BYTES + 100];
-        data[10..10 + marker.len()].copy_from_slice(marker);
-        data
-    }
-
-    /// Wait until the background fill stored `count` entries.
-    async fn filled(client: &ClamAvClient, count: usize) {
-        for _ in 0..200 {
-            if client.cache.state.lock().unwrap().entries.len() >= count {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("cache not filled");
+    fn scans(scanned: &Mutex<Vec<Vec<u8>>>) -> usize {
+        scanned.lock().unwrap().len()
     }
 
     #[tokio::test]
-    async fn a_cached_clean_attachment_is_not_scanned_again() {
+    async fn an_identical_clean_message_is_scanned_once_per_day() {
         let Fake {
             scanned, client, ..
         } = fake().await;
-        let attachment = pdf(b"report");
-        let first = with_attachment("hello", &base64_lines(&attachment));
-        // Miss: the whole message as before, then the attachment on its own.
+        let first = message("hello");
         assert_eq!(
             client.scan_message_at(&first, 1_000).await,
             ScanResult::Clean
         );
-        filled(&client, 1).await;
-        assert_eq!(scanned.lock().unwrap()[0], first);
-        assert_eq!(scanned.lock().unwrap()[1], attachment);
-        // Hit: another message with the same file scans only the rest.
-        let second = with_attachment("other text with EICAR", &base64_lines(&attachment));
-        let verdict = client.scan_message_at(&second, 2_000).await;
         assert_eq!(
-            verdict,
-            ScanResult::Infected("Eicar-Test".into()),
-            "the text is still scanned"
+            scanned.lock().unwrap()[0],
+            first,
+            "the whole message is scanned"
         );
-        let reduced = scanned.lock().unwrap().last().unwrap().clone();
-        assert!(reduced.len() < 1_000, "{}", reduced.len());
-        assert!(String::from_utf8_lossy(&reduced).contains("Content-Disposition: attachment"));
-        // After 24 hours the entry has expired: the whole message again.
-        let count = scanned.lock().unwrap().len();
+        // The same bytes again (another recipient, a resend): no scan.
+        assert_eq!(
+            client.scan_message_at(&first, 1_100).await,
+            ScanResult::Clean
+        );
+        assert_eq!(scans(&scanned), 1);
+        // One byte different: scanned in full.
+        let other = message("hellp");
+        client.scan_message_at(&other, 1_200).await;
+        assert_eq!(scans(&scanned), 2);
+        assert_eq!(scanned.lock().unwrap()[1], other);
+        // After 24 hours the entry has expired.
         client.scan_message_at(&first, 1_000 + CACHE_TTL_SECS).await;
-        assert_eq!(scanned.lock().unwrap()[count], first);
+        assert_eq!(scans(&scanned), 3);
     }
 
     #[tokio::test]
@@ -831,25 +685,40 @@ mod tests {
         let Fake {
             scanned, client, ..
         } = fake().await;
-        let settle = || tokio::time::sleep(Duration::from_millis(200));
-        // The fake does not decode MIME, so these whole messages pass; the
-        // attachments' own scans find the virus / fail, and stay uncached.
-        for marker in [b"EICAR".as_slice(), b"BROKEN"] {
-            let message = with_attachment("hi", &base64_lines(&pdf(marker)));
-            assert_eq!(client.scan_message_at(&message, 1).await, ScanResult::Clean);
+        for text in ["EICAR", "BROKEN"] {
+            let bad = message(text);
+            for _ in 0..2 {
+                assert_ne!(client.scan_message_at(&bad, 1).await, ScanResult::Clean);
+            }
         }
-        settle().await;
-        assert_eq!(scanned.lock().unwrap().len(), 4);
+        assert_eq!(scans(&scanned), 4, "every attempt was scanned");
         assert!(client.cache.state.lock().unwrap().entries.is_empty());
-        // An infected whole message fills nothing.
-        let infected = with_attachment("EICAR", &base64_lines(&pdf(b"fine")));
-        assert!(matches!(
-            client.scan_message_at(&infected, 1).await,
-            ScanResult::Infected(_)
-        ));
-        settle().await;
-        assert_eq!(scanned.lock().unwrap().len(), 5);
-        assert!(client.cache.state.lock().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_messages_fail_before_the_cache() {
+        let Fake {
+            scanned, client, ..
+        } = fake().await;
+        let small = ClamAvClient {
+            config: ClamAvConfig {
+                max_message_bytes: 16,
+                ..client.config.clone()
+            },
+            cache: client.cache.clone(),
+        };
+        let big = message("far more than sixteen bytes");
+        assert_eq!(
+            small.scan_message_at(&big, 1).await,
+            ScanResult::Error(ScanError::MessageTooLarge)
+        );
+        // A cached clean verdict for the same bytes does not bypass the limit.
+        client.scan_message_at(&big, 1).await;
+        assert_eq!(
+            small.scan_message_at(&big, 2).await,
+            ScanResult::Error(ScanError::MessageTooLarge)
+        );
+        assert_eq!(scans(&scanned), 1);
     }
 
     #[tokio::test]
@@ -859,49 +728,25 @@ mod tests {
             scanned,
             client,
         } = fake().await;
-        let message = with_attachment("hi", &base64_lines(&pdf(b"x")));
-        client.scan_message_at(&message, 1_000).await;
-        filled(&client, 1).await;
-        // Same version within the check interval: a hit.
-        client.scan_message_at(&message, 1_100).await;
-        assert_ne!(*scanned.lock().unwrap().last().unwrap(), message);
+        let mail = message("hi");
+        client.scan_message_at(&mail, 1_000).await;
+        client.scan_message_at(&mail, 1_100).await;
+        assert_eq!(scans(&scanned), 1, "same version: a hit");
         *version.lock().unwrap() = "ClamAV 1.4.0/27001".to_owned();
-        // Not yet re-checked: still the old entries.
-        client.scan_message_at(&message, 1_200).await;
-        assert_ne!(*scanned.lock().unwrap().last().unwrap(), message);
-        // Re-checked: the new database clears the cache, the whole message is scanned.
-        let count = scanned.lock().unwrap().len();
+        // Not yet re-checked: still the old entry.
+        client.scan_message_at(&mail, 1_200).await;
+        assert_eq!(scans(&scanned), 1);
+        // Re-checked: the new database clears the cache.
         client
-            .scan_message_at(&message, 1_000 + VERSION_CHECK_SECS)
+            .scan_message_at(&mail, 1_000 + VERSION_CHECK_SECS)
             .await;
-        assert_eq!(scanned.lock().unwrap()[count], message);
+        assert_eq!(scans(&scanned), 2);
         // A daemon that cannot tell its version: no cache use at all.
         *version.lock().unwrap() = String::new();
-        filled(&client, 1).await;
-        let count = scanned.lock().unwrap().len();
-        client
-            .scan_message_at(&message, 1_000 + 3 * VERSION_CHECK_SECS)
-            .await;
-        assert_eq!(scanned.lock().unwrap()[count], message);
+        let later = 1_000 + 3 * VERSION_CHECK_SECS;
+        client.scan_message_at(&mail, later).await;
+        client.scan_message_at(&mail, later + 1).await;
+        assert_eq!(scans(&scanned), 4);
         assert!(client.cache.state.lock().unwrap().entries.is_empty());
-    }
-
-    #[test]
-    fn only_canonical_large_base64_parts_are_cacheable() {
-        let big = base64_lines(&pdf(b"x"));
-        let message = with_attachment("hi", &big);
-        let found = cacheable_attachments(&message).unwrap();
-        assert_eq!(found.len(), 1);
-        // The raw body, without the line break that belongs to the boundary.
-        assert_eq!(&message[found[0].range.clone()], big.trim_end().as_bytes());
-        // The reduced message keeps every header and the text part.
-        let reduced = without(&message, &found);
-        assert!(reduced.starts_with(b"Subject: s\r\n"));
-        assert!(String::from_utf8_lossy(&reduced).contains("\r\nhi\r\n"));
-        // Non-canonical base64 (a stray byte), small parts and plain text: none.
-        let stray = format!("!{big}");
-        assert!(cacheable_attachments(&with_attachment("hi", &stray)).is_none());
-        assert!(cacheable_attachments(&with_attachment("hi", "aGVsbG8=\r\n")).is_none());
-        assert!(cacheable_attachments(b"Subject: x\r\n\r\nplain\r\n").is_none());
     }
 }

@@ -418,7 +418,7 @@ impl LoginKeys {
             client_login: format!("login:{}|{login}", bucket.as_deref().unwrap_or("-")),
             client: bucket.map(|bucket| format!("ip:{bucket}")),
             account: format!("account:{login}"),
-            peer: client,
+            peer: client.map(crate::login_audit::canonical),
             recorded: Default::default(),
         }
     }

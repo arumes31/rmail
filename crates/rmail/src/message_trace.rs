@@ -710,6 +710,27 @@ async fn timeline(
         })
         .collect();
     let mut outcome = message_outcome(&steps);
+    let per_recipient: Vec<(String, Vec<String>)> = events
+        .iter()
+        .map(|e| {
+            let recipients = e["recipients"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|r| r.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                e["event"].as_str().unwrap_or_default().to_owned(),
+                recipients,
+            )
+        })
+        .collect();
+    if let Some((state, done)) = recipient_state(&per_recipient) {
+        outcome["state"] = json!(state);
+        outcome["done"] = json!(done);
+    }
     outcome["events"] = serde_json::Value::Array(events);
     Json(outcome).into_response()
 }
@@ -746,6 +767,35 @@ pub fn message_outcome(events: &[(String, String, String)]) -> serde_json::Value
         "tls": null,
         "events": events.iter().map(|(at, event, detail)| json!({ "at": at, "event": event, "detail": detail })).collect::<Vec<_>>(),
     })
+}
+
+/// The state over every recipient named in `events` ((event, recipients),
+/// oldest first): done only when each has a final event (delivered, bounced,
+/// rejected); `partial` while some are still open or when they ended
+/// differently. `None` when no event names a recipient finally.
+fn recipient_state(events: &[(String, Vec<String>)]) -> Option<(&'static str, bool)> {
+    let mut last: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for (event, recipients) in events {
+        for recipient in recipients {
+            // A later attempt (deferred, then delivered) replaces an earlier one.
+            last.insert(recipient.as_str(), event.as_str());
+        }
+    }
+    let delivered = last.values().filter(|e| **e == "delivered").count();
+    let failed = last
+        .values()
+        .filter(|e| matches!(**e, "bounced" | "rejected"))
+        .count();
+    if delivered + failed == 0 {
+        return None;
+    }
+    let done = delivered + failed == last.len();
+    let state = match (done, delivered, failed) {
+        (true, _, 0) => "delivered",
+        (true, 0, _) => "failed",
+        _ => "partial",
+    };
+    Some((state, done))
 }
 
 /// Plain-English reason for a trace row, from the server reply in its
@@ -1054,6 +1104,39 @@ mod tests {
         assert_eq!(
             message_outcome(&[ev("bounced", "550 no")])["state"],
             "failed"
+        );
+    }
+
+    #[test]
+    fn the_timeline_is_done_only_when_every_recipient_ended() {
+        let ev = |event: &str, recipients: &[&str]| {
+            (
+                event.to_owned(),
+                recipients
+                    .iter()
+                    .map(|r| (*r).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let sent = ev("sent", &["a@x.test", "b@y.test"]);
+        assert_eq!(recipient_state(std::slice::from_ref(&sent)), None);
+        // One recipient delivered, the other still deferred: partial, not done.
+        let mut steps = vec![
+            sent,
+            ev("delivered", &["a@x.test"]),
+            ev("deferred", &["b@y.test"]),
+        ];
+        assert_eq!(recipient_state(&steps), Some(("partial", false)));
+        // The deferred one bounces: done, but not all delivered.
+        steps.push(ev("bounced", &["b@y.test"]));
+        assert_eq!(recipient_state(&steps), Some(("partial", true)));
+        // A later successful attempt replaces the earlier deferral.
+        steps.pop();
+        steps.push(ev("delivered", &["b@y.test"]));
+        assert_eq!(recipient_state(&steps), Some(("delivered", true)));
+        assert_eq!(
+            recipient_state(&[ev("bounced", &["a@x.test"])]),
+            Some(("failed", true))
         );
     }
 

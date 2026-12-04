@@ -42,6 +42,9 @@ pub const SPRAY_EXEMPT_SECS: u64 = 30 * 86_400;
 /// Failures the detector remembers (oldest dropped first).
 const SPRAY_FAILURES: usize = 4096;
 const KNOWN_CLIENTS: usize = 65_536;
+/// A known client's last success is written to the database again once the
+/// stored one is this old.
+const KNOWN_WRITE_SECS: u64 = 3600;
 /// Spraying alert mails: at most one per this interval, coalescing the rest.
 pub const SPRAY_ALERT_SECS: u64 = 3600;
 
@@ -68,13 +71,13 @@ impl Spray {
             .is_some_and(|(at, _)| now.saturating_sub(*at) < SPRAY_EXEMPT_SECS)
     }
 
-    /// A successful login; true when the database should hear of it (at
-    /// most once a day per client).
+    /// A successful login; true when the database should hear of it: its
+    /// stored last success is older than [`KNOWN_WRITE_SECS`] (or was never
+    /// confirmed), so the persisted 30 days start at most that much early.
     fn success(&mut self, client: IpAddr, now: u64) -> bool {
         self.failures.retain(|(_, ip, _)| *ip != client);
-        let written = self.known.get(&client).map(|(_, written)| *written);
-        let write = written.is_none_or(|at| now.saturating_sub(at) >= 86_400);
-        let written = written.unwrap_or(now);
+        let written = self.known.get(&client).map_or(0, |(_, written)| *written);
+        let write = written == 0 || now.saturating_sub(written) >= KNOWN_WRITE_SECS;
         if self.known.len() >= KNOWN_CLIENTS && !self.known.contains_key(&client) {
             self.known
                 .retain(|_, (at, _)| now.saturating_sub(*at) < SPRAY_EXEMPT_SECS);
@@ -82,9 +85,16 @@ impl Spray {
                 return true;
             }
         }
-        self.known
-            .insert(client, (now, if write { now } else { written }));
+        self.known.insert(client, (now, written));
         write
+    }
+
+    /// The database stored `client`'s success of `at`; until then a failed
+    /// write leaves it due.
+    fn written(&mut self, client: IpAddr, at: u64) {
+        if let Some((_, written)) = self.known.get_mut(&client) {
+            *written = (*written).max(at);
+        }
     }
 
     /// One failed login of `account` from `client`; the clients to block.
@@ -140,7 +150,7 @@ impl Spray {
 }
 
 /// IPv4-mapped IPv6 addresses count as their IPv4 address.
-fn canonical(ip: IpAddr) -> IpAddr {
+pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
         IpAddr::V4(_) => ip,
@@ -218,12 +228,12 @@ pub struct LoginAuditor {
     /// Bans from this instance's own counts, kept apart from `blocked`
     /// (replaced by each pull of the shared bans), so a pull that missed a
     /// ban the database never recorded does not lift it.
-    local_blocked: Mutex<std::collections::HashMap<IpAddr, u64>>,
+    local_blocked: std::sync::Arc<Mutex<std::collections::HashMap<IpAddr, u64>>>,
     shared: std::sync::OnceLock<(sqlx::PgPool, tokio::runtime::Handle)>,
     /// (failures, window seconds, block seconds); defaults `BLOCK_*`, set by
     /// the admin lockout settings.
     limits: Mutex<(u32, u64, u64)>,
-    spray: Mutex<Spray>,
+    spray: std::sync::Arc<Mutex<Spray>>,
     /// Spraying detections not yet mailed to the admin ([`Self::spray_alert_loop`]).
     spray_alerts: std::sync::Arc<Mutex<Vec<String>>>,
 }
@@ -244,10 +254,10 @@ impl LoginAuditor {
             capacity,
             failures: Mutex::default(),
             blocked: std::sync::Arc::default(),
-            local_blocked: Mutex::default(),
+            local_blocked: std::sync::Arc::default(),
             shared: std::sync::OnceLock::new(),
             limits: Mutex::new((BLOCK_AFTER, BLOCK_WINDOW_SECS, BLOCK_SECS)),
-            spray: Mutex::default(),
+            spray: std::sync::Arc::default(),
             spray_alerts: std::sync::Arc::default(),
         }
     }
@@ -283,15 +293,22 @@ impl LoginAuditor {
             .lock()
             .is_ok_and(|mut spray| spray.success(peer, crate::util::unix_now()));
         if let (true, Some((pool, runtime))) = (write, self.shared.get()) {
-            let pool = pool.clone();
+            let (pool, spray) = (pool.clone(), self.spray.clone());
+            let now = crate::util::unix_now();
             runtime.spawn(async move {
-                let _ = tokio::time::timeout(
+                let stored = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     sqlx::query("SELECT rmail.login_known_ip_touch($1::inet)")
                         .bind(peer.to_string())
                         .execute(&pool),
                 )
                 .await;
+                // Only a stored success stops the next ones from being written.
+                if matches!(stored, Ok(Ok(_)))
+                    && let Ok(mut spray) = spray.lock()
+                {
+                    spray.written(peer, now);
+                }
             });
         }
     }
@@ -326,56 +343,42 @@ impl LoginAuditor {
             alert(&self.spray_alerts, &hit.clients, &hit.reason);
             return;
         };
-        let (pool, blocked, alerts) = (
+        let (pool, blocked, local_blocked, alerts) = (
             pool.clone(),
             self.blocked.clone(),
+            self.local_blocked.clone(),
             self.spray_alerts.clone(),
         );
         let clamp = |n: u64| i32::try_from(n).unwrap_or(i32::MAX);
-        let (window, block) = (clamp(SPRAY_WINDOW_SECS), clamp(SPRAY_BLOCK_SECS));
+        let block = clamp(SPRAY_BLOCK_SECS);
         let exempt_days = clamp(SPRAY_EXEMPT_SECS / 86_400);
         runtime.spawn(async move {
-            let timeout = std::time::Duration::from_secs(5);
-            let peers: Vec<String> = hit.clients.iter().map(IpAddr::to_string).collect();
-            let known = tokio::time::timeout(
-                timeout,
-                sqlx::query_scalar::<_, String>(
-                    "SELECT * FROM rmail.login_known_ips_recent($1::inet[], $2)",
-                )
-                .bind(&peers)
-                .bind(exempt_days)
-                .fetch_all(&pool),
-            )
-            .await;
-            // Unknown whether they are exempt: block nobody rather than a family.
-            let Ok(Ok(known)) = known else {
-                return;
-            };
             let mut banned = Vec::new();
             for client in hit.clients {
-                if known.iter().any(|k| k.parse::<IpAddr>() == Ok(client)) {
-                    continue;
-                }
-                // A ban after one counted failure: the shared ban table, no new SQL.
+                // Exemption check and ban in one statement (no race with a login).
                 let until = tokio::time::timeout(
-                    timeout,
+                    std::time::Duration::from_secs(5),
                     sqlx::query_scalar::<_, Option<i64>>(
-                        "SELECT rmail.login_ban_failure($1::inet,1,$2,$3)",
+                        "SELECT rmail.login_spray_ban($1::inet,$2,$3)",
                     )
                     .bind(client.to_string())
-                    .bind(window)
                     .bind(block)
+                    .bind(exempt_days)
                     .fetch_one(&pool),
                 )
                 .await;
-                let until = match until {
-                    Ok(Ok(Some(until))) => u64::try_from(until).unwrap_or(0),
-                    _ => now + SPRAY_BLOCK_SECS,
+                let (map, until) = match until {
+                    // Signed in within 30 days (maybe on another instance): spared.
+                    Ok(Ok(None)) => continue,
+                    Ok(Ok(Some(until))) => (&blocked, u64::try_from(until).unwrap_or(0)),
+                    // No database answer: a local ban, which the shared-ban
+                    // sync keeps until it ends (it is not in the database).
+                    _ => (&local_blocked, now + SPRAY_BLOCK_SECS),
                 };
-                if let Ok(mut blocked) = blocked.lock()
-                    && (blocked.len() < MAX_TRACKED || blocked.contains_key(&client))
+                if let Ok(mut map) = map.lock()
+                    && (map.len() < MAX_TRACKED || map.contains_key(&client))
                 {
-                    blocked.insert(client, until);
+                    map.insert(client, until);
                 }
                 banned.push(client);
             }
@@ -391,13 +394,17 @@ impl LoginAuditor {
             .unwrap_or_default()
     }
 
-    /// Mail spraying detections to `admin`, coalesced: at most one mail per
-    /// [`SPRAY_ALERT_SECS`], each listing every detection since the last.
+    /// Mail spraying detections through `mail` (the spool a running queue
+    /// worker delivers, and the admin address), coalesced: at most one mail
+    /// per [`SPRAY_ALERT_SECS`], each listing every detection since the last.
+    /// Without `mail` they are logged.
     pub async fn spray_alert_loop(
         self: std::sync::Arc<Self>,
-        queue: std::sync::Arc<dyn crate::alias_forward::AliasForwarder + Send + Sync>,
+        mail: Option<(
+            std::sync::Arc<dyn crate::alias_forward::AliasForwarder + Send + Sync>,
+            String,
+        )>,
         hostname: String,
-        admin: String,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
         let mut last_sent: Option<u64> = None;
@@ -418,10 +425,16 @@ impl LoginAuditor {
             if alerts.is_empty() {
                 continue;
             }
-            let message = spray_alert_message(&hostname, &admin, &alerts, now);
+            let Some((queue, admin)) = &mail else {
+                for alert in &alerts {
+                    eprintln!("login audit: password spraying: {alert}");
+                }
+                continue;
+            };
+            let message = spray_alert_message(&hostname, admin, &alerts, now);
             // Null sender: an alert never bounces back into a loop.
             if queue
-                .publish(None, std::slice::from_ref(&admin), &message)
+                .publish(None, std::slice::from_ref(admin), &message)
                 .is_ok()
             {
                 last_sent = Some(now);
@@ -435,6 +448,7 @@ impl LoginAuditor {
     }
 
     fn track(&self, outcome: LoginOutcome, peer: IpAddr, now: u64) {
+        let peer = canonical(peer);
         if peer.is_loopback() {
             return;
         }
@@ -559,6 +573,7 @@ impl LoginAuditor {
     /// [`Self::unblock`] here and in the shared bans; `Err` when the shared
     /// bans cannot be reached (the ban would come back with the next pull).
     pub(crate) async fn unblock_everywhere(&self, peer: IpAddr) -> Result<bool, ()> {
+        let peer = canonical(peer);
         let local = self.unblock(peer);
         let Some((pool, _)) = self.shared.get() else {
             return Ok(local);
@@ -603,7 +618,8 @@ impl LoginAuditor {
     }
 
     fn is_blocked_at(&self, peer: IpAddr, now: u64) -> bool {
-        [&*self.blocked, &self.local_blocked].iter().any(|map| {
+        let peer = canonical(peer);
+        [&*self.blocked, &*self.local_blocked].iter().any(|map| {
             map.lock()
                 .is_ok_and(|blocked| blocked.get(&peer).is_some_and(|until| *until > now))
         })
@@ -615,7 +631,7 @@ impl LoginAuditor {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let mut merged = std::collections::HashMap::new();
-        for map in [&*self.blocked, &self.local_blocked] {
+        for map in [&*self.blocked, &*self.local_blocked] {
             if let Ok(blocked) = map.lock() {
                 for (ip, until) in blocked.iter().filter(|(_, u)| **u > now) {
                     let end = merged.entry(*ip).or_insert(*until);
@@ -630,6 +646,7 @@ impl LoginAuditor {
 
     /// Lift a block; true when the address was blocked.
     pub fn unblock(&self, peer: IpAddr) -> bool {
+        let peer = canonical(peer);
         let lift = |map: &Mutex<std::collections::HashMap<IpAddr, u64>>| {
             map.lock()
                 .is_ok_and(|mut blocked| blocked.remove(&peer).is_some())
@@ -836,12 +853,19 @@ mod tests {
     fn clients_with_a_recent_successful_login_are_never_blocked() {
         let mut spray = Spray::default();
         assert!(spray.success(ip(1), 1_000), "the first success is written");
-        assert!(!spray.success(ip(1), 2_000), "then at most once a day");
+        // Until the database confirms it, later successes stay due.
+        assert!(spray.success(ip(1), 1_500));
+        spray.written(ip(1), 1_500);
+        assert!(!spray.success(ip(1), 2_000), "stored recently");
+        assert!(
+            spray.success(ip(1), 1_500 + KNOWN_WRITE_SECS),
+            "the stored success is refreshed hourly, so it stays within the hour"
+        );
         for account in ["a", "b", "c", "d", "e", "f"] {
             assert_eq!(spray.failure(ip(1), account, 3_000), None);
         }
         // The exemption ends 30 days after the last success.
-        let later = 1_000 + SPRAY_EXEMPT_SECS + 2_000;
+        let later = 1_500 + KNOWN_WRITE_SECS + SPRAY_EXEMPT_SECS + 1;
         for account in ["a", "b", "c", "d"] {
             assert_eq!(spray.failure(ip(1), account, later), None);
         }

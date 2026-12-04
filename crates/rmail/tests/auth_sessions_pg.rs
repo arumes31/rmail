@@ -178,26 +178,30 @@ async fn shared_auth_state_postgres_contract() {
     assert!(lifted);
     assert_eq!(fail().await, None, "a lifted ban starts over");
 
-    // Password spraying: a ban after one counted failure (p_after = 1).
-    let spray: Option<i64> =
-        sqlx::query_scalar("SELECT rmail.login_ban_failure('198.51.100.20'::inet,1,600,86400)")
-            .fetch_one(&app)
-            .await
-            .unwrap();
-    assert!(spray.is_some(), "banned at once");
-
-    // Known clients (migration 57): recorded, found within the window only.
+    // Password spraying (migration 57): the exemption check and the ban are
+    // one statement. A client that signed in recently is never banned.
     sqlx::query("SELECT rmail.login_known_ip_touch('198.51.100.30'::inet)")
         .execute(&app)
         .await
         .unwrap();
-    let known: Vec<String> =
-        sqlx::query_scalar("SELECT * FROM rmail.login_known_ips_recent($1::inet[], 30)")
-            .bind(vec!["198.51.100.30".to_owned(), "198.51.100.31".to_owned()])
-            .fetch_all(&app)
-            .await
-            .unwrap();
-    assert_eq!(known, ["198.51.100.30"]);
+    let spray_ban = |peer: &'static str| {
+        let app = app.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<i64>>("SELECT rmail.login_spray_ban($1::inet,86400,30)")
+                .bind(peer)
+                .fetch_one(&app)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(spray_ban("198.51.100.30").await, None, "exempt");
+    let until = spray_ban("198.51.100.31").await.expect("banned");
+    let active: Vec<(String, i64)> = sqlx::query_as("SELECT * FROM rmail.login_bans_active()")
+        .fetch_all(&app)
+        .await
+        .unwrap();
+    assert!(active.contains(&("198.51.100.31".to_owned(), until)));
+    assert!(!active.iter().any(|(peer, _)| peer == "198.51.100.30"));
     assert!(
         sqlx::query("SELECT * FROM rmail.login_known_ips")
             .execute(&app)

@@ -35,6 +35,9 @@ use crate::queue_spool::{QueueJob, QueuePolicy, QueueSpool, RecipientState};
 /// Header line in front of mail a mail rule held (admin policy). The mail
 /// paths strip inbound `X-Rmail-*` fields, so a sender cannot forge it.
 pub const POLICY_HOLD: &str = "X-Rmail-Hold: policy\r\n";
+/// Header line in front of mail the spam filter held: the positive
+/// provenance a digest release link needs (imported and older entries lack it).
+pub const SPAM_HOLD: &str = "X-Rmail-Hold: spam\r\n";
 
 /// Held messages are kept for 30 days unless released or deleted.
 pub const RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
@@ -46,6 +49,9 @@ pub enum QuarantineError {
     NotFound,
     Invalid,
     Unavailable,
+    /// Released (queued for delivery), but the held copy could not be
+    /// updated; it may show up again until it expires.
+    Published,
 }
 
 /// What an admin or user sees: never the full message.
@@ -57,12 +63,15 @@ pub struct HeldMessage {
     pub subject: String,
     pub score: Option<f64>,
     /// `phishing` (our classifier's verdict), else `policy` (a mail rule
-    /// held it), else `score` when
-    /// rspamd scored it, else `other` (an imported entry). Only `score` is
-    /// spam-class: users may release it from a digest link.
+    /// held it), else `score` when rspamd scored it, else `other` (an
+    /// imported entry).
     pub reason: String,
     pub held_at: u64,
     pub expires_at: u64,
+    /// The spam filter held it ([`SPAM_HOLD`]) and nothing else did: only
+    /// such `score` entries may be released from a digest link.
+    #[serde(skip)]
+    pub spam_hold: bool,
 }
 
 /// A held message with its envelope; `sender` is `None` for a bounce.
@@ -253,15 +262,17 @@ impl QuarantineStore {
                 learner.offer(false, &job.payload);
             }
         }
+        // After a release the message is already queued: say so, not "unavailable".
+        let failed = if deliver.is_some() {
+            QuarantineError::Published
+        } else {
+            QuarantineError::Unavailable
+        };
         if kept.is_empty() {
-            self.spool
-                .remove(id)
-                .map_err(|_| QuarantineError::Unavailable)
+            self.spool.remove(id).map_err(|_| failed)
         } else {
             job.recipients = kept;
-            self.spool
-                .save(&job)
-                .map_err(|_| QuarantineError::Unavailable)
+            self.spool.save(&job).map_err(|_| failed)
         }
     }
 }
@@ -369,9 +380,13 @@ pub fn import_legacy(
                         recipients,
                         [
                             format!("Authentication-Results: {authserv_id}; none\r\n").as_bytes(),
-                            &crate::mx::strip_own_authentication_results(
-                                &crate::maildir_mailbox::bare_lf_to_crlf(message),
-                                authserv_id,
+                            // No imported entry claims our hold provenance.
+                            &crate::spam_policy::strip_headers(
+                                &crate::mx::strip_own_authentication_results(
+                                    &crate::maildir_mailbox::bare_lf_to_crlf(message),
+                                    authserv_id,
+                                ),
+                                |name, _| name.trim().eq_ignore_ascii_case("x-rmail-hold"),
                             ),
                         ]
                         .concat(),
@@ -419,7 +434,12 @@ fn summary(job: &QueueJob) -> HeldMessage {
         .trim()
         .eq_ignore_ascii_case("phishing")
         && header("x-rmail-antispam-mode").trim() != "observe";
-    let policy = header("x-rmail-hold").trim().eq_ignore_ascii_case("policy");
+    let hold = |kind: &str| {
+        fields.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("x-rmail-hold") && value.trim().eq_ignore_ascii_case(kind)
+        })
+    };
+    let policy = hold("policy");
     let reason = match (phishing, policy, score) {
         (true, _, _) => "phishing",
         (false, true, _) => "policy",
@@ -435,6 +455,7 @@ fn summary(job: &QueueJob) -> HeldMessage {
         reason: reason.to_owned(),
         held_at: job.created_at,
         expires_at: job.expires_at,
+        spam_hold: reason == "score" && hold("spam"),
     }
 }
 
@@ -642,6 +663,10 @@ fn error_response(error: QuarantineError) -> Response {
         QuarantineError::NotFound => (StatusCode::NOT_FOUND, "no such held message"),
         QuarantineError::Invalid => (StatusCode::BAD_REQUEST, "invalid request"),
         QuarantineError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "quarantine unavailable"),
+        QuarantineError::Published => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "released, but the held copy could not be removed",
+        ),
     };
     (status, Json(json!({ "error": message }))).into_response()
 }
@@ -990,6 +1015,19 @@ mod tests {
             held(&[POLICY_HOLD.as_bytes(), phishing, &scored].concat()),
             "phishing"
         );
+        // Only the spam filter's own marker, with nothing overriding it,
+        // makes an entry releasable from a digest link.
+        let spam_hold = |message: &[u8]| {
+            let id = store
+                .hold(Some("a@x.test"), &["b@example.test".into()], message)
+                .unwrap();
+            store.get(&id).unwrap().spam_hold
+        };
+        let marked = [SPAM_HOLD.as_bytes(), &scored].concat();
+        assert!(spam_hold(&marked));
+        assert!(!spam_hold(&scored), "no marker: no provenance");
+        assert!(!spam_hold(&[POLICY_HOLD.as_bytes(), &marked].concat()));
+        assert!(!spam_hold(&[phishing.as_slice(), &marked].concat()));
     }
 
     #[test]

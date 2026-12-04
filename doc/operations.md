@@ -36,7 +36,10 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   and ten failed logins from one device lock everyone out for 15 minutes.
 - **`LIMIT_NOTICE_ADMIN`** (required in the compose example): the admin
   address that gets sending-limit notices and password-spraying alerts (at
-  most one an hour), or `off` for none. Spraying blocks (24 h, every mail
+  most one an hour), or `off` for none. The alerts are mailed only by an
+  instance whose queue worker runs (they go through the spool); otherwise,
+  with `off`, or with an invalid address, they are written to the log
+  (`login audit: password spraying: ...`). Spraying blocks (24 h, every mail
   login) key on the real client address, so set `HTTP_TRUSTED_PROXIES` for
   webmail/DAV behind a proxy and publish the mail ports directly (above);
   addresses with a successful login in the last 30 days (table
@@ -195,10 +198,10 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   as inbound rejections too; past 20 per client address and minute they are
   stored as one "N more rejections suppressed" row, so a dictionary attack
   cannot flood the table.
-- **ClamAV attachment cache**: in memory, per process, 10,000 entries, 24 h;
-  rmail sends clamd one `VERSION` request every 10 minutes while mail with
-  attachments flows, and drops the cache when the signature version changes
-  or cannot be read.
+- **ClamAV verdict cache**: clean verdicts by SHA-256 of the whole message,
+  in memory, per process, 10,000 entries, 24 h; rmail sends clamd one
+  `VERSION` request every 10 minutes while mail flows and drops the cache
+  when the signature version changes or cannot be read.
 
 ## Run migrations
 

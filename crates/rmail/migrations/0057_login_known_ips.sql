@@ -22,20 +22,31 @@ BEGIN
         ON CONFLICT (peer) DO UPDATE SET last_success = EXCLUDED.last_success;
 END $$;
 
--- Which of p_peers signed in within p_days (as text, like login_bans_active).
-CREATE FUNCTION rmail.login_known_ips_recent(p_peers inet[], p_days integer)
-RETURNS SETOF text
-LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+-- Ban p_peer for p_block_secs for password spraying, in one statement with
+-- the exemption check: no ban (NULL) when it signed in within p_exempt_days.
+-- Returns the end of the ban (Unix seconds); an existing longer ban stays.
+CREATE FUNCTION rmail.login_spray_ban(p_peer inet, p_block_secs integer, p_exempt_days integer)
+RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE
+    now_ts timestamptz := clock_timestamp();
+    until timestamptz;
 BEGIN
     IF session_user <> 'rmail_app' THEN
         RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='login service role required';
     END IF;
-    RETURN QUERY SELECT host(k.peer) FROM rmail.login_known_ips k
-        WHERE k.peer = ANY(p_peers)
-          AND k.last_success >= clock_timestamp() - make_interval(days => p_days);
+    INSERT INTO rmail.login_bans AS b (peer, failures, window_start, blocked_until)
+        SELECT p_peer, 0, now_ts, now_ts + make_interval(secs => p_block_secs)
+        WHERE NOT EXISTS (SELECT 1 FROM rmail.login_known_ips k
+                          WHERE k.peer = p_peer
+                            AND k.last_success >= now_ts - make_interval(days => p_exempt_days))
+        ON CONFLICT (peer) DO UPDATE SET failures = 0, window_start = EXCLUDED.window_start,
+            blocked_until = greatest(b.blocked_until, EXCLUDED.blocked_until)
+        RETURNING b.blocked_until INTO until;
+    RETURN floor(extract(epoch FROM until))::bigint;
 END $$;
 
 REVOKE ALL ON FUNCTION rmail.login_known_ip_touch(inet),
-    rmail.login_known_ips_recent(inet[],integer) FROM PUBLIC, rmail_app, rmail_dovecot;
+    rmail.login_spray_ban(inet,integer,integer) FROM PUBLIC, rmail_app, rmail_dovecot;
 GRANT EXECUTE ON FUNCTION rmail.login_known_ip_touch(inet),
-    rmail.login_known_ips_recent(inet[],integer) TO rmail_app;
+    rmail.login_spray_ban(inet,integer,integer) TO rmail_app;

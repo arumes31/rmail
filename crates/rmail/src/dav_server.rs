@@ -643,12 +643,10 @@ pub(crate) async fn basic_sign_in(
         })?;
     let grant = match auth.authenticate_mail_client(&login, password).await {
         Ok(Some(grant)) => grant,
-        Ok(None)
-        | Err(
-            SmtpAuthError::InvalidInput
-            | SmtpAuthError::LimitExceeded
-            | SmtpAuthError::UnsupportedCredential,
-        ) => {
+        // Size or cost limits (overlong password, too many credentials): no
+        // password verdict, so it counts for the throttle but not as spraying.
+        Err(SmtpAuthError::LimitExceeded) => return Err(Denied),
+        Ok(None) | Err(SmtpAuthError::InvalidInput | SmtpAuthError::UnsupportedCredential) => {
             throttle.fail_login(&keys);
             return Err(Denied);
         }

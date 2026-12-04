@@ -545,20 +545,6 @@ async fn serve() -> Result<(), String> {
         auth_throttle.share(pool.clone(), "mail");
         // Login bans hold on every mail login, which also feed spraying detection.
         auth_throttle.set_auditor(login_audit.clone());
-        if let Some(admin) = spray_alert_recipient(&config.mail_hostname)? {
-            let queue = rmail::alias_forward::QueueForwarder::new(
-                rmail::queue_spool::QueueSpool::create(&layout.queue)
-                    .map_err(|_| "cannot open the queue spool for security alerts")?,
-                rmail::queue_spool::QueuePolicy::default(),
-            )
-            .map_err(|_| "invalid security alert queue policy")?;
-            tokio::spawn(login_audit.clone().spray_alert_loop(
-                std::sync::Arc::new(queue),
-                config.mail_hostname.clone(),
-                admin,
-                stop.subscribe(),
-            ));
-        }
         // End-user quarantine page API (mailbox sign-in), rate-limited per client IP.
         let user_guard = std::sync::Arc::new(
             rmail::http_guard::GuardState::new(
@@ -1679,6 +1665,27 @@ async fn serve() -> Result<(), String> {
                 }
             }
         }
+        // Spraying alerts are mailed only when a queue worker here delivers
+        // the spool and an admin address is set; otherwise they are logged.
+        let spray_mail = match (&queue, spray_alert_recipient(&config.mail_hostname)) {
+            (Some(_), Some(admin)) => {
+                let spool = rmail::alias_forward::QueueForwarder::new(
+                    rmail::queue_spool::QueueSpool::create(&layout.queue)
+                        .map_err(|_| "cannot open the queue spool for security alerts")?,
+                    rmail::queue_spool::QueuePolicy::default(),
+                )
+                .map_err(|_| "invalid security alert queue policy")?;
+                let spool: std::sync::Arc<dyn rmail::alias_forward::AliasForwarder + Send + Sync> =
+                    std::sync::Arc::new(spool);
+                Some((spool, admin))
+            }
+            _ => None,
+        };
+        tokio::spawn(login_audit.clone().spray_alert_loop(
+            spray_mail,
+            config.mail_hostname.clone(),
+            stop.subscribe(),
+        ));
         if let Some(service) = queue {
             if let Some(alerting) = &alerting_state {
                 alerting.queue_running();
@@ -1754,8 +1761,16 @@ async fn serve() -> Result<(), String> {
 /// Who gets password-spraying alerts: the limit-notice admin
 /// (`LIMIT_NOTICE_ADMIN`, else `OUTBOUND_POSTMASTER`; `off` sends none).
 /// shortcut: one address; switch to the per-admin notify helper once it exists.
-fn spray_alert_recipient(hostname: &str) -> Result<Option<String>, &'static str> {
-    Ok(rmail::submit::LimitNotices::from_lookup(|key| std::env::var(key).ok(), hostname)?.admin)
+/// An invalid setting only turns the mail off here (logged): submission, which
+/// owns `LIMIT_NOTICE_ADMIN`, reports it when it is configured.
+fn spray_alert_recipient(hostname: &str) -> Option<String> {
+    match rmail::submit::LimitNotices::from_lookup(|key| std::env::var(key).ok(), hostname) {
+        Ok(notices) => notices.admin,
+        Err(error) => {
+            eprintln!("rmail: password-spraying alerts are only logged: {error}");
+            None
+        }
+    }
 }
 
 async fn stop_requested(mut receiver: tokio::sync::watch::Receiver<bool>) {
