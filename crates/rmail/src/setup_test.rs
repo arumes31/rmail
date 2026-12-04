@@ -11,6 +11,17 @@
 //!    "events":[{"at","event","detail"}]}
 //! ```
 //!
+//! With `"inbound": true` an inbound probe goes to the domain's own public MX
+//! on port 25, as an outside sender would send it: STARTTLS with a verified
+//! certificate, EHLO `MAIL_HOSTNAME`, `MAIL FROM:<postmaster@domain>`, DKIM
+//! signed, to a random single-use `rmail-probe-<hex>@domain`. The MX knows that
+//! recipient (registered in this process for five minutes), skips greylisting
+//! for it, runs the usual checks and filter, records the SPF/DKIM/DMARC and
+//! spam verdict and drops the message, so no mailbox ever sees it. The reply to
+//! DATA comes after that, so the verdict is read right away: the result lists
+//! connect/STARTTLS, SPF, DKIM, DMARC, spam and acceptance as steps. A connect
+//! failure is a warning: hairpin NAT often hides the public address from inside.
+//!
 //! A DNS check's `hint` is empty: the admin center shows its own fix text.
 //! The test message goes through webmail's submission path (DKIM signing,
 //! sending limits, outbound rules) from `postmaster@<domain>` or `from`, at
@@ -19,7 +30,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -35,6 +46,8 @@ use crate::dns_health::{DnsHealthState, Live};
 use crate::message_trace::message_outcome;
 
 const SENDS_PER_HOUR: u32 = 5;
+const PROBE_TTL: Duration = Duration::from_secs(300);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const EXPIRY_WARNING: Duration = Duration::from_secs(14 * 86_400);
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 const DB_TIMEOUT: Duration = Duration::from_secs(5);
@@ -219,6 +232,185 @@ pub fn tls_item(
     }
 }
 
+const INBOUND_HINT: &str = "Check the MX record, port 25 and the certificate for the MX host name; the steps below show which check refused.";
+const HAIRPIN_HINT: &str = "Send a message from an outside mailbox to an address of the domain and check the message trace.";
+
+/// Inbound probe recipients this process expects -> the MX filter's verdict.
+type Probes = std::collections::BTreeMap<String, (Instant, Option<ProbeVerdict>)>;
+static PROBES: std::sync::Mutex<Probes> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// What the MX saw for an inbound probe: its filter's header block
+/// (Authentication-Results, X-Spam-Score, ...) and whether it would quarantine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeVerdict {
+    pub headers: String,
+    pub quarantine: bool,
+}
+
+fn probes() -> std::sync::MutexGuard<'static, Probes> {
+    PROBES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Whether `address` is a live inbound probe recipient (exact match of a
+/// random 128-bit name; nothing else is ever treated as a probe).
+pub fn is_probe(address: &str) -> bool {
+    let now = Instant::now();
+    probes()
+        .get(&address.to_ascii_lowercase())
+        .is_some_and(|(until, _)| *until > now)
+}
+
+/// The MX hands over its verdict for a probe; the message itself is dropped.
+pub fn record_probe(address: &str, verdict: ProbeVerdict) {
+    if let Some(entry) = probes().get_mut(&address.to_ascii_lowercase()) {
+        entry.1 = Some(verdict);
+    }
+}
+
+pub(crate) fn register_probe(address: &str) {
+    let now = Instant::now();
+    let mut probes = probes();
+    probes.retain(|_, (until, _)| *until > now);
+    probes.insert(address.to_ascii_lowercase(), (now + PROBE_TTL, None));
+}
+
+pub(crate) fn take_probe(address: &str) -> Option<ProbeVerdict> {
+    probes()
+        .remove(&address.to_ascii_lowercase())
+        .and_then(|(_, verdict)| verdict)
+}
+
+/// `method=result` of our Authentication-Results in a filter header block.
+fn auth_result(headers: &str, method: &str) -> Option<String> {
+    let lower = headers.to_ascii_lowercase();
+    let start = lower
+        .match_indices(&format!("{method}="))
+        .map(|(i, _)| i)
+        .find(|&i| i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric())?
+        + method.len()
+        + 1;
+    let value: String = lower[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    (!value.is_empty()).then_some(value)
+}
+
+/// The steps of an inbound probe: `sent` is the MX's answer to the message
+/// (outcome and status) or why the session failed, `verdict` what our MX
+/// recorded for it.
+pub fn inbound_items(
+    mx: &str,
+    sent: Result<(crate::queue_spool::RecipientOutcome, String), String>,
+    verdict: Option<&ProbeVerdict>,
+    recipient: &str,
+) -> Vec<Item> {
+    use crate::queue_spool::RecipientOutcome;
+    let (outcome, status) = match sent {
+        Err(reason) if reason.starts_with("4.4.1 connect") => {
+            return vec![item(
+                "Inbound MX",
+                "warn",
+                format!(
+                    "Could not reach own MX {mx} from inside (hairpin NAT?) - test from outside."
+                ),
+                HAIRPIN_HINT,
+            )];
+        }
+        Err(reason) if reason.contains("TLS") => {
+            return vec![item(
+                "Inbound MX",
+                "fail",
+                format!("{mx}: STARTTLS with a verified certificate failed ({reason})."),
+                INBOUND_HINT,
+            )];
+        }
+        Err(reason) => {
+            return vec![item(
+                "Inbound MX",
+                "fail",
+                format!("{mx}: {reason}"),
+                INBOUND_HINT,
+            )];
+        }
+        Ok(answer) => answer,
+    };
+    let mut items = vec![item(
+        "Inbound MX",
+        "pass",
+        format!("Connected to {mx} on port 25 with verified STARTTLS."),
+        "",
+    )];
+    match (outcome, verdict) {
+        (RecipientOutcome::Delivered, Some(verdict)) => {
+            for (id, method) in [("Inbound SPF", "spf"), ("Inbound DKIM", "dkim"), ("Inbound DMARC", "dmarc")] {
+                items.push(match auth_result(&verdict.headers, method) {
+                    _ if verdict.headers.is_empty() => item(
+                        id,
+                        "warn",
+                        "Not checked: the spam filter (rspamd) is off.",
+                        UNKNOWN_HINT,
+                    ),
+                    Some(result) if result == "pass" => item(id, "pass", format!("{method}=pass"), ""),
+                    Some(result) if matches!(result.as_str(), "none" | "neutral" | "softfail") => {
+                        item(id, "warn", format!("{method}={result}"), "")
+                    }
+                    Some(result) => item(id, "fail", format!("{method}={result}"), ""),
+                    None => item(id, "warn", format!("No {method} result."), UNKNOWN_HINT),
+                });
+            }
+            let score = verdict
+                .headers
+                .lines()
+                .find_map(|line| {
+                    line.split_once(':')
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("x-spam-score"))
+                        .map(|(_, value)| value.trim().to_owned())
+                })
+                .unwrap_or_else(|| "none".to_owned());
+            let spam = verdict.headers.to_ascii_lowercase().contains("x-spam: yes");
+            items.push(match (verdict.quarantine, spam) {
+                _ if verdict.headers.is_empty() => {
+                    item("Inbound spam check", "warn", "Not scanned.", UNKNOWN_HINT)
+                }
+                (true, _) => item(
+                    "Inbound spam check",
+                    "fail",
+                    format!("Would be quarantined (score {score})."),
+                    "",
+                ),
+                (false, true) => item(
+                    "Inbound spam check",
+                    "warn",
+                    format!("Marked as spam (score {score})."),
+                    "",
+                ),
+                (false, false) => item("Inbound spam check", "pass", format!("Not spam (score {score})."), ""),
+            });
+            items.push(item(
+                "Inbound delivery",
+                "pass",
+                format!("Accepted for {recipient}; the probe is deleted on arrival, no mailbox sees it."),
+                "",
+            ));
+        }
+        (RecipientOutcome::Delivered, None) => items.push(item(
+            "Inbound delivery",
+            "warn",
+            format!("{mx} accepted the probe, but this server did not receive it: does the MX point to another server?"),
+            INBOUND_HINT,
+        )),
+        (RecipientOutcome::Deferred, _) => items.push(item(
+            "Inbound delivery",
+            "warn",
+            format!("Deferred: {status}"),
+            INBOUND_HINT,
+        )),
+        _ => items.push(item("Inbound delivery", "fail", format!("Refused: {status}"), INBOUND_HINT)),
+    }
+    items
+}
+
 /// A single plain address for the `To:` header with a lower-case domain (the
 /// local part keeps its case), or `None`.
 pub fn valid_recipient(value: &str) -> Option<String> {
@@ -248,6 +440,18 @@ fn test_message(from: &str, to: &str, id: &str, hostname: &str, now: u64) -> Vec
          It checks that mail from {from} leaves this server and is delivered.\r\n",
         crate::queue_dsn::rfc5322_date(now),
         message_id(id, hostname)
+    )
+    .into_bytes()
+}
+
+fn probe_message(from: &str, to: &str, key: &str, hostname: &str, now: u64) -> Vec<u8> {
+    format!(
+        "From: <{from}>\r\nTo: <{to}>\r\nSubject: rmail inbound test\r\nDate: {}\r\n\
+         Message-ID: <setup-test-in.{key}@{}>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+         Inbound test from the rmail admin center (Test mail flow).\r\n\
+         It is deleted on arrival.\r\n",
+        crate::queue_dsn::rfc5322_date(now),
+        hostname.trim_end_matches('.')
     )
     .into_bytes()
 }
@@ -298,71 +502,184 @@ impl SetupTestState {
     }
 
     async fn dkim(&self, domain: &str) -> Item {
-        let Some(dir) = self.dns.dkim_dir.clone() else {
-            return item(
-                "DKIM signature",
-                "warn",
-                "DKIM_KEY_DIR is not set: outgoing mail is not signed.",
-                DKIM_HINT,
-            );
-        };
-        let message = test_message(
-            &format!("postmaster@{domain}"),
-            "test@example.invalid",
-            "dkim",
-            &self.dns.hostname,
-            now(),
-        );
-        let signed = tokio::task::spawn_blocking(move || {
-            crate::dkim::DkimSigner::new(dir).sign(&message, now())
-        })
-        .await;
-        let signed = match signed {
-            Ok(Ok(Some(signed))) => signed,
-            Ok(Ok(None)) => {
-                return item(
-                    "DKIM signature",
-                    "warn",
-                    "No DKIM key for this domain: its mail leaves unsigned.",
-                    DKIM_HINT,
-                );
-            }
-            _ => {
-                return item(
-                    "DKIM signature",
-                    "fail",
-                    "The DKIM key of this domain cannot sign.",
-                    DKIM_HINT,
-                );
-            }
-        };
-        let Some(selector) = crate::dkim::signature_tag(&signed, "s") else {
-            return item(
-                "DKIM signature",
-                "fail",
-                "The test signature has no selector.",
-                DKIM_HINT,
-            );
-        };
-        let name = format!("{selector}._domainkey.{domain}");
-        let published =
-            crate::dns_health::live(self.dns.resolver.as_deref(), &name, RecordType::Txt).await;
-        dkim_item(&signed, &name, &published)
+        dkim_check(&self.dns, domain).await
     }
 
     async fn tls(&self) -> Item {
-        let hostname = self.dns.hostname.trim_end_matches('.').to_ascii_lowercase();
-        let certificate = match self.certificate_file.clone() {
-            None => None,
-            Some(file) => Some(
-                tokio::task::spawn_blocking(move || {
-                    rmail_tls::certificate_not_after_and_names(&file).map_err(|_| ())
-                })
-                .await
-                .unwrap_or(Err(())),
-            ),
+        certificate_check(self.certificate_file.clone(), &self.dns.hostname).await
+    }
+}
+
+/// A test signature by the domain's active DKIM key against the key in live DNS.
+pub async fn dkim_check(dns: &DnsHealthState, domain: &str) -> Item {
+    let Some(dir) = dns.dkim_dir.clone() else {
+        return item(
+            "DKIM signature",
+            "warn",
+            "DKIM_KEY_DIR is not set: outgoing mail is not signed.",
+            DKIM_HINT,
+        );
+    };
+    let message = test_message(
+        &format!("postmaster@{domain}"),
+        "test@example.invalid",
+        "dkim",
+        &dns.hostname,
+        now(),
+    );
+    let signed = tokio::task::spawn_blocking(move || {
+        crate::dkim::DkimSigner::new(dir).sign(&message, now())
+    })
+    .await;
+    let signed = match signed {
+        Ok(Ok(Some(signed))) => signed,
+        Ok(Ok(None)) => {
+            return item(
+                "DKIM signature",
+                "warn",
+                "No DKIM key for this domain: its mail leaves unsigned.",
+                DKIM_HINT,
+            );
+        }
+        _ => {
+            return item(
+                "DKIM signature",
+                "fail",
+                "The DKIM key of this domain cannot sign.",
+                DKIM_HINT,
+            );
+        }
+    };
+    let Some(selector) = crate::dkim::signature_tag(&signed, "s") else {
+        return item(
+            "DKIM signature",
+            "fail",
+            "The test signature has no selector.",
+            DKIM_HINT,
+        );
+    };
+    let name = format!("{selector}._domainkey.{domain}");
+    let published = crate::dns_health::live(dns.resolver.as_deref(), &name, RecordType::Txt).await;
+    dkim_item(&signed, &name, &published)
+}
+
+/// The certificate file on disk against `hostname` (expiry and names).
+pub async fn certificate_check(certificate_file: Option<PathBuf>, hostname: &str) -> Item {
+    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+    let certificate = match certificate_file {
+        None => None,
+        Some(file) => Some(
+            tokio::task::spawn_blocking(move || {
+                rmail_tls::certificate_not_after_and_names(&file).map_err(|_| ())
+            })
+            .await
+            .unwrap_or(Err(())),
+        ),
+    };
+    tls_item(certificate, &hostname, SystemTime::now())
+}
+
+impl SetupTestState {
+    /// Send the inbound probe to the domain's public MX and read back what
+    /// this server's MX decided.
+    async fn inbound(&self, domain: &str) -> Vec<Item> {
+        let id = "Inbound MX";
+        let Some(resolver) = self.dns.resolver.clone() else {
+            return vec![item(
+                id,
+                "warn",
+                "Set OUTBOUND_DNS_SERVER to find the public MX.",
+                INBOUND_HINT,
+            )];
         };
-        tls_item(certificate, &hostname, SystemTime::now())
+        let mx = match resolver.mx(domain).await {
+            Ok(list) => list
+                .into_iter()
+                .map(|record| record.exchange.trim_end_matches('.').to_ascii_lowercase())
+                .find(|host| !host.is_empty()),
+            Err(_) => None,
+        };
+        let Some(mx) = mx else {
+            return vec![item(
+                id,
+                "fail",
+                format!("{domain} has no usable MX record."),
+                INBOUND_HINT,
+            )];
+        };
+        let ip = match resolver.a(&mx).await.ok().and_then(|v| v.first().copied()) {
+            Some(v4) => Some(std::net::IpAddr::V4(v4)),
+            None => resolver
+                .aaaa(&mx)
+                .await
+                .ok()
+                .and_then(|v| v.first().copied())
+                .map(std::net::IpAddr::V6),
+        };
+        let Some(ip) = ip else {
+            return vec![item(
+                id,
+                "fail",
+                format!("{mx} has no address."),
+                INBOUND_HINT,
+            )];
+        };
+        let mut random = [0u8; 16];
+        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random).is_err() {
+            return vec![item(
+                id,
+                "fail",
+                "No random probe name available.",
+                INBOUND_HINT,
+            )];
+        }
+        let key: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let recipient = format!("rmail-probe-{key}@{domain}");
+        let from = format!("postmaster@{domain}");
+        let message = probe_message(&from, &recipient, &key, &self.dns.hostname, now());
+        // Signed like real outgoing mail, so DKIM and DMARC can pass.
+        let message = match self.dns.dkim_dir.clone() {
+            Some(dir) => tokio::task::spawn_blocking(move || {
+                crate::dkim::DkimSigner::new(dir)
+                    .sign(&message, now())
+                    .ok()
+                    .flatten()
+                    .unwrap_or(message)
+            })
+            .await
+            .unwrap_or_default(),
+            None => message,
+        };
+        let client = match crate::outbound_smtp::SmtpClient::webpki_tls().and_then(|tls| {
+            crate::outbound_smtp::SmtpClient::new(
+                self.dns.hostname.clone(),
+                Some(tls),
+                crate::outbound_smtp::SmtpClientLimits::default(),
+            )
+        }) {
+            Ok(client) => client,
+            Err(error) => return vec![item(id, "fail", error.to_string(), INBOUND_HINT)],
+        };
+        register_probe(&recipient);
+        let sent = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            client.probe(
+                &mx,
+                std::net::SocketAddr::new(ip, 25),
+                &from,
+                &recipient,
+                &message,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err("4.4.2 the MX did not answer in time".to_owned()));
+        let verdict = take_probe(&recipient);
+        inbound_items(
+            &format!("{mx} ({ip})"),
+            sent.map(|status| (status.outcome, status.status.unwrap_or_default())),
+            verdict.as_ref(),
+            &recipient,
+        )
     }
 
     /// Submit the test message; the item and, once queued, its id.
@@ -477,6 +794,8 @@ struct RunRequest {
     domain: String,
     send_to: Option<String>,
     from: Option<String>,
+    #[serde(default)]
+    inbound: bool,
 }
 
 async fn run(
@@ -496,6 +815,8 @@ async fn run(
     if !crate::smtp_checks::valid_hostname(&domain) {
         return error(StatusCode::BAD_REQUEST, "invalid domain");
     }
+    let actor = crate::admin_audit::actor(&headers);
+    let client = crate::admin_audit::client_ip(client);
     let send = match request
         .send_to
         .as_deref()
@@ -531,24 +852,40 @@ async fn run(
                     }
                 },
             };
-            // It sends real mail: charged per admin, never released.
-            let actor = crate::admin_audit::actor(&headers);
-            if state
-                .sends
-                .reserve(
-                    &format!("setup-test|{actor}"),
-                    crate::failure_throttle::now_ms(),
-                )
-                .is_err()
-            {
-                return error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too many test messages; try again later or leave the address empty",
-                );
-            }
             Some((from, to))
         }
     };
+    if request.inbound {
+        // Only to this server's own domains: the probe goes to the domain's MX.
+        let hosted = match &state.pool {
+            Some(pool) => crate::doctor::hosted_domains(pool).await.ok(),
+            None => None,
+        };
+        if !hosted.is_some_and(|domains| domains.contains(&domain)) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "the inbound test needs a domain of this server",
+            );
+        }
+    }
+    // Real mail, charged per admin and never released; only after every check
+    // passed, and both messages at once or neither.
+    let messages = u32::from(send.is_some()) + u32::from(request.inbound);
+    if messages > 0
+        && state
+            .sends
+            .reserve_n(
+                &format!("setup-test|{actor}"),
+                messages,
+                crate::failure_throttle::now_ms(),
+            )
+            .is_err()
+    {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many test messages; try again later or leave the address empty",
+        );
+    }
     let (health, dkim, tls) = tokio::join!(
         crate::dns_health::evaluate_domain(&state.dns, &domain),
         state.dkim(&domain),
@@ -556,12 +893,40 @@ async fn run(
     );
     let mut checks = dns_items(&health);
     checks.extend([dkim, tls]);
+    if request.inbound {
+        let task = tokio::spawn({
+            let (state, headers, domain) = (state.clone(), headers.clone(), domain.clone());
+            async move {
+                let items = state.inbound(&domain).await;
+                let outcome = items
+                    .iter()
+                    .map(|i| format!("{}: {}", i.id, i.status))
+                    .collect::<Vec<_>>();
+                crate::admin_audit::record_global(
+                    &headers,
+                    client,
+                    "setup_test.inbound",
+                    &domain,
+                    json!({ "steps": outcome }),
+                )
+                .await;
+                items
+            }
+        });
+        checks.extend(task.await.unwrap_or_else(|_| {
+            vec![item(
+                "Inbound MX",
+                "fail",
+                "The inbound test task failed.",
+                INBOUND_HINT,
+            )]
+        }));
+    }
     let mut message = None;
     if let Some((from, to)) = send {
         // Own task: a client that disconnects cannot skip the audit of a sent mail.
         let task = tokio::spawn({
             let state = state.clone();
-            let client = crate::admin_audit::client_ip(client);
             async move {
                 let (sent, id) = state.send(from.clone(), to.clone()).await;
                 crate::admin_audit::record_global(
@@ -634,6 +999,103 @@ mod tests {
 
     fn s(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn inbound_steps_from_the_session_and_the_mx_verdict() {
+        use crate::queue_spool::RecipientOutcome::{Deferred, Delivered, Failed};
+        let steps = |sent, verdict: Option<ProbeVerdict>| {
+            inbound_items(
+                "mx.example.com",
+                sent,
+                verdict.as_ref(),
+                "rmail-probe-1@example.com",
+            )
+            .into_iter()
+            .map(|i| (i.id, i.status))
+            .collect::<Vec<_>>()
+        };
+        let hairpin = steps(Err("4.4.1 connect failed".into()), None);
+        assert_eq!(hairpin, [("Inbound MX", "warn")]);
+        assert_eq!(
+            steps(Err("4.7.0 STARTTLS handshake failed".into()), None),
+            [("Inbound MX", "fail")]
+        );
+        let clean = ProbeVerdict {
+            headers: "Authentication-Results: mx.example.com;\r\n\tspf=pass smtp.mailfrom=example.com;\r\n\tdkim=pass header.d=example.com;\r\n\tdmarc=pass\r\nX-Spam-Score: 0.50 / 15.00\r\n".into(),
+            quarantine: false,
+        };
+        assert_eq!(
+            steps(Ok((Delivered, "2.0.0 ok".into())), Some(clean.clone())),
+            [
+                ("Inbound MX", "pass"),
+                ("Inbound SPF", "pass"),
+                ("Inbound DKIM", "pass"),
+                ("Inbound DMARC", "pass"),
+                ("Inbound spam check", "pass"),
+                ("Inbound delivery", "pass"),
+            ]
+        );
+        let bad = ProbeVerdict {
+            headers: "Authentication-Results: mx.example.com;\r\n\tspf=softfail;\r\n\tdkim=fail;\r\n\tdmarc=fail\r\nX-Spam: Yes\r\nX-Spam-Score: 9.00 / 15.00\r\n".into(),
+            quarantine: true,
+        };
+        let got = steps(Ok((Delivered, "2.0.0 ok".into())), Some(bad));
+        assert_eq!(
+            &got[1..5],
+            [
+                ("Inbound SPF", "warn"),
+                ("Inbound DKIM", "fail"),
+                ("Inbound DMARC", "fail"),
+                ("Inbound spam check", "fail"),
+            ]
+        );
+        let unscanned = ProbeVerdict {
+            headers: String::new(),
+            quarantine: false,
+        };
+        assert!(
+            steps(Ok((Delivered, String::new())), Some(unscanned))[1..5]
+                .iter()
+                .all(|(_, s)| *s == "warn")
+        );
+        assert_eq!(
+            steps(Ok((Delivered, String::new())), None)[1],
+            ("Inbound delivery", "warn")
+        );
+        assert_eq!(
+            steps(Ok((Deferred, "451 greylisted".into())), None)[1],
+            ("Inbound delivery", "warn")
+        );
+        assert_eq!(
+            steps(Ok((Failed, "550 no".into())), None)[1],
+            ("Inbound delivery", "fail")
+        );
+        // dkim= inside another token (e.g. "xdkim=") is not the DKIM result.
+        assert_eq!(
+            auth_result("a; xdkim=pass; dkim=fail", "dkim").as_deref(),
+            Some("fail")
+        );
+        assert_eq!(auth_result("none", "spf"), None);
+    }
+
+    #[test]
+    fn probe_names_are_single_use_and_expire_with_the_registry() {
+        let probe = "rmail-probe-registry@example.test";
+        assert!(!is_probe(probe));
+        register_probe(probe);
+        assert!(is_probe("RMAIL-probe-registry@example.test"));
+        assert_eq!(take_probe(probe), None);
+        assert!(!is_probe(probe));
+        // A verdict for a name that is not registered is dropped.
+        record_probe(
+            probe,
+            ProbeVerdict {
+                headers: "x".into(),
+                quarantine: false,
+            },
+        );
+        assert_eq!(take_probe(probe), None);
     }
 
     #[test]
@@ -877,6 +1339,14 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{to} {from:?}");
         }
+        // A valid outbound address with a refused inbound part (no domain list
+        // here) is refused as a whole and charges nothing either.
+        let (status, _) = post(
+            true,
+            json!({ "domain": "example.test", "send_to": "x@example.net", "inbound": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, body) = post(true, json!({ "domain": "Example.TEST." })).await;
         assert_eq!(status, StatusCode::OK);

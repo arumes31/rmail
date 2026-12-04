@@ -198,6 +198,18 @@ impl FailureThrottle {
         self.reserve_all(&[(key, self.max_failures())], now_ms)
     }
 
+    /// Reserve `count` attempts for `key` at once: all of them, or none when
+    /// they would exceed the limit.
+    pub fn reserve_n(&self, key: &str, count: u32, now_ms: u64) -> Result<(), ThrottleError> {
+        let limit = self.max_failures();
+        if count == 0 || count > limit {
+            return Err(ThrottleError::Throttled);
+        }
+        // Each step needs room for the ones after it, checked under one lock.
+        let keys: Vec<(&str, u32)> = (0..count).map(|i| (key, limit - (count - 1 - i))).collect();
+        self.reserve_all(&keys, now_ms)
+    }
+
     /// [`Self::reserve`] for several keys with their own limits, all or
     /// nothing under one lock: nothing is counted when any key is throttled.
     pub fn reserve_all(&self, keys: &[(&str, u32)], now_ms: u64) -> Result<(), ThrottleError> {
@@ -500,6 +512,20 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserve_n_takes_all_attempts_or_none() {
+        let throttle = FailureThrottle::new(5, Duration::from_secs(60)).unwrap();
+        assert!(throttle.reserve_n("k", 2, 1).is_ok());
+        assert!(throttle.reserve_n("k", 2, 1).is_ok());
+        // One left: two at once are refused and charge nothing.
+        assert!(throttle.reserve_n("k", 2, 1).is_err());
+        assert!(throttle.reserve_n("k", 1, 1).is_ok());
+        assert!(throttle.reserve_n("k", 1, 1).is_err());
+        assert!(throttle.reserve_n("other", 6, 1).is_err());
+        assert!(throttle.reserve_n("other", 0, 1).is_err());
+        assert!(throttle.reserve("other", 1).is_ok());
+    }
 
     #[tokio::test]
     async fn guarded_login_refuses_before_the_check_and_ignores_unavailable() {

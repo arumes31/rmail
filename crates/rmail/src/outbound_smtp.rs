@@ -528,6 +528,36 @@ impl SmtpClient {
         format!("{}:{port}:{mode}:{user}", host.to_ascii_lowercase())
     }
 
+    /// One transaction straight to `address` with certificate-verified
+    /// STARTTLS required, without pooling or the MX-loop guard: the setup test
+    /// sends to this server's own MX on purpose. `Err` is why the session
+    /// failed (`4.4.1 connect ...` when the address cannot be reached).
+    pub async fn probe(
+        &self,
+        host: &str,
+        address: SocketAddr,
+        sender: &str,
+        recipient: &str,
+        message: &[u8],
+    ) -> Result<RecipientStatus, String> {
+        let reason = |failure| match failure {
+            SessionFailure::Retryable(reason) | SessionFailure::Permanent(reason) => reason,
+        };
+        let mut stream = self
+            .connect_once(host, address, TlsPolicy::Required, true)
+            .await
+            .map_err(reason)?;
+        let result = self
+            .transaction(&mut *stream, sender, &[recipient.to_owned()], message)
+            .await;
+        let _ = self.send(&mut *stream, b"QUIT\r\n").await;
+        let _ = self.read_reply(&mut *stream).await;
+        result
+            .map_err(reason)?
+            .pop()
+            .ok_or_else(|| "no reply for the recipient".to_owned())
+    }
+
     async fn release(&self, key: String, mut stream: Box<dyn AsyncStream>) {
         if let Some(pool) = &self.pool {
             // A transaction can end without DATA (all RCPTs or DATA refused);
@@ -2276,6 +2306,59 @@ max_age: 600
             "{:?}",
             delivery.statuses
         );
+    }
+
+    #[tokio::test]
+    async fn probe_requires_starttls_and_reports_connect_failures() {
+        let (server_config, client_config) = tls_configs();
+        let server = spawn_tls_server(server_config, vec!["probe@example.test".into()]);
+        let client = SmtpClient::new(
+            "mx.test",
+            Some(client_config.clone()),
+            SmtpClientLimits::default(),
+        )
+        .unwrap();
+        // The EHLO name equals the target host: no loop guard for the probe.
+        let status = client
+            .probe(
+                "mx.test",
+                server.address,
+                "a@example.test",
+                "probe@example.test",
+                b"Subject: x\r\n\r\nx\r\n",
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.outcome, RecipientOutcome::Delivered);
+
+        let plain = spawn_server(vec!["probe@example.test".into()], 250, false, 1);
+        let client =
+            SmtpClient::new("mx.test", Some(client_config), SmtpClientLimits::default()).unwrap();
+        let refused = client
+            .probe(
+                "mx.test",
+                plain.address,
+                "a@example.test",
+                "probe@example.test",
+                b"x\r\n",
+            )
+            .await;
+        assert_eq!(refused, Err("5.7.10 STARTTLS not advertised".to_owned()));
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let unreachable = client
+            .probe(
+                "mx.test",
+                closed,
+                "a@example.test",
+                "probe@example.test",
+                b"x\r\n",
+            )
+            .await;
+        assert!(unreachable.unwrap_err().starts_with("4.4.1 connect"));
     }
 
     #[tokio::test]

@@ -32,6 +32,37 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_MX_PATTERNS: usize = 64;
 const MAX_CACHED_DOMAINS: usize = 10_000;
 
+/// `MTA_STS_MODE` for the policy rmail serves for its own domains:
+/// `testing` (default), `enforce` or `none`.
+pub fn serving_mode(lookup: impl Fn(&str) -> Option<String>) -> Result<&'static str, &'static str> {
+    match lookup("MTA_STS_MODE").as_deref().map(str::trim) {
+        None | Some("") | Some("testing") => Ok("testing"),
+        Some("enforce") => Ok("enforce"),
+        Some("none") => Ok("none"),
+        Some(_) => Err("MTA_STS_MODE must be testing, enforce or none"),
+    }
+}
+
+/// The policy served at `/.well-known/mta-sts.txt` (RFC 8461 §3.2, CRLF lines).
+pub fn own_policy(mode: &str, mx: &str) -> String {
+    let max_age = if mode == "enforce" { 604_800 } else { 86_400 };
+    format!(
+        "version: STSv1\r\nmode: {mode}\r\nmx: {}\r\nmax_age: {max_age}\r\n",
+        mx.trim_end_matches('.')
+    )
+}
+
+/// The `id` for `_mta-sts` TXT: derived from the policy, so it changes
+/// exactly when the policy does (1-32 alphanumerics, RFC 8461 §3.1).
+pub fn policy_id(policy: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, policy.as_bytes())
+        .as_ref()
+        .iter()
+        .take(10)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Enforce,
@@ -307,6 +338,30 @@ impl MtaSts {
 pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn own_policy_parses_back_and_its_id_follows_the_content() {
+        let env =
+            |mode: &'static str| move |k: &str| (k == "MTA_STS_MODE").then(|| mode.to_owned());
+        assert_eq!(serving_mode(|_| None), Ok("testing"));
+        assert_eq!(serving_mode(env("enforce")), Ok("enforce"));
+        assert!(serving_mode(env("strict")).is_err());
+        let testing = own_policy("testing", "mail.example.com.");
+        assert_eq!(
+            testing,
+            "version: STSv1\r\nmode: testing\r\nmx: mail.example.com\r\nmax_age: 86400\r\n"
+        );
+        let enforce = own_policy("enforce", "mail.example.com");
+        let parsed = parse_policy(&enforce).unwrap();
+        assert_eq!(
+            (parsed.mode, parsed.max_age, parsed.mx),
+            (Mode::Enforce, 604_800, vec!["mail.example.com".to_owned()])
+        );
+        let id = policy_id(&testing);
+        assert!(id.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert_eq!(id, policy_id(&testing));
+        assert_ne!(id, policy_id(&enforce));
+    }
 
     /// Fake source: a fixed TXT id and policy body, counting fetches.
     pub(crate) struct FakeSource {

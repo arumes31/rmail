@@ -393,29 +393,34 @@ impl DnsblMonitor {
     /// the loads fall back to defaults (a database that stays down is
     /// retried by the next save), [`Self::check`] cannot fail (lookup errors
     /// become per-zone results) and the arithmetic saturates.
+    /// The IPs and zones saved in the admin center; defaults when none are stored.
+    pub async fn load_settings(&self) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        // Read and publish under the write lock: a save during the
+        // read is not overwritten by the older stored value.
+        let _writes = self.writes.lock().await;
+        if let Some(settings) = crate::admin_settings::startup_setting(pool, SETTINGS_KEY)
+            .await
+            .and_then(|value| serde_json::from_value::<Settings>(value).ok())
+            .and_then(|settings| settings.validated().ok())
+        {
+            *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = settings;
+        }
+    }
+
     pub async fn run(
         self: Arc<Self>,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
-        if let Some(pool) = &self.pool {
-            {
-                // Read and publish under the write lock: a save during the
-                // read is not overwritten by the older stored value.
-                let _writes = self.writes.lock().await;
-                if let Some(settings) = crate::admin_settings::startup_setting(pool, SETTINGS_KEY)
-                    .await
-                    .and_then(|value| serde_json::from_value::<Settings>(value).ok())
-                    .and_then(|settings| settings.validated().ok())
-                {
-                    *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = settings;
-                }
-            }
-            if let Some(report) = crate::admin_settings::startup_setting(pool, STATUS_KEY)
+        self.load_settings().await;
+        if let Some(pool) = &self.pool
+            && let Some(report) = crate::admin_settings::startup_setting(pool, STATUS_KEY)
                 .await
                 .and_then(|value| serde_json::from_value::<Report>(value).ok())
-            {
-                self.set_report(report);
-            }
+        {
+            self.set_report(report);
         }
         loop {
             let due = self

@@ -35,3 +35,19 @@ test("admin test setup shows checks and the test message's delivery", async ({ p
   await expect(page.locator(".adm-page")).toContainText("outbound delivery is disabled", { timeout: 20_000 });
   expect(errors).toEqual([]);
 });
+
+test("admin doctor lists the server checks", async ({ page }) => {
+  const failed = [];
+  page.on("response", (response) => {
+    if (response.url().endsWith("/api/v1/admin/doctor") && response.status() !== 200) failed.push(response.status());
+  });
+  await page.goto("/adm/");
+  await page.fill("#adm-login-username", process.env.RMAIL_UI_ADMIN);
+  await page.fill("#adm-login-password", process.env.RMAIL_UI_ADMIN_PASSWORD);
+  await page.click("#adm-login-submit");
+  await expect(page.locator(".adm-page .adm-tile").first()).toBeVisible();
+  await page.getByRole("button", { name: "Run doctor" }).click();
+  await expect(page.locator(".adm-page")).toContainText("Configuration", { timeout: 30_000 });
+  await expect(page.locator(".adm-page")).toContainText("Queue");
+  expect(failed).toEqual([]);
+});

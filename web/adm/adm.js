@@ -665,9 +665,62 @@
       main.appendChild(banner);
     }
     main.appendChild(overviewTiles(overview));
+    if (!domainSession()) main.appendChild(doctorPanel());
     if (thresholds) main.appendChild(thresholdPanel(thresholds));
     main.appendChild(topPanel());
     main.appendChild(livePanel());
+  }
+
+  // "Doctor": every server check in one OK/WARN/FAIL list, and the mail flow
+  // test (outbound and inbound) for one domain.
+  function doctorPanel() {
+    const box = section("doctor");
+    const results = node("div");
+    const flow = node("div");
+    const run = async () => {
+      results.replaceChildren(node("div", "adm-listempty", t("Checking...")));
+      try {
+        const report = await api("/doctor");
+        const rows = report.checks.map((check) => ({
+          check: check.check,
+          state: { ok: "ok", warn: "warning", fail: "failed" }[check.status] || check.status,
+          detail: check.detail,
+          fix: t(check.hint || ""),
+        }));
+        results.replaceChildren(
+          buildTable(
+            [
+              { key: "check", label: "Check", width: "22%" },
+              { key: "state", label: "State", width: "10%", status: true },
+              { key: "detail", label: "Finding" },
+              { key: "fix", label: "How to fix" },
+            ],
+            rows
+          )
+        );
+      } catch (error) {
+        results.replaceChildren();
+        handleError(error);
+      }
+    };
+    const actions = [{ label: "Run doctor", icon: "Health", run }];
+    if (session.role !== "viewer") {
+      actions.push({
+        label: "Test mail flow",
+        icon: "Mail",
+        run: async () => {
+          try {
+            const domains = ((await api("/domains")).domains || []).filter((d) => !d.disabled).map((d) => d.name);
+            if (!domains.length) return toast("Add an accepted domain first.", "warning");
+            setupTestDialog(domains[0], flow, { domains, inbound: true });
+          } catch (error) {
+            handleError(error);
+          }
+        },
+      });
+    }
+    box.append(toolbar(actions), node("p", "adm-hint", t("Checks configuration, database, certificate, DNS, blocklists, disks, backups, queue, sidecars and alerting.")), results, flow);
+    return box;
   }
 
   function alertsUnreachableBanner(delivery) {
@@ -3561,11 +3614,27 @@
 
   // "Test setup": DNS, DKIM signature, certificate and an optional real test
   // message; the results replace `host`, the message state is polled ~2 minutes.
-  function setupTestDialog(domain, host) {
+  // `options.domains` adds a domain choice; `options.inbound` preselects the inbound probe.
+  function setupTestDialog(domain, host, options = {}) {
     const wrapper = node("div", "adm-form adm-form--dialog");
-    wrapper.appendChild(node("p", "adm-hint", t("Checks {domain} with what this server sees itself; nothing is sent to outside checking services.", { domain })));
+    let choice;
+    if (options.domains) {
+      choice = document.createElement("select");
+      choice.className = "mt-select";
+      for (const name of options.domains) {
+        const option = node("option", "", name);
+        option.value = name;
+        choice.appendChild(option);
+      }
+      choice.value = domain;
+      field(wrapper, "Domain", choice);
+      wrapper.appendChild(node("p", "adm-hint", t("Checks the domain with what this server sees itself; nothing is sent to outside checking services.")));
+    } else {
+      wrapper.appendChild(node("p", "adm-hint", t("Checks {domain} with what this server sees itself; nothing is sent to outside checking services.", { domain })));
+    }
     const sendTo = field(wrapper, "Send a test message to", input("email", ""), "Optional: an address outside this server. The message is real mail; at most 5 per hour.");
     const from = field(wrapper, "Sender", input("email", ""), "Optional: an existing mailbox of the domain. Default: its postmaster address.");
+    const inbound = checkbox(wrapper, "Also test receiving: send a probe to the domain's public MX (deleted on arrival)", options.inbound);
     showDialog({
       title: "Test setup",
       body: wrapper,
@@ -3577,7 +3646,8 @@
         host.replaceChildren(node("div", "adm-listempty", t("Testing...")));
         let result;
         try {
-          result = await api("/setup-test", "POST", { domain, send_to: sendTo.value.trim() || undefined, from: from.value.trim() || undefined }, controller.signal);
+          if (choice) domain = choice.value;
+          result = await api("/setup-test", "POST", { domain, send_to: sendTo.value.trim() || undefined, from: from.value.trim() || undefined, inbound: inbound.checked }, controller.signal);
         } catch (error) {
           // A discarded run (newer run, other domain) shows nothing.
           if (!current()) return true;

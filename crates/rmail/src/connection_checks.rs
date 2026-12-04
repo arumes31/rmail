@@ -5,7 +5,8 @@
 //! ```text
 //! MX_EARLY_TALKER_MS=1000   pause before the greeting; talking first -> 554 (0 = off)
 //! MX_DNSBL_ZONES=zone,...   DNSBLs checked at MAIL (none by default)
-//! OUTBOUND_DNS_SERVER=ip    resolver for FCrDNS (PTR); without it FCrDNS is skipped
+//! OUTBOUND_DNS_SERVER=ip    resolver for DNSBL and FCrDNS (PTR), the first listed
+//!                           server only (no fallback); without it FCrDNS is skipped
 //! MX_KARMA_DEFER=-10        karma at or below which an IP gets 421 at connect
 //! ```
 //!
@@ -65,27 +66,8 @@ impl ConnectionChecks {
         {
             return Err("MX_DNSBL_ZONES must be up to 16 comma-separated zone names");
         }
-        let resolver: Option<Arc<dyn crate::dns::DnsResolver>> = match lookup("OUTBOUND_DNS_SERVER")
-        {
-            Some(value) => {
-                let server = value
-                    .parse::<std::net::SocketAddr>()
-                    .or_else(|_| {
-                        value
-                            .parse::<IpAddr>()
-                            .map(|ip| std::net::SocketAddr::new(ip, 53))
-                    })
-                    .map_err(|_| "invalid OUTBOUND_DNS_SERVER")?;
-                Some(Arc::new(
-                    crate::dns::UdpTcpResolver::new(crate::dns::ResolverConfig {
-                        server,
-                        ..Default::default()
-                    })
-                    .map_err(|_| "invalid OUTBOUND_DNS_SERVER")?,
-                ))
-            }
-            None => None,
-        };
+        // DNSBL answers through a public resolver are refused or poisoned: primary only.
+        let resolver = crate::dns::dnsbl_resolver(&lookup)?;
         let defer_at: i64 = lookup("MX_KARMA_DEFER")
             .map_or(Ok(-10), |v| v.trim().parse())
             .map_err(|_| "invalid MX_KARMA_DEFER")?;
