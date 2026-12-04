@@ -83,6 +83,11 @@ pub struct UserRow {
     pub expired: bool,
 }
 
+/// Every recipient is a live admin-center inbound probe.
+fn only_probes(recipients: &[String]) -> bool {
+    !recipients.is_empty() && recipients.iter().all(|r| crate::setup_test::is_probe(r))
+}
+
 /// `box+tag@domain` -> `box@domain` (first `+` of the local part).
 pub fn without_plus_tag(address: &str) -> Option<String> {
     let (local, domain) = address.rsplit_once('@')?;
@@ -1253,6 +1258,11 @@ impl MxSink {
 
 impl RecipientSink for MxSink {
     fn rcpt(&mut self, address: &str) -> RcptResult {
+        // The admin center's inbound probe: accepted, delivered nowhere.
+        if crate::setup_test::is_probe(address) {
+            self.routes.insert(address.to_ascii_lowercase(), Vec::new());
+            return RcptResult::Accepted;
+        }
         // A bounce to one of our SRS addresses goes back to the original sender.
         let targets = if let Some(reversed) = self.srs.as_ref().and_then(|srs| srs.reverse(address))
         {
@@ -1385,8 +1395,9 @@ impl RecipientSink for MxSink {
     }
 
     fn check_data(&mut self, recipients: &[String]) -> Option<Failure> {
-        // Allow-listed senders, and people our users wrote to, skip greylisting.
-        if self.allowed || self.sender_is_known() {
+        // Allow-listed senders, people our users wrote to and the admin
+        // center's inbound probe (a fresh random recipient each time) skip greylisting.
+        if self.allowed || self.sender_is_known() || only_probes(recipients) {
             return None;
         }
         let (greylist, ip) = (self.greylist.as_ref()?, self.client.0?);
@@ -1441,6 +1452,7 @@ impl MxSink {
         let mut message = stripped.as_slice();
         let mut spam_quarantine = false;
         let mut scan_pending = false;
+        let mut verdict_headers = String::new();
         if let (true, Some(runtime)) = (self.filter.is_enabled(), self.runtime.as_ref()) {
             let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
             let claim = SenderClaim::of(message, self.sender.as_deref(), |domain| {
@@ -1458,6 +1470,7 @@ impl MxSink {
             ));
             match verdict {
                 Ok(verdict) => {
+                    verdict_headers.clone_from(&verdict.headers);
                     filtered = verdict.headers.into_bytes();
                     filtered.extend_from_slice(message);
                     message = &filtered;
@@ -1471,6 +1484,18 @@ impl MxSink {
                     return DeliveryResult::Failed(failure);
                 }
             }
+        }
+        if only_probes(recipients) {
+            for recipient in recipients {
+                crate::setup_test::record_probe(
+                    recipient,
+                    crate::setup_test::ProbeVerdict {
+                        headers: verdict_headers.clone(),
+                        quarantine: spam_quarantine,
+                    },
+                );
+            }
+            return DeliveryResult::Delivered;
         }
         // Admin URL block list.
         let mut linked;
@@ -2675,6 +2700,33 @@ mod tests {
         assert_eq!(jobs[0].1, ["alice@example.test"]);
         assert_eq!(jobs[1].1, ["alice@example.test", "bob@remote.example"]);
         assert!(String::from_utf8_lossy(&jobs[0].2).ends_with("Subject: hi\r\n\r\nbody\r\n"));
+    }
+
+    #[test]
+    fn inbound_probes_are_accepted_recorded_and_never_queued() {
+        let queue = Arc::new(Queue::default());
+        let mut s = session(queue.clone(), false);
+        let probe = "rmail-probe-5e7c0ffee@example.test";
+        crate::setup_test::register_probe(probe);
+        s.feed(b"EHLO client.example\r\n");
+        s.feed(b"MAIL FROM:<postmaster@example.test>\r\n");
+        let rcpt = format!("RCPT TO:<{}>\r\n", probe.to_ascii_uppercase());
+        assert!(text(s.feed(rcpt.as_bytes())).starts_with("250 "));
+        s.feed(b"DATA\r\n");
+        assert!(text(s.feed(b"Subject: probe\r\n\r\nx\r\n.\r\n")).starts_with("250 "));
+        assert!(queue.0.lock().unwrap().is_empty());
+        // Without rspamd the verdict has no headers; the probe is single-use.
+        assert_eq!(
+            crate::setup_test::take_probe(probe),
+            Some(crate::setup_test::ProbeVerdict {
+                headers: String::new(),
+                quarantine: false
+            })
+        );
+        assert!(!crate::setup_test::is_probe(probe));
+        // A look-alike that was never registered is an ordinary unknown recipient.
+        s.feed(b"MAIL FROM:<postmaster@example.test>\r\n");
+        assert!(text(s.feed(b"RCPT TO:<rmail-probe-ffff@example.test>\r\n")).starts_with("550"));
     }
 
     #[test]

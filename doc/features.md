@@ -181,9 +181,26 @@
   center speaks English and German (automatic, or chosen in the settings menu); a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
   "Empty" on a mailbox moves all its messages to `deleted-mail/` (kept 30
   days) without removing the mailbox.
+- **Doctor** (`rmail doctor`, `GET /api/v1/admin/doctor`, "Doctor" card on
+  the overview): one OK/WARN/FAIL list with a hint per problem: configuration,
+  database reachable and schema version, TLS certificate (expiry, host name,
+  key matches), DNS records and DKIM key vs DNS per hosted domain (up to 20),
+  PTR and blocklist listing of the server IPs, free space and inodes of
+  `/data` and `BACKUP_DIR`, age of the newest complete backup and the last
+  verification in `BACKUP_DIR/.last-verify` (free text; "ok"/"fail" words
+  decide), queue (waiting, deferred, oldest), rspamd/ClamAV/Redis, alerting
+  recipients. The CLI exits 1 when any check fails, 0 otherwise.
+- **MTA-STS policy**: rmail serves `/.well-known/mta-sts.txt` (RFC 8461,
+  CRLF, `text/plain`) for every host name, so `mta-sts.<domain>` only needs
+  to reach rmail's HTTPS listener: `mode` from `MTA_STS_MODE`
+  (`testing` default, `enforce`, `none`), `mx: MAIL_HOSTNAME`, `max_age`
+  604800 for enforce, else 86400.
 - **DNS wizard and domain health** (servers -> DNS health): for each accepted
   domain the records to publish (MX, SPF, DKIM, DMARC, optional
-  autoconfig/autodiscover, PTR of the server IPs) with one-click copy, the
+  autoconfig/autodiscover, MTA-STS `_mta-sts` TXT with the exact `id` of the
+  policy rmail serves and the `mta-sts` CNAME, TLS-RPT `_smtp._tls` TXT, SRV
+  `_imaps`/`_submission`/`_submissions`/`_caldavs`/`_carddavs`/`_autodiscover`
+  (shown, not checked), PTR of the server IPs) with one-click copy, the
   live value and whether it matches, plus a 0-100 score with grade (MX, SPF
   including this server, DKIM, DMARC policy, forward-confirmed reverse DNS,
   blocklists); the grade also shows on the accepted domains list. **Test
@@ -193,9 +210,18 @@
   `postmaster@<domain>` to an outside address through normal submission
   (five send attempts per hour per admin, failed attempts included; checks
   without a recipient are unlimited) and follows its delivery in the message trace, all
-  from what rmail itself observes (`POST /api/v1/admin/setup-test`). MTA-STS,
-  TLS-RPT and DMARC `rua=` are not suggested because rmail serves none of
-  them. **Blocklist monitoring** checks the server's public IPs (entered on
+  from what rmail itself observes (`POST /api/v1/admin/setup-test`). With
+  "Also test receiving" (preselected by **Test mail flow** on the overview)
+  it also sends an inbound probe to the domain's own public MX on port 25 the
+  way an outside sender would (verified STARTTLS required, EHLO
+  `MAIL_HOSTNAME`, `MAIL FROM:<postmaster@domain>`, DKIM signed) to a random
+  single-use `rmail-probe-<hex>@domain`; the MX skips greylisting for that
+  name, runs its usual checks and filter, records the SPF/DKIM/DMARC and spam
+  verdict and deletes the probe, so no mailbox sees it. The result lists the
+  steps (MX/STARTTLS, SPF, DKIM, DMARC, spam, acceptance) next to the
+  outbound ones; an unreachable own MX is reported as a warning (hairpin NAT:
+  test from outside). Same five-per-hour limit. DMARC `rua=` is not suggested
+  because rmail does not process aggregate reports. **Blocklist monitoring** checks the server's public IPs (entered on
   that page, else the A/AAAA records of `MAIL_HOSTNAME`) every 6 hours and on
   "Check now" against zen.spamhaus.org, bl.spamcop.net and
   b.barracudacentral.org (editable); a refused query (127.255.255.x, as

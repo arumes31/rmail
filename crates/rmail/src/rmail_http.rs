@@ -59,6 +59,8 @@ pub struct HttpSettings {
     pub dav_enabled: bool,
     pub activesync_enabled: bool,
     pub started_at: Instant,
+    /// Served at `/.well-known/mta-sts.txt` ([`crate::mta_sts::own_policy`]).
+    pub mta_sts_policy: String,
     /// Degraded reasons for `/readyz` and the monitoring report.
     pub health: crate::ops_health::Health,
 }
@@ -87,6 +89,7 @@ impl Default for HttpSettings {
             dav_enabled: false,
             activesync_enabled: false,
             started_at: Instant::now(),
+            mta_sts_policy: crate::mta_sts::own_policy("testing", "localhost"),
             health: Default::default(),
         }
     }
@@ -147,8 +150,15 @@ pub fn http_router(pool: PgPool, settings: HttpSettings) -> Router {
         )
         .route("/.well-known/caldav", get(caldav))
         .route("/.well-known/carddav", get(carddav))
+        .route("/.well-known/mta-sts.txt", get(mta_sts_policy))
         .merge(web)
         .with_state(state)
+}
+
+/// The same policy for every hosted domain (`mta-sts.<domain>` or a proxy
+/// forwarding the path): it names only the MX host.
+async fn mta_sts_policy(State(state): State<AppState>) -> Response {
+    text_response(StatusCode::OK, &state.settings.mta_sts_policy)
 }
 
 async fn liveness() -> Response {
@@ -1062,6 +1072,41 @@ mod tests {
             .await
             .unwrap();
         response.headers().clone()
+    }
+
+    #[tokio::test]
+    async fn serves_the_mta_sts_policy_without_authentication() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://rmail@127.0.0.1:1/rmail")
+            .unwrap();
+        let settings = HttpSettings {
+            mta_sts_policy: crate::mta_sts::own_policy("enforce", "mail.example.com"),
+            ..HttpSettings::default()
+        };
+        let response = http_router(pool, settings)
+            .oneshot(
+                Request::builder()
+                    .uri("/.well-known/mta-sts.txt")
+                    .header(header::HOST, "mta-sts.example.org")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            &body[..],
+            b"version: STSv1\r\nmode: enforce\r\nmx: mail.example.com\r\nmax_age: 604800\r\n"
+        );
     }
 
     #[tokio::test]

@@ -409,6 +409,16 @@ fn migrations() -> Migrator {
     migrator
 }
 
+/// The newest migration this build carries.
+pub fn latest() -> i64 {
+    migrations()
+        .migrations
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Explicit maintenance operation. Serving never invokes this function.
 /// Errors intentionally omit SQL/driver details and credential-bearing input.
 pub async fn run(url: &str) -> Result<(), &'static str> {

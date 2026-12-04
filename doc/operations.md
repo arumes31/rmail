@@ -11,7 +11,14 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
 ## Production settings
 
 - **`OUTBOUND_DNS_SERVER`** (required): resolver for outbound MX lookups,
-  FCrDNS, MTA-STS and DNS health. Without it the outbound queue does not start.
+  FCrDNS, MTA-STS and DNS health; a comma-separated list (`ip` or
+  `ip:port`) is tried in order. Cloudflare `1.1.1.1` is appended as a
+  built-in last fallback unless listed; `OUTBOUND_DNS_FALLBACK=off` disables
+  it. A server that times out, answers SERVFAIL/REFUSED or cannot be reached
+  is tried last for 30 s. DNSBL lookups (`MX_DNSBL_ZONES`, blocklist
+  monitoring, `rmail healthcheck dnsbl`) and FCrDNS use only the first listed
+  server, never the fallback: blocklists refuse or poison public resolvers,
+  so a failing primary makes them fail open. Without it the outbound queue does not start.
   Prefer a local DNSSEC-validating resolver (for example unbound). Use the
   same recursive resolver for rspamd (compose `dns:`): Spamhaus refuses
   lookups that arrive through public or ISP forwarders (answer
@@ -120,21 +127,26 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   Nginx Proxy Manager defaults to 1 MiB: add both to the host's custom config.
 - Always pass `X-Forwarded-For` (`proxy_set_header X-Forwarded-For
   $remote_addr;`) and list the proxy in `HTTP_TRUSTED_PROXIES`.
-- MTA-STS for your domains: publish `_mta-sts.example.com. TXT "v=STSv1;
-  id=20261120"` and serve `https://mta-sts.example.com/.well-known/mta-sts.txt`
-  from the proxy (a static file, valid certificate for `mta-sts.<domain>`):
+- MTA-STS for your domains: rmail serves the policy itself at
+  `/.well-known/mta-sts.txt` on any host name. Point `mta-sts.<domain>`
+  (CNAME to `MAIL_HOSTNAME`, or the proxy forwarding that path to rmail)
+  and make sure the certificate (rmail's or the proxy's) covers
+  `mta-sts.<domain>`, or senders cannot fetch the policy. Publish the TXT
+  record the DNS wizard shows, `_mta-sts.example.com. TXT "v=STSv1;
+  id=<id>"`: the id is derived from the policy, so it changes by itself when
+  `MTA_STS_MODE` or `MAIL_HOSTNAME` changes (republish it then). The policy:
 
   ```text
   version: STSv1
   mode: testing
   mx: mail.example.com
-  max_age: 604800
+  max_age: 86400
   ```
 
-  Switch to `mode: enforce` once TLS-RPT reports are clean, and change the
-  `id` whenever the file changes.
+  Set `MTA_STS_MODE=enforce` (max_age 604800) once TLS-RPT reports are
+  clean; `none` withdraws the policy.
 - TLS-RPT: `_smtp._tls.example.com. TXT "v=TLSRPTv1;
-  rua=mailto:tlsrpt@example.com"`.
+  rua=mailto:postmaster@example.com"` (the wizard suggests it).
 
 ## Backups and monitoring
 
@@ -764,6 +776,7 @@ record is set at the provider of the server's IP, not in the domain's zone.
 | --- | --- |
 | `rmail serve` | Run all configured listeners |
 | `rmail check-config` | Validate the configuration without network or file access |
+| `rmail doctor` | All server checks as one OK/WARN/FAIL list with hints; exit 1 on any FAIL (`docker compose exec rmail rmail doctor`) |
 | `rmail healthcheck [target]` | Health check; targets include `http`, `database`, `smtp`, `imap`, `rspamd`, `clamav`, `redis`, `disk`, `quota` |
 | `rmail quota ...` | Show and set user and domain quotas |
 | `rmail backup create\|restore\|verify ...` | File backup, full restore into a new data directory, and verification of the data directory backups |
