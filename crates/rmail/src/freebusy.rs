@@ -75,9 +75,38 @@ fn duration_secs(value: &str) -> Option<i64> {
     number.is_empty().then_some(sign * total)
 }
 
-/// The busy periods of one calendar file within `from`..`to`, clipped to
-/// it; events with UID `skip_uid` do not count.
-pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&str>) -> Vec<Busy> {
+/// Busy periods of calendar texts and what limited them.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub busy: Vec<Busy>,
+    /// Something was cut (a series at its occurrence cap, more periods
+    /// than [`MAX_PERIODS`], texts left unread): not proof of free time.
+    pub capped: bool,
+    /// A series [`crate::pim::expand`] cannot expand (counted as busy from
+    /// its first instance to the range end).
+    pub unsupported: bool,
+    /// A series without COUNT or UNTIL.
+    pub open_ended: bool,
+}
+
+/// How a scan counts events: `Display` skips TRANSPARENT ones (free time
+/// for people); `Booking` counts them, as a booking always occupies a resource.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Display,
+    Booking,
+}
+
+/// One calendar file's periods within `from`..`to`, clipped to it, into
+/// `scan`; events with UID `skip_uid` do not count.
+fn scan_file(
+    scan: &mut Scan,
+    text: &str,
+    from: Timestamp,
+    to: Timestamp,
+    skip_uid: Option<&str>,
+    mode: Mode,
+) {
     use crate::pim::{at_time, format_ics, parse_ics, shift};
     let events = crate::pim::vevents(text);
     let overrides: Vec<crate::pim::Moment> = events
@@ -94,7 +123,6 @@ pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&s
         .ok()?
         .checked_add(time::Duration::days(days))
     };
-    let mut out = Vec::new();
     for event in &events {
         let value = |name: &str| {
             event
@@ -103,7 +131,7 @@ pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&s
         };
         if skip_uid.is_some_and(|uid| event.get("UID").is_some_and(|(_, _, v)| v.trim() == uid))
             || value("STATUS").as_deref() == Some("CANCELLED")
-            || value("TRANSP").as_deref() == Some("TRANSPARENT")
+            || (mode == Mode::Display && value("TRANSP").as_deref() == Some("TRANSPARENT"))
         {
             continue;
         }
@@ -134,17 +162,24 @@ pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&s
         let Some(length) = length.filter(|l| l.is_positive()) else {
             continue;
         };
-        let rule = event
-            .get("RRULE")
-            .filter(|_| event.get("RECURRENCE-ID").is_none());
-        let tentative = value("STATUS").as_deref() == Some("TENTATIVE");
         let master = event.get("RECURRENCE-ID").is_none();
+        let rule = event.get("RRULE").filter(|_| master);
+        let tentative = value("STATUS").as_deref() == Some("TENTATIVE");
+        if let Some((_, _, rule)) = rule {
+            let bounded = rule.split(';').any(|part| {
+                part.split_once('=').is_some_and(|(k, _)| {
+                    ["COUNT", "UNTIL"].contains(&k.trim().to_ascii_uppercase().as_str())
+                })
+            });
+            scan.open_ended |= !bounded;
+        }
         if master
             && (event.get("RDATE").is_some() || rule.is_some_and(|(_, _, r)| !rule_supported(r)))
         {
+            scan.unsupported = true;
             // Conservative: busy from the first instance on.
             if let Some(s) = instant(start).filter(|s| *s < to) {
-                out.push(Busy {
+                scan.busy.push(Busy {
                     start: s.max(from),
                     end: to,
                     tentative,
@@ -160,8 +195,11 @@ pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&s
                 }
                 // A day of slack each side for the zone, more for long events.
                 let before = 1 + length.whole_days();
-                crate::pim::expand(rule, start, utc, &excluded, day(from, -before), day(to, 1))
-                    .unwrap_or_else(|| vec![start])
+                let starts =
+                    crate::pim::expand(rule, start, utc, &excluded, day(from, -before), day(to, 1))
+                        .unwrap_or_else(|| vec![start]);
+                scan.capped |= starts.len() >= crate::pim::MAX_OCCURRENCES;
+                starts
             }
             None => vec![start],
         };
@@ -170,7 +208,7 @@ pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&s
                 continue;
             };
             if e > from && s < to {
-                out.push(Busy {
+                scan.busy.push(Busy {
                     start: s.max(from),
                     end: e.min(to),
                     tentative,
@@ -178,7 +216,14 @@ pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&s
             }
         }
     }
-    out
+}
+
+/// The busy periods of one calendar file within `from`..`to`, clipped to
+/// it, as people see them; events with UID `skip_uid` do not count.
+pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&str>) -> Vec<Busy> {
+    let mut scan = Scan::default();
+    scan_file(&mut scan, text, from, to, skip_uid, Mode::Display);
+    scan.busy
 }
 
 /// Whether [`crate::pim::expand`] can expand `rule`.
@@ -212,8 +257,9 @@ pub fn first_start(text: &str) -> Option<Timestamp> {
     }
 }
 
-/// Sorted, with overlapping periods of the same kind merged.
-fn merged(mut busy: Vec<Busy>) -> Vec<Busy> {
+/// Sorted, with overlapping periods of the same kind merged; capped at
+/// [`MAX_PERIODS`] (true when cut).
+fn merged(mut busy: Vec<Busy>) -> (Vec<Busy>, bool) {
     busy.sort_by_key(|b| (b.tentative, b.start, b.end));
     let mut out: Vec<Busy> = Vec::new();
     for b in busy {
@@ -225,37 +271,55 @@ fn merged(mut busy: Vec<Busy>) -> Vec<Busy> {
         }
     }
     out.sort_by_key(|b| (b.start, b.end));
+    let cut = out.len() > MAX_PERIODS;
     out.truncate(MAX_PERIODS);
-    out
+    (out, cut)
 }
 
-/// The busy periods of calendar texts, merged.
+/// The periods of calendar texts, merged.
+pub fn scan<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    from: Timestamp,
+    to: Timestamp,
+    skip_uid: Option<&str>,
+    mode: Mode,
+) -> Scan {
+    let mut scan = Scan::default();
+    for text in texts {
+        if scan.busy.len() > 4 * MAX_PERIODS {
+            // Unread texts: whatever is left is unknown.
+            scan.capped = true;
+            break;
+        }
+        scan_file(&mut scan, text, from, to, skip_uid, mode);
+    }
+    let (busy, cut) = merged(std::mem::take(&mut scan.busy));
+    scan.busy = busy;
+    scan.capped |= cut;
+    scan
+}
+
+/// The busy periods of calendar texts as people see them, merged.
 pub fn texts_busy<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     from: Timestamp,
     to: Timestamp,
     skip_uid: Option<&str>,
 ) -> Vec<Busy> {
-    let mut all = Vec::new();
-    for text in texts {
-        all.extend(file_busy(text, from, to, skip_uid));
-        if all.len() > 4 * MAX_PERIODS {
-            break;
-        }
-    }
-    merged(all)
+    scan(texts, from, to, skip_uid, Mode::Display).busy
 }
 
-/// The busy periods of all of `owner`'s calendars (not the To Do list),
-/// or `None` when one is over the read limits. `owner` must be a checked
-/// address (it becomes a path segment).
-pub fn owner_busy(
+/// [`scan`] of all of `owner`'s calendars (not the To Do list), or `None`
+/// when one is over the read limits. `owner` must be a checked address (it
+/// becomes a path segment).
+pub fn owner_scan(
     dav_root: &Path,
     owner: &str,
     from: Timestamp,
     to: Timestamp,
     skip_uid: Option<&str>,
-) -> Option<Vec<Busy>> {
+    mode: Mode,
+) -> Option<Scan> {
     if !crate::dav_server::valid_segment(owner) {
         return None;
     }
@@ -274,12 +338,24 @@ pub fn owner_busy(
             }
         }
     }
-    Some(texts_busy(
+    Some(scan(
         texts.iter().map(String::as_str),
         from,
         to,
         skip_uid,
+        mode,
     ))
+}
+
+/// The busy periods of all of `owner`'s calendars as people see them.
+pub fn owner_busy(
+    dav_root: &Path,
+    owner: &str,
+    from: Timestamp,
+    to: Timestamp,
+    skip_uid: Option<&str>,
+) -> Option<Vec<Busy>> {
+    owner_scan(dav_root, owner, from, to, skip_uid, Mode::Display).map(|s| s.busy)
 }
 
 pub fn opted_in(dav_root: &Path, owner: &str) -> bool {
@@ -601,7 +677,7 @@ BEGIN:VEVENT\r\nUID:v\r\nDTSTART:20200101T000800Z\r\nDTEND:20200101T000900Z\r\nR
             end: at(e),
             tentative,
         };
-        let out = merged(vec![
+        let (out, _) = merged(vec![
             b("20260101T100000Z", "20260101T110000Z", false),
             b("20260101T103000Z", "20260101T120000Z", false),
             b("20260101T090000Z", "20260101T093000Z", true),

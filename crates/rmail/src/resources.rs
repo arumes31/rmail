@@ -1,34 +1,51 @@
 //! Resource mailboxes (rooms, cars, projectors) that book themselves.
 //!
 //! An admin flags a mailbox as a resource (`rmail.mailbox_resources`, kind
-//! room or equipment, optional capacity). When submission queues an iMIP
-//! REQUEST that invites a resource, [`book_submitted`] answers for it:
-//! the slot free (its own calendars, from now to [`HORIZON_DAYS`] after the
-//! event starts) files
-//! the event in the resource's calendar and REPLYs ACCEPTED; a conflict
-//! REPLYs DECLINED with a COMMENT naming the conflicting time only. An
-//! updated REQUEST moves the booking (or declines and removes it), a CANCEL
-//! removes it (one instance: marks it cancelled).
+//! room or equipment, optional capacity). When an iMIP REQUEST that invites
+//! a resource is sent, [`book_submitted`] answers for it: a free slot (every
+//! instance of the request checked against every booking over the request's
+//! whole span) is filed in the resource's calendar and REPLYs ACCEPTED; a
+//! conflict REPLYs DECLINED with a COMMENT naming the conflicting time only.
+//! An updated REQUEST moves the booking (or declines and removes it), a
+//! CANCEL removes it (one instance: marks it cancelled).
 //!
-//! Trust: only mail submitted by an authenticated mailbox of the resource's
+//! Never double-booked: a booking occupies the resource whatever its TRANSP;
+//! a request is declined when the check cannot be complete: no time to book
+//! (no end, zero length, nothing ahead), an open-ended series (no COUNT or
+//! UNTIL), one reaching past [`MAX_SPAN_DAYS`] or over the occurrence cap,
+//! recurrence [`crate::freebusy`] cannot expand, or a resource calendar so
+//! full its periods were cut. Check and write hold an exclusive flock on
+//! `<dav-root>/<resource>/.booking.lock`, also across instances sharing
+//! the data directory.
+//!
+//! Trust: only mail sent by an authenticated mailbox of the resource's
 //! domain that organises the event (the ORGANIZER is that mailbox or one of
 //! its send-as aliases) books. The identity is the submission grant, never
-//! a header, so mail from outside (or any other inbound mail) to a resource
-//! is just delivered to its mailbox and changes nothing: local delivery
-//! skips the iTIP processing for resources (`maildir_sink`).
+//! a header: immediate sends book in submission, scheduled sends (webmail
+//! "Send later" and the undo-send hold) when the queue releases them, from
+//! the job's owner that submission recorded, so a send cancelled before its
+//! time books nothing. Mail from outside (or any other inbound mail) to a
+//! resource is just delivered to its mailbox and changes nothing: local
+//! delivery skips the iTIP processing for resources (`maildir_sink`).
 //!
-//! shortcut: a REQUEST or CANCEL is read once per submission, so mail held
-//! by an outbound quarantine rule books when submitted, not when released.
-//! A REQUEST that carries only single instances (RECURRENCE-ID, no series)
-//! is left as mail; the organiser's client sends the whole series again.
+//! shortcut: mail held by an outbound quarantine rule books when submitted,
+//! not when released. A REQUEST that carries only single instances
+//! (RECURRENCE-ID, no series) is left as mail; the organiser's client sends
+//! the whole series again.
 
 use std::path::Path;
 
-/// The decline comment for a series the conflict check cannot expand.
-const UNSUPPORTED: &str = "Recurrence rule not supported by automatic booking; please book single occurrences or contact the resource manager";
+use crate::freebusy::{Mode, Scan};
 
-/// How far ahead a REQUEST is checked for conflicts.
-pub const HORIZON_DAYS: i64 = 366;
+const UNSUPPORTED: &str = "Recurrence rule not supported by automatic booking; please book single occurrences or contact the resource manager";
+const OPEN_ENDED: &str = "Open-ended series not supported by automatic booking; please give the series an end or contact the resource manager";
+const TOO_LONG: &str = "Series too long for automatic booking; please book a shorter series or contact the resource manager";
+const NO_TIME: &str = "Nothing to book: the event has no end or lies in the past";
+const TOO_FULL: &str =
+    "Too many bookings in this period to check; please contact the resource manager";
+
+/// How far past its start a requested series may reach.
+pub const MAX_SPAN_DAYS: i64 = 5 * 366;
 
 /// One answer of a resource: `reply` is the iMIP REPLY mail from
 /// `resource` to `organizer`.
@@ -39,16 +56,27 @@ pub struct Booking {
     pub reply: Vec<u8>,
 }
 
-/// Serializes conflict check and write of all bookings in this process.
-static BOOKINGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn domain(address: &str) -> &str {
     address.rsplit_once('@').map_or("", |(_, d)| d)
 }
 
-/// Bookings for `message`, which submission just queued for the
-/// authenticated mailbox `account` (`owns` tells its send-as addresses) to
-/// `recipients`; `is_resource` tells resource mailboxes.
+/// The resource's booking lock (exclusive flock, released on drop), shared
+/// by every process using `dav_root`.
+fn lock(dav_root: &Path, resource: &str) -> std::io::Result<std::fs::File> {
+    let home = dav_root.join(resource);
+    std::fs::create_dir_all(&home)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.join(".booking.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Bookings for `message`, sent by the authenticated mailbox `account`
+/// (`owns` tells its send-as addresses) to `recipients`; `is_resource`
+/// tells resource mailboxes.
 pub fn book_submitted(
     dav_root: &Path,
     account: &str,
@@ -84,6 +112,10 @@ pub fn book_submitted(
         {
             continue;
         }
+        let Ok(_lock) = lock(dav_root, &resource) else {
+            eprintln!("rmail: resource {resource}: booking lock unavailable");
+            continue;
+        };
         let answer = match method {
             Method::Request => request(dav_root, &resource, &ics, now),
             _ => {
@@ -115,9 +147,25 @@ pub fn book_submitted(
     out
 }
 
+/// Why `wanted` (the request's periods) cannot be booked unchecked.
+fn incomplete(wanted: &Scan) -> Option<&'static str> {
+    if wanted.unsupported {
+        Some(UNSUPPORTED)
+    } else if wanted.open_ended {
+        Some(OPEN_ENDED)
+    } else if wanted.capped {
+        Some(TOO_LONG)
+    } else if wanted.busy.is_empty() {
+        Some(NO_TIME)
+    } else {
+        None
+    }
+}
+
 /// The booking answer for a REQUEST: ACCEPTED (filed), or DECLINED with
-/// the conflict; none when the resource does not answer (an instance-only
+/// the reason; none when the resource does not answer (an instance-only
 /// REQUEST, another organiser's UID, an older update, unreadable calendars).
+/// Callers hold the resource's [`lock`].
 fn request(
     dav_root: &Path,
     resource: &str,
@@ -131,36 +179,52 @@ fn request(
         return None;
     }
     let uid = crate::itip::event_value(&crate::itip::unfold(ics), "UID")?;
-    // Never checked against only part of its instances: no double booking.
-    if crate::freebusy::unsupported_recurrence(ics) {
-        let _guard = BOOKINGS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let path =
-            crate::itip::invite_path(dav_root, resource, ics, &[resource.to_owned()]).ok()?;
-        crate::itip::file_invite(&path, ics, resource, "DECLINED").ok()?;
-        return Some(("DECLINED", Some(UNSUPPORTED.to_owned())));
-    }
-    let from = jiff::Timestamp::from_second(i64::try_from(now).ok()?).ok()?;
-    // From the later of now and the event's start, so a far-off one is checked too.
-    let anchor = crate::freebusy::first_start(ics).map_or(from, |start| start.max(from));
-    let to = anchor
-        .checked_add(jiff::SignedDuration::from_hours(24 * HORIZON_DAYS))
-        .ok()?;
-    let _guard = BOOKINGS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = crate::itip::invite_path(dav_root, resource, ics, &[resource.to_owned()]).ok()?;
-    let wanted = crate::freebusy::texts_busy([ics], from, to, None);
-    let taken = crate::freebusy::owner_busy(dav_root, resource, from, to, Some(&uid))?;
-    // Free/busy lists are capped: a cut list cannot prove the slot free.
-    if wanted.len() >= crate::freebusy::MAX_PERIODS || taken.len() >= crate::freebusy::MAX_PERIODS {
+    let decline = |reason: String| {
+        // A booking moved onto a time it cannot have is given up.
         crate::itip::file_invite(&path, ics, resource, "DECLINED").ok()?;
-        let comment = "Too many bookings in this period to check".to_owned();
-        return Some(("DECLINED", Some(comment)));
+        Some(("DECLINED", Some(reason)))
+    };
+    let from = jiff::Timestamp::from_second(i64::try_from(now).ok()?).ok()?;
+    let span = jiff::SignedDuration::from_hours(24 * MAX_SPAN_DAYS);
+    let anchor = crate::freebusy::first_start(ics).map_or(from, |start| start.max(from));
+    let to = anchor.checked_add(span).ok()?;
+    let mut wanted = crate::freebusy::scan([ics], from, to, None, Mode::Booking);
+    // Instances after the span: the series reaches too far.
+    let beyond = to
+        .checked_add(jiff::SignedDuration::from_hours(24 * 366))
+        .ok()?;
+    wanted.capped |= !crate::freebusy::scan([ics], to, beyond, None, Mode::Booking)
+        .busy
+        .is_empty();
+    if let Some(reason) = incomplete(&wanted) {
+        return decline(reason.to_owned());
     }
-    let conflict = wanted.iter().find_map(|w| {
+    // Existing bookings over the requested span (a day around it, so the
+    // comment shows the whole booking in the way).
+    let day = jiff::SignedDuration::from_hours(24);
+    let first = wanted
+        .busy
+        .iter()
+        .map(|b| b.start)
+        .min()?
+        .checked_sub(day)
+        .ok()?;
+    let last = wanted
+        .busy
+        .iter()
+        .map(|b| b.end)
+        .max()?
+        .checked_add(day)
+        .ok()?;
+    let taken =
+        crate::freebusy::owner_scan(dav_root, resource, first, last, Some(&uid), Mode::Booking)?;
+    if taken.capped {
+        return decline(TOO_FULL.to_owned());
+    }
+    let conflict = wanted.busy.iter().find_map(|w| {
         taken
+            .busy
             .iter()
             .find(|t| t.start < w.end && w.start < t.end)
             .copied()
@@ -171,25 +235,18 @@ fn request(
             Some(("ACCEPTED", None))
         }
         Some(taken) => {
-            // A booking moved onto a taken slot is given up.
-            crate::itip::file_invite(&path, ics, resource, "DECLINED").ok()?;
             let at = |t: jiff::Timestamp| t.strftime("%Y-%m-%d %H:%M UTC").to_string();
-            Some((
-                "DECLINED",
-                Some(format!(
-                    "Already booked from {} to {}",
-                    at(taken.start),
-                    at(taken.end)
-                )),
+            decline(format!(
+                "Already booked from {} to {}",
+                at(taken.start),
+                at(taken.end)
             ))
         }
     }
 }
 
+/// Callers hold the resource's [`lock`].
 fn cancel(dav_root: &Path, resource: &str, ics: &str) {
-    let _guard = BOOKINGS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Only the organiser's own booking (invite_path checks the ORGANIZER).
     if let Ok(path) = crate::itip::invite_path(dav_root, resource, ics, &[resource.to_owned()])
         && path.exists()
@@ -475,6 +532,188 @@ END:VCALENDAR
             0,
         );
         assert!(reply_text(&book(root, "ann@x.test", &before)[0]).contains("PARTSTAT=ACCEPTED"));
+    }
+
+    fn reply_of(root: &Path, account: &str, message: &[u8]) -> String {
+        reply_text(&book(root, account, message)[0])
+    }
+
+    #[test]
+    fn every_booking_occupies_the_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // TRANSPARENT ("show as free") still books and blocks.
+        let free = invite(
+            "t1",
+            "ann@x.test",
+            "20261102T090000Z",
+            "20261102T100000Z",
+            0,
+            "REQUEST",
+            "TRANSP:TRANSPARENT\r\n",
+        );
+        assert!(reply_of(root, "ann@x.test", &free).contains("PARTSTAT=ACCEPTED"));
+        let over = request_mail(
+            "t2",
+            "bob@x.test",
+            "20261102T093000Z",
+            "20261102T094500Z",
+            0,
+        );
+        assert!(reply_of(root, "bob@x.test", &over).contains("PARTSTAT=DECLINED"));
+        // An all-day date without DTEND takes the day.
+        let day = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:d1\r\n\
+DTSTAMP:20261020T000000Z\r\nDTSTART;VALUE=DATE:20261110\r\nTRANSP:TRANSPARENT\r\n\
+ORGANIZER:mailto:ann@x.test\r\nATTENDEE:mailto:room@x.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let to = ["room@x.test".to_owned()];
+        let day = crate::itip::compose("ann@x.test", &to, crate::itip::Method::Request, day, NOW);
+        assert!(reply_of(root, "ann@x.test", &day).contains("PARTSTAT=ACCEPTED"));
+        let noon = request_mail(
+            "t3",
+            "bob@x.test",
+            "20261110T120000Z",
+            "20261110T130000Z",
+            0,
+        );
+        assert!(reply_of(root, "bob@x.test", &noon).contains("PARTSTAT=DECLINED"));
+        // No end (a moment), or wholly in the past: nothing to book, declined.
+        for (uid, start, end) in [
+            ("t4", "20261103T090000Z", "20261103T090000Z"),
+            ("t5", "20201103T090000Z", "20201103T100000Z"),
+        ] {
+            let reply = reply_of(
+                root,
+                "ann@x.test",
+                &request_mail(uid, "ann@x.test", start, end, 0),
+            );
+            assert!(
+                reply.contains("PARTSTAT=DECLINED") && reply.contains("COMMENT:Nothing to book"),
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_and_open_series_are_declined() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cases = [
+            ("o1", "RRULE:FREQ=WEEKLY\r\n", "COMMENT:Open-ended series"),
+            (
+                "o2",
+                "RRULE:FREQ=YEARLY;UNTIL=20400101T000000Z\r\n",
+                "COMMENT:Series too long",
+            ),
+            (
+                "o3",
+                "RRULE:FREQ=DAILY;COUNT=900\r\n",
+                "COMMENT:Series too long",
+            ),
+        ];
+        for (uid, rule, comment) in cases {
+            let mail = invite(
+                uid,
+                "ann@x.test",
+                "20261102T090000Z",
+                "20261102T100000Z",
+                0,
+                "REQUEST",
+                rule,
+            );
+            let reply = reply_of(root, "ann@x.test", &mail);
+            assert!(reply.contains(comment), "{uid}: {reply}");
+        }
+        assert!(stored(root).is_empty());
+        // A bounded series is checked over all its instances: the last one clashes.
+        let late = request_mail(
+            "b1",
+            "bob@x.test",
+            "20290101T090000Z",
+            "20290101T100000Z",
+            0,
+        );
+        assert!(reply_of(root, "bob@x.test", &late).contains("PARTSTAT=ACCEPTED"));
+        let series = invite(
+            "s2",
+            "ann@x.test",
+            "20261102T090000Z",
+            "20261102T100000Z",
+            0,
+            "REQUEST",
+            "RRULE:FREQ=MONTHLY;UNTIL=20290201T000000Z\r\n",
+        );
+        // 2029-01-02 is a monthly instance; the booking is on 2029-01-01: no clash.
+        assert!(reply_of(root, "ann@x.test", &series).contains("PARTSTAT=ACCEPTED"));
+        // Daily until 2029-01-01: only its last instance meets bob's booking.
+        let daily = invite(
+            "s4",
+            "ann@x.test",
+            "20281203T090000Z",
+            "20281203T100000Z",
+            0,
+            "REQUEST",
+            "RRULE:FREQ=DAILY;UNTIL=20290102T000000Z\r\n",
+        );
+        assert!(
+            reply_of(root, "ann@x.test", &daily)
+                .contains("COMMENT:Already booked from 2029-01-01 09:00 UTC")
+        );
+    }
+
+    #[test]
+    fn existing_bookings_are_read_over_the_request_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cal = root.join("room@x.test/calendars/default");
+        std::fs::create_dir_all(&cal).unwrap();
+        // Booked every morning for years (written by an admin's client).
+        std::fs::write(
+            cal.join("daily.ics"),
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:daily\r\nDTSTART:20261101T080000Z\r\n\
+DTEND:20261101T083000Z\r\nRRULE:FREQ=DAILY;UNTIL=20300101T000000Z\r\nORGANIZER:mailto:bob@x.test\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        .unwrap();
+        let free = request_mail(
+            "r1",
+            "ann@x.test",
+            "20290601T090000Z",
+            "20290601T100000Z",
+            0,
+        );
+        assert!(reply_of(root, "ann@x.test", &free).contains("PARTSTAT=ACCEPTED"));
+        let clash = request_mail(
+            "r2",
+            "ann@x.test",
+            "20290602T081500Z",
+            "20290602T090000Z",
+            0,
+        );
+        assert!(
+            reply_of(root, "ann@x.test", &clash)
+                .contains("COMMENT:Already booked from 2029-06-02 08:00 UTC")
+        );
+        // A request over years of those mornings cannot all be read: declined.
+        let long = invite(
+            "r3",
+            "ann@x.test",
+            "20261103T120000Z",
+            "20261103T130000Z",
+            0,
+            "REQUEST",
+            "RRULE:FREQ=WEEKLY;COUNT=200\r\n",
+        );
+        assert!(reply_of(root, "ann@x.test", &long).contains("COMMENT:Too many bookings"));
+    }
+
+    #[test]
+    fn the_booking_lock_is_exclusive_across_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock(dir.path(), "room@x.test").unwrap();
+        let other = std::fs::File::open(dir.path().join("room@x.test/.booking.lock")).unwrap();
+        assert!(other.try_lock().is_err(), "a second handle must wait");
+        drop(held);
+        assert!(other.try_lock().is_ok());
     }
 
     #[test]

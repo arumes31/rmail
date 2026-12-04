@@ -1139,6 +1139,11 @@ impl SubmitSink {
         let (Some(root), Some(account)) = (&self.services.dav_root, &self.account) else {
             return;
         };
+        // A scheduled send (also the undo-send hold) books when the queue
+        // releases it (`queue_service::LocalRoute`), so cancelling it books nothing.
+        if self.send_at.is_some() {
+            return;
+        }
         let directory = &self.services.directory;
         let bookings = crate::resources::book_submitted(
             root,

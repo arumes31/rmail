@@ -828,7 +828,7 @@ fn event_value(event: &Vevent, owner: &str, file: &str) -> Option<Value> {
 
 /// Most occurrences one recurring event lists, periods (days, weeks, months,
 /// years) the expansion steps through past the range end, and at most in all.
-const MAX_OCCURRENCES: usize = 500;
+pub(crate) const MAX_OCCURRENCES: usize = 500;
 const MAX_PERIODS: i64 = 5000;
 const MAX_STEPS: i64 = 100_000;
 
