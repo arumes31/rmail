@@ -43,6 +43,7 @@ pub mod dns_health;
 pub mod dnsbl_monitor;
 pub mod dovecot_stats;
 pub mod failure_throttle;
+pub mod folder_policy;
 pub mod greylist;
 pub mod heartbeat;
 pub mod http_guard;

@@ -25,6 +25,10 @@ pub(super) struct Prefs {
     /// Folder name -> colour and icon shown in the folder list.
     #[serde(default)]
     pub(super) folder_styles: BTreeMap<String, FolderStyle>,
+    /// Folder name -> archive and retention policy, applied by
+    /// [`crate::folder_policy::run`]. Changed only through `/mail/folders/policy`.
+    #[serde(default)]
+    pub(super) folder_policies: BTreeMap<String, crate::folder_policy::FolderPolicy>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -33,6 +37,19 @@ pub(super) struct FolderStyle {
     pub(super) color: String,
     #[serde(default)]
     pub(super) icon: String,
+    /// Also listed under Favorites at the top of the folder list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) favorite: bool,
+    /// Position among the sibling folders (1 first); 0 keeps the default order.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) order: u32,
+    /// The count the folder list shows: "" (unread) or "total".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) count: String,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// The colours labels and folders can have (the webmail shows the same list).
@@ -56,6 +73,8 @@ pub(super) const FOLDER_STYLE_ICONS: [&str; 12] = [
 ];
 pub(super) const MAX_LABEL_COLORS: usize = 100;
 pub(super) const MAX_FOLDER_STYLES: usize = 200;
+/// Highest sibling position a folder style can hold.
+pub(super) const MAX_FOLDER_ORDER: u32 = 10_000;
 
 #[derive(Deserialize)]
 pub(super) struct StylesRequest {
@@ -80,6 +99,8 @@ pub(super) fn valid_styles(request: &StylesRequest) -> bool {
                     && !name.chars().any(char::is_control)
                     && (style.color.is_empty() || color(&style.color))
                     && (style.icon.is_empty() || FOLDER_STYLE_ICONS.contains(&style.icon.as_str()))
+                    && style.order <= MAX_FOLDER_ORDER
+                    && matches!(style.count.as_str(), "" | "unread" | "total")
             })
     })
 }
@@ -500,16 +521,23 @@ pub(super) fn prefs_key(address: &str) -> String {
 }
 
 pub(super) async fn load_prefs(pool: &sqlx::PgPool, address: &str) -> Prefs {
-    sqlx::query_scalar::<_, serde_json::Value>(
+    try_load_prefs(pool, address).await.unwrap_or_default()
+}
+
+/// The stored preferences (defaults when there are none), or `Err` when they
+/// cannot be read: an editor must not start from defaults then.
+pub(super) async fn try_load_prefs(pool: &sqlx::PgPool, address: &str) -> Result<Prefs, ()> {
+    let stored = sqlx::query_scalar::<_, serde_json::Value>(
         "SELECT value FROM rmail.server_settings WHERE key = $1",
     )
     .bind(prefs_key(address))
     .fetch_optional(pool)
     .await
-    .ok()
-    .flatten()
-    .and_then(|v| serde_json::from_value(v).ok())
-    .unwrap_or_default()
+    .map_err(|_| ())?;
+    match stored {
+        Some(value) => serde_json::from_value(value).map_err(|_| ()),
+        None => Ok(Prefs::default()),
+    }
 }
 
 pub(super) async fn get_prefs(
@@ -522,7 +550,10 @@ pub(super) async fn get_prefs(
     let Some(pool) = &state.pool else {
         return Json(Prefs::default()).into_response();
     };
-    let mut value = serde_json::to_value(load_prefs(pool, &address).await).unwrap_or_default();
+    let Ok(prefs) = try_load_prefs(pool, &address).await else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    };
+    let mut value = serde_json::to_value(prefs).unwrap_or_default();
     // The top bar shows who is signed in: the display name, else the
     // mailbox name an admin set (imported from the old server), else the
     // address. A restored session knows only its token, so send both.
@@ -587,7 +618,12 @@ pub(super) async fn put_prefs(
     // only its own fields, so a concurrent change to those is never lost.
     let mut value = serde_json::to_value(&prefs).unwrap_or_default();
     if let Some(fields) = value.as_object_mut() {
-        for kept in ["trusted_senders", "label_colors", "folder_styles"] {
+        for kept in [
+            "trusted_senders",
+            "label_colors",
+            "folder_styles",
+            "folder_policies",
+        ] {
             fields.remove(kept);
         }
     }
@@ -636,6 +672,151 @@ pub(super) async fn merge_prefs(pool: &sqlx::PgPool, address: &str, fields: Valu
     {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable"),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct PolicyRequest {
+    pub(super) name: String,
+    #[serde(flatten)]
+    pub(super) policy: crate::folder_policy::FolderPolicy,
+}
+
+/// Set one folder's archive and retention policy (both unset clears it).
+pub(super) async fn set_folder_policy(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<PolicyRequest>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    if !request.policy.is_valid() {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "choose a listed policy; custom periods are 1 to 36500 days",
+        );
+    }
+    let mailbox = match state.open_address(&address) {
+        Ok(mailbox) => mailbox,
+        Err(response) => return response,
+    };
+    let folder = request.name.clone();
+    let identity = match tokio::task::spawn_blocking(move || {
+        // Own folders only: the job never touches a shared mailbox.
+        if mailbox.is_shared_folder(&folder) {
+            return Err(MailboxError::NotFound);
+        }
+        let Some(validity) = mailbox.uid_validity(&folder)? else {
+            return Ok(None);
+        };
+        let root = mailbox.own_maildir().ok_or(MailboxError::Unavailable)?;
+        let id = crate::folder_policy::folder_id(root, &folder, true)
+            .ok_or(MailboxError::Unavailable)?;
+        Ok(Some((validity, id)))
+    })
+    .await
+    {
+        Ok(Ok(Some(identity))) => identity,
+        Ok(Ok(None) | Err(MailboxError::NotFound)) => {
+            return reply(StatusCode::BAD_REQUEST, "check the folder name");
+        }
+        Ok(Err(error)) => return mailbox_error(error),
+        Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox unavailable"),
+    };
+    let Some(pool) = &state.pool else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    };
+    let PolicyRequest { name, mut policy } = request;
+    // INBOX matches in any case; the job looks it up as `INBOX`.
+    let name = crate::folder_policy::canonical(&name);
+    // Binds the policy to this folder: a later folder of the same name
+    // (recreated, or renamed over IMAP) has no such ID marker and no policy.
+    (policy.uid_validity, policy.folder_id) = identity;
+    let result = update_policies(pool, &address, move |policies| {
+        if policy.is_empty() {
+            policies.remove(&name);
+        } else if !policies.contains_key(&name)
+            && policies.len() >= crate::folder_policy::MAX_POLICIES
+        {
+            return false;
+        } else {
+            policies.insert(name, policy);
+        }
+        true
+    })
+    .await;
+    match result {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => reply(StatusCode::BAD_REQUEST, "at most 200 folders with a policy"),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable"),
+    }
+}
+
+/// Change the stored folder policies in one locked transaction, so concurrent
+/// changes are not lost; a row that cannot be read is never overwritten.
+/// `change` returns false to write nothing.
+pub(super) async fn update_policies(
+    pool: &sqlx::PgPool,
+    address: &str,
+    change: impl FnOnce(&mut BTreeMap<String, crate::folder_policy::FolderPolicy>) -> bool,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // A row to lock even on the first write, so two first writes serialize.
+    sqlx::query(
+        "INSERT INTO rmail.server_settings(key, value) VALUES($1, '{}'::jsonb)
+         ON CONFLICT (key) DO NOTHING",
+    )
+    .bind(prefs_key(address))
+    .execute(&mut *tx)
+    .await?;
+    let stored: Option<Value> =
+        sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1 FOR UPDATE")
+            .bind(prefs_key(address))
+            .fetch_optional(&mut *tx)
+            .await?;
+    let mut policies = match stored.and_then(|mut v| v.get_mut("folder_policies").map(Value::take))
+    {
+        Some(value) => {
+            serde_json::from_value(value).map_err(|error| sqlx::Error::Decode(error.into()))?
+        }
+        None => BTreeMap::new(),
+    };
+    if !change(&mut policies) {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = rmail.server_settings.value || EXCLUDED.value,
+            revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
+    )
+    .bind(prefs_key(address))
+    .bind(json!({ "folder_policies": policies }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// After a folder rename (`to`) or delete (`None`): move or drop the policies
+/// as [`crate::folder_policy::follow`] says. (Should this fail, the folder ID
+/// in each policy still keeps a new folder of the old name from inheriting it.)
+pub(super) async fn follow_policies(
+    state: &WebmailState,
+    headers: &HeaderMap,
+    from: &str,
+    to: Option<&str>,
+) {
+    let (Some(address), Some(pool)) = (state.users.signed_in(headers), &state.pool) else {
+        return;
+    };
+    let (from, to) = (from.to_owned(), to.map(str::to_owned));
+    let result = update_policies(pool, &address, move |policies| {
+        crate::folder_policy::follow(policies, &from, to.as_deref())
+    })
+    .await;
+    if result.is_err() {
+        eprintln!("rmail: folder policies of {address} not updated after a folder change");
     }
 }
 

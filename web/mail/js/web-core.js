@@ -63,9 +63,11 @@ export const state = {
   threads: localSetting("rmail.web.threads") === "1",
   allFolders: false,
   canned: [],
-  // From the preferences: label name -> colour, folder -> { color, icon }.
+  // From the preferences: label name -> colour, folder -> { color, icon, favorite, order, count }.
   labelColors: {},
   folderStyles: {},
+  // Folder -> { archive, archive_days, retention, retention_days }, applied by the server.
+  folderPolicies: {},
 };
 
 // Per-browser conveniences; the page works without storage.
