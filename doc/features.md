@@ -213,7 +213,19 @@
   everywhere** ends the mailbox's webmail sessions (on other instances
   sharing the database within a minute, at their next check) and imported
   passkey session passwords; IMAP, SMTP, DAV and ActiveSync apps with a saved
-  password keep working until the password changes. **Shared mailboxes**: an
+  password keep working until the password changes. **Sign in as this
+  user** (full admin accounts only: not domain admins or API tokens, after
+  a fresh password/TOTP step-up) opens the webmail in a new tab with a
+  one-time code (60 s, in the URL fragment, exchanged by `POST
+  /api/v1/user/session/impersonate`) for a session of at most one hour that
+  is never renewed and counts toward the mailbox's 20 sessions. It reads and
+  sends mail like the user (an explicit grant without the password) but
+  cannot change the password, passkeys, app passwords, phone setup links or
+  other sessions; the webmail shows a red "Signed in as ... by admin ..."
+  banner with "End session", and the user's session list names the admin.
+  The audit log records the start (`mailbox.impersonate`: admin, mailbox,
+  IP) and an ended session (`mailbox.impersonate.end`); the user is not
+  notified. Disabled mailboxes are refused. **Shared mailboxes**: an
   admin lets other mailboxes open one read-only in their webmail (mailbox
   switcher at the top; no sending as it, no changes to its messages).
   Aliases and groups can get an **expiry date**: afterwards the address is
@@ -454,6 +466,11 @@
   User-Agent (`ITIP_CLIENT_AGENTS`, default Thunderbird, Evolution and eM
   Client) or per `SCHEDULE-AGENT=CLIENT`; Apple Calendar/iOS and DAVx5 rely
   on the server to send them.
+- **Version**: `0.1.<commits on main>+<short sha>`, computed by CI
+  (`scripts/version.sh`) and built in as `RMAIL_VERSION`; shown by
+  `rmail --version`, `/version`, the admin center footer and system page,
+  the webmail settings and the image label `org.opencontainers.image.version`
+  (`<crate version>-dev` for builds without it).
 - **Certificates**: file-based TLS with live reload; ACME with HTTP-01 or
   DNS-01 (Cloudflare, deSEC, DigitalOcean, Hetzner, or an external command).
   The certificates page shows expiry, issuer, names and, with ACME, the last

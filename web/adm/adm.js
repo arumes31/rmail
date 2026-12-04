@@ -2222,6 +2222,30 @@
     );
   }
 
+  // Sign in as this user: the webmail opens in a new tab with a one-time code
+  // (60 s, in the URL fragment), traded there for a 1-hour session.
+  function impersonate(address) {
+    showConfirm(
+      "Sign in as this user?",
+      t("The webmail opens in a new tab, signed in as {address} for at most one hour, with full access to the mail. Password, passkeys, app passwords and sessions stay locked. The audit log records it; the user is not notified.", { address }),
+      "Sign in as this user",
+      async () => {
+        // Opened on the click itself, so a popup blocker lets it through.
+        const tab = window.open("", "_blank");
+        if (tab) tab.opener = null;
+        try {
+          const result = await api(`/mailboxes/${encodeURIComponent(address)}/impersonate`, "POST");
+          if (!tab) return toast("Allow pop-ups for this page, then try again.", "warning");
+          tab.location.href = `/web/#impersonate=${result.code}`;
+        } catch (error) {
+          if (tab) tab.close();
+          handleError(error);
+          return false;
+        }
+      }
+    );
+  }
+
   // Phone setup: a one-time configuration profile link as a QR code (iPhone,
   // iPad) and the manual settings with their own QR code (Android).
   function qrImage(svg, label) {
@@ -2515,6 +2539,9 @@
         { label: "Refresh", icon: "Refresh", run: render },
         { label: "Edit", icon: "Edit", run: () => mailboxDialog({ address, box }) },
         { label: "Sign out everywhere", icon: "SignOut", run: () => signOutEverywhere(address) },
+        ...(session.role === "admin" && !box.disabled && !box.redirect_only
+          ? [{ label: "Sign in as this user", icon: "Contact", run: () => impersonate(address) }]
+          : []),
       ])
     );
     const head = node("div", "adm-details");

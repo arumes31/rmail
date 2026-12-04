@@ -60,7 +60,7 @@ async fn run() -> Result<(), String> {
         (Some("healthcheck"), 1) => healthcheck(None).await,
         (Some("healthcheck"), 2) => healthcheck(args.get(1).and_then(|s| s.to_str())).await,
         (Some("--version"), 1) => {
-            println!("rmail {} (development foundation)", env!("CARGO_PKG_VERSION"));
+            println!("rmail {}", rmail::VERSION);
             Ok(())
         }
         _ => Err("usage: rmail serve | migrate | quota show|set-user|remove-user|set-domain|remove-domain|set-warn|refresh-state | admin add|passwd|disable|enable|delete <username> | admin list | check-config | healthcheck [target] | --version".into()),
@@ -126,7 +126,7 @@ async fn serve() -> Result<(), String> {
         rmail::maildir_sink::install_store_quota(&layout.mail, std::sync::Arc::new(config));
     }
     let http_settings = rmail::HttpSettings {
-        version: format!("rmail {} {}", env!("CARGO_PKG_VERSION"), config.mode),
+        version: format!("rmail {} {}", rmail::VERSION, config.mode),
         hostname: config.mail_hostname.clone(),
         monitoring: config.monitoring.clone(),
         storage_path: layout.root.clone(),
@@ -1057,6 +1057,8 @@ async fn serve() -> Result<(), String> {
                     )
                     // "Sign out everywhere" ends the mailbox's webmail sessions.
                     .with_sessions(users.clone())
+                    // "Sign in as this user" needs an admin account session.
+                    .with_admin_sessions(admin_sessions.clone())
                     .with_device_setup(device_setup.clone()),
                 )
                 .router(),

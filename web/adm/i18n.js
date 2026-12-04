@@ -397,6 +397,10 @@
     "Add to group": "Zu Gruppe hinzufügen",
     "Sign out everywhere": "Überall abmelden",
     "Sign out everywhere?": "Überall abmelden?",
+    "Sign in as this user": "Als dieser Benutzer anmelden",
+    "Sign in as this user?": "Als dieser Benutzer anmelden?",
+    "The webmail opens in a new tab, signed in as {address} for at most one hour, with full access to the mail. Password, passkeys, app passwords and sessions stay locked. The audit log records it; the user is not notified.": "Das Webmail öffnet sich in einem neuen Tab, höchstens eine Stunde lang als {address} angemeldet, mit vollem Zugriff auf die Mails. Passwort, Passkeys, App-Passwörter und Sitzungen bleiben gesperrt. Das Audit-Log hält es fest; der Benutzer wird nicht benachrichtigt.",
+    "Allow pop-ups for this page, then try again.": "Erlauben Sie Pop-ups für diese Seite und versuchen Sie es erneut.",
     "All webmail sessions of {address} end now (also passkey sign-ins). Not covered: mail apps using IMAP, SMTP, CalDAV/CardDAV or ActiveSync with a saved password keep working until the password is changed.":
       "Alle Webmail-Sitzungen von {address} enden sofort (auch Passkey-Anmeldungen). Nicht abgedeckt: Mail-Apps mit gespeichertem Passwort über IMAP, SMTP, CalDAV/CardDAV oder ActiveSync arbeiten weiter, bis das Passwort geändert wird.",
     "{count} session(s) ended.": "{count} Sitzung(en) beendet.",

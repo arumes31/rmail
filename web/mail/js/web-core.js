@@ -36,6 +36,8 @@ export const COLLAPSED_KEY = "rmail.web.collapsed";
 export const state = {
   token: null,
   address: "",
+  // The admin of an admin "sign in as" session (red banner), else null.
+  impersonatedBy: null,
   // A shared mailbox on screen (read-only), or null for the own one.
   shared: null,
   // Bumped on every mailbox switch; answers to older mail calls are dropped.

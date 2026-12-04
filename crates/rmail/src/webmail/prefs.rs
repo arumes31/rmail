@@ -576,6 +576,12 @@ pub(super) async fn get_prefs(
         object.insert("address".into(), json!(address));
         let name = name.filter(|n| !n.trim().is_empty() && !n.eq_ignore_ascii_case(&address));
         object.insert("mailbox_name".into(), json!(name));
+        // The red "signed in by admin" banner, and the About line.
+        object.insert(
+            "impersonated_by".into(),
+            json!(state.users.impersonator(&headers)),
+        );
+        object.insert("version".into(), json!(crate::VERSION));
     }
     Json(value).into_response()
 }

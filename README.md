@@ -108,7 +108,9 @@ new image, migrates, and rolls back if rmail does not come up healthy.
 
 - [Operations guide](doc/operations.md): production settings, reverse proxy,
   MTA-STS, backups and monitoring, migrations, updates, admin accounts,
-  passkeys, import from an existing server, CLI commands.
+  passkeys, import from an existing server, CLI commands, and a
+  [troubleshooting runbook](doc/operations.md#troubleshooting) (expired
+  certificate, disk full, queue growing, blocklisting, restore and more).
 - [Features](doc/features.md): everything rmail does, protocol by protocol.
 - [Development](doc/development.md): architecture, technology stack, project
   layout, tests and CI.

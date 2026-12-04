@@ -51,7 +51,10 @@ docker image inspect "$RUNNING" >/dev/null 2>&1 || {
   exit 1
 }
 docker tag "$RUNNING" "$PREVIOUS"
-# A registry image (ghcr.io/...) is pulled, a local one (rmail:latest) is built.
+# A registry image (ghcr.io/...) is pulled, a local one (rmail:latest) is built
+# with its version (compose passes RMAIL_BUILD_VERSION as the RMAIL_VERSION arg).
+RMAIL_BUILD_VERSION=${RMAIL_BUILD_VERSION:-$(sh scripts/version.sh 2>/dev/null || true)}
+export RMAIL_BUILD_VERSION
 case $IMAGE in */*) dc pull --policy always rmail migrate ;; *) dc build rmail migrate ;; esac
 # The tag the compose files select now (differs from IMAGE when RMAIL_VERSION changed).
 CONFIGURED=$(dc config 2>/dev/null | awk '/^  rmail:$/ { s = 1; next } s && /^  [^ ]/ { exit } s && /^    image: / { print $2; exit }')

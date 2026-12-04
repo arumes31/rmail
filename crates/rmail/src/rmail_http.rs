@@ -66,7 +66,7 @@ pub struct HttpSettings {
 impl Default for HttpSettings {
     fn default() -> Self {
         Self {
-            version: format!("rmail {}", env!("CARGO_PKG_VERSION")),
+            version: format!("rmail {}", crate::VERSION),
             hostname: "localhost".into(),
             monitoring: MonitoringConfig::disabled(),
             storage_path: PathBuf::from("/data"),
