@@ -59,12 +59,14 @@ pub struct HttpSettings {
     pub dav_enabled: bool,
     pub activesync_enabled: bool,
     pub started_at: Instant,
+    /// Degraded reasons for `/readyz` and the monitoring report.
+    pub health: crate::ops_health::Health,
 }
 
 impl Default for HttpSettings {
     fn default() -> Self {
         Self {
-            version: format!("rmail {}", env!("CARGO_PKG_VERSION")),
+            version: format!("rmail {}", crate::VERSION),
             hostname: "localhost".into(),
             monitoring: MonitoringConfig::disabled(),
             storage_path: PathBuf::from("/data"),
@@ -85,6 +87,7 @@ impl Default for HttpSettings {
             dav_enabled: false,
             activesync_enabled: false,
             started_at: Instant::now(),
+            health: Default::default(),
         }
     }
 }
@@ -155,12 +158,20 @@ async fn liveness() -> Response {
     )
 }
 
+/// Degraded still answers 200 (the container stays healthy); the body names
+/// the reasons as fixed codes.
 async fn readiness(State(state): State<AppState>) -> Response {
     match runtime_schema_version(&state.pool).await {
         Ok(version) if version == crate::migration::RUNTIME_SCHEMA_CONTRACT_VERSION => {
+            let reasons = state.settings.health.reasons_async().await;
             json_response(
                 StatusCode::OK,
-                json!({"database": "ready", "production_ready": false}),
+                json!({
+                    "database": "ready",
+                    "production_ready": false,
+                    "status": if reasons.is_empty() { "ok" } else { "degraded" },
+                    "degraded_reasons": reasons,
+                }),
             )
         }
         // SQL/driver errors may include connection details. Never return them.
@@ -546,11 +557,16 @@ async fn collect_report(state: &AppState) -> Value {
     let inventory = inventory_report(&state.pool).await;
     let instance_id = instance_id(&state.settings.storage_path);
     let version = state.settings.version.clone();
+    // Separate from `status` (which stays ok/warning/critical for existing
+    // consumers): serving, but an operator must act.
+    let reasons = state.settings.health.reasons_async().await;
 
     json!({
         "schema": 1,
         "timestamp": rfc3339(SystemTime::now()),
         "status": overall_status,
+        "degraded": !reasons.is_empty(),
+        "degraded_reasons": reasons,
         "instance": {
             "id": instance_id,
             "version": version,
@@ -750,6 +766,15 @@ fn prometheus(report: &Value) -> String {
         "rmail_health_status",
         "Overall status as a number: 0 = ok, 1 = warning, 2 = critical.",
         Some(health_status as f64),
+    );
+    gauge(
+        &mut out,
+        "rmail_degraded",
+        "Whether rmail serves but needs an operator (expired certificate, sidecar down, backup overdue).",
+        report
+            .get("degraded")
+            .and_then(Value::as_bool)
+            .map(f64::from),
     );
     gauge(
         &mut out,

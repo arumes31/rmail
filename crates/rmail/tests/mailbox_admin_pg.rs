@@ -46,8 +46,9 @@ async fn call_as(
     (status, json)
 }
 
-/// One domain admin of `own.test` (the lookup the session store signs in with).
-struct DomainAdmin(String);
+/// One admin account with this password hash and role (a domain admin is of
+/// `own.test`): the lookup the session store signs in with.
+struct DomainAdmin(String, rmail::admin_session::Role);
 
 impl rmail::admin_session::AdminUserLookup for DomainAdmin {
     fn lookup(&self, _username: &str) -> rmail::admin_session::LookupFuture<'_> {
@@ -55,7 +56,7 @@ impl rmail::admin_session::AdminUserLookup for DomainAdmin {
             id: 77,
             password_hash: self.0.clone(),
             disabled: false,
-            role: rmail::admin_session::Role::Domain,
+            role: self.1,
             domains: vec!["own.test".into()],
         };
         Box::pin(async move { Ok(Some(record)) })
@@ -88,8 +89,12 @@ async fn domain_admin_contract(
     assert_eq!(status, StatusCode::CREATED);
 
     let sessions = Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
-    let password = b"domain admin password";
-    let lookup = DomainAdmin(rmail::admin_users::hash_password(password).unwrap());
+    let password = rmail::util::random_hex(16).unwrap();
+    let password = password.as_bytes();
+    let lookup = DomainAdmin(
+        rmail::admin_users::hash_password(password).unwrap(),
+        Role::Domain,
+    );
     let (token, role, _) = sessions
         .login_with_code(
             &lookup,
@@ -894,6 +899,109 @@ async fn extras_contract(
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    use rmail::admin_session::{Role, SessionAuthorizer, SessionLimits, SessionStore};
+    // Sign in as Bob: a full admin session (fresh step-up) gets a one-time
+    // code, the webmail trades it for a session that can send, the audit log
+    // has the start and the end.
+    let sessions = Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
+    let password = rmail::util::random_hex(16).unwrap();
+    let password = password.as_bytes();
+    let (ops, _, _) = sessions
+        .login_with_code(
+            &DomainAdmin(
+                rmail::admin_users::hash_password(password).unwrap(),
+                Role::Admin,
+            ),
+            "ops",
+            password,
+            None,
+            rmail::failure_throttle::now_ms(),
+            None,
+        )
+        .await
+        .unwrap();
+    let gate: Arc<dyn rmail::admin_auth::AdminAuthorizer + Send + Sync> =
+        Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin));
+    let impersonating = Arc::new(
+        MailboxAdminState::new(app.clone(), gate, mail_root.to_path_buf(), Vec::new())
+            .with_sessions(users.clone())
+            .with_admin_sessions(sessions),
+    )
+    .router();
+    let (status, code) = call_as(
+        &impersonating,
+        &ops,
+        "POST",
+        "/api/v1/admin/mailboxes/bob@native.test/impersonate",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{code}");
+    let exchange = |code: String| {
+        let router = users.clone().router();
+        async move {
+            let request = Request::post("/api/v1/user/session/impersonate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "code": code }).to_string()))
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    let code = code["code"].as_str().unwrap().to_owned();
+    let (status, session) = exchange(code.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert_eq!(session["address"], "bob@native.test");
+    assert_eq!(session["impersonated_by"], "ops");
+    assert_eq!(
+        exchange(code).await.0,
+        StatusCode::UNAUTHORIZED,
+        "single use"
+    );
+    let bob = session["token"].as_str().unwrap().to_owned();
+    // It has a grant: sending gets past the session check to the (here
+    // unconfigured) submission, unlike a grantless session's 401.
+    let (status, _) = user_call(
+        &webmail,
+        &bob,
+        "POST",
+        "/api/v1/user/mail/send",
+        None,
+        Some(r#"{"to":["ann@native.test"],"subject":"hi","text":"x"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (_, prefs) = user_call(&webmail, &bob, "GET", "/api/v1/user/mail/prefs", None, None).await;
+    assert_eq!(prefs["impersonated_by"], "ops");
+    let ended = Request::delete("/api/v1/user/session")
+        .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        users
+            .clone()
+            .router()
+            .oneshot(ended)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let started: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT detail FROM rmail.admin_audit_search(NULL, 'mailbox.impersonate', NULL, NULL, 'bob@native.test', NULL, 10)",
+    )
+    .fetch_all(app)
+    .await
+    .unwrap();
+    assert!(started.iter().any(|d| d["admin"] == "ops"), "{started:?}");
+
     sqlx::query("UPDATE rmail.identity_webauthn SET session_password='again' WHERE box_address='ann@native.test'")
         .execute(&mut *owner)
         .await

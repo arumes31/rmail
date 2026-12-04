@@ -679,6 +679,17 @@ impl SmtpAuthenticator {
         }))
     }
 
+    /// A grant for an admin's "sign in as this user" (crate::mailbox_admin):
+    /// the same credential binding as [`Self::grant_for_passkey`], so a
+    /// password change or disabling the mailbox ends the session. Call only
+    /// for a full admin session that passed step-up; the caller audits it.
+    pub(crate) async fn grant_for_impersonation(
+        &self,
+        address: &str,
+    ) -> Result<Option<SmtpAuthGrant>, SmtpAuthError> {
+        self.grant_for_passkey(address).await
+    }
+
     /// Read current account policy metadata only while this issuer's exact
     /// credential grant is valid in the same fresh statement snapshot. Policy
     /// changes need not invalidate AUTH; subsequent calls observe their new

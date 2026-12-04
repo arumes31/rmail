@@ -17,6 +17,8 @@ pub use cms::{cms_sign, cms_sign_der, cms_signed_content};
 pub struct LoadedTls {
     pub server_config: Arc<rustls::ServerConfig>,
     pub fingerprint: [u8; 32],
+    /// The leaf certificate's expiry, for health of the served certificate.
+    pub not_after: std::time::SystemTime,
 }
 
 /// Owned, immutable, validated PEM bytes. Intentionally does not implement Debug.
@@ -28,6 +30,8 @@ pub struct LoadedTls {
 pub struct ValidatedPem {
     snapshot: Snapshot,
     loaded: LoadedTls,
+    /// Only ever true from [`load_allow_expired`].
+    outside_validity: bool,
 }
 
 impl ValidatedPem {
@@ -50,7 +54,26 @@ impl ValidatedPem {
 
 /// Read the complete file set twice and retain the exact bytes that passed validation.
 pub fn load_pem(files: &TlsFiles) -> Result<ValidatedPem, TlsError> {
-    validate_snapshot(stable_snapshot(|| read_snapshot(files))?, &files.policy)
+    validate_snapshot(
+        stable_snapshot(|| read_snapshot(files))?,
+        &files.policy,
+        true,
+    )
+}
+
+/// Like [`load`], but a certificate outside its validity period (expired or
+/// not yet valid) is accepted; the flag says so. Every other check stays:
+/// unreadable files, PEM and certificate parsing, the chain and the key match.
+/// Startup uses it so an expired certificate degrades service instead of
+/// stopping it; reloads stay strict so they never replace a valid certificate.
+pub fn load_allow_expired(files: &TlsFiles) -> Result<(LoadedTls, bool), TlsError> {
+    let material = validate_snapshot(
+        stable_snapshot(|| read_snapshot(files))?,
+        &files.policy,
+        false,
+    )?;
+    let outside = material.outside_validity;
+    Ok((material.into_loaded(), outside))
 }
 
 /// Validate owned bytes without reading or writing any files.
@@ -71,7 +94,7 @@ pub fn validate_pem_with_policy(
     chain: Option<Vec<u8>>,
     policy: &TlsPolicy,
 ) -> Result<ValidatedPem, TlsError> {
-    validate_snapshot(Snapshot { cert, key, chain }, policy)
+    validate_snapshot(Snapshot { cert, key, chain }, policy, true)
 }
 
 /// Read NPM's three-file source set without modifying it.
@@ -223,7 +246,11 @@ pub fn load(files: &TlsFiles) -> Result<LoadedTls, TlsError> {
     Ok(load_pem(files)?.into_loaded())
 }
 
-fn validate_snapshot(snapshot: Snapshot, policy: &TlsPolicy) -> Result<ValidatedPem, TlsError> {
+fn validate_snapshot(
+    snapshot: Snapshot,
+    policy: &TlsPolicy,
+    enforce_validity: bool,
+) -> Result<ValidatedPem, TlsError> {
     if [
         Some(&snapshot.cert),
         Some(&snapshot.key),
@@ -250,7 +277,11 @@ fn validate_snapshot(snapshot: Snapshot, policy: &TlsPolicy) -> Result<Validated
             }
         }
     }
-    validate_chain(&certificates, ASN1Time::now())?;
+    let outside_validity = validate_chain(&certificates, ASN1Time::now(), enforce_validity)?;
+    // validate_chain parsed every certificate, so the leaf parses here too.
+    let not_after = X509Certificate::from_der(certificates[0].as_ref())
+        .map_err(|_| TlsError::InvalidCertificate)
+        .and_then(|(_, leaf)| leaf_not_after(&leaf))?;
     let key = private_key(&snapshot.key)?;
     let provider = provider_for(policy)?;
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
@@ -262,8 +293,13 @@ fn validate_snapshot(snapshot: Snapshot, policy: &TlsPolicy) -> Result<Validated
     let loaded = LoadedTls {
         server_config: Arc::new(config),
         fingerprint: snapshot.fingerprint(),
+        not_after,
     };
-    Ok(ValidatedPem { snapshot, loaded })
+    Ok(ValidatedPem {
+        snapshot,
+        loaded,
+        outside_validity,
+    })
 }
 
 const TLS12_AND_TLS13: &[&rustls::SupportedProtocolVersion] =
@@ -480,10 +516,17 @@ fn private_key(bytes: &[u8]) -> Result<PrivateKeyDer<'static>, TlsError> {
     key.ok_or(TlsError::MissingPrivateKey)
 }
 
-fn validate_chain(certificates: &[CertificateDer<'_>], now: ASN1Time) -> Result<(), TlsError> {
+/// Check the chain; with `enforce_validity` false a certificate outside its
+/// validity period is reported (`Ok(true)`) instead of rejected.
+fn validate_chain(
+    certificates: &[CertificateDer<'_>],
+    now: ASN1Time,
+    enforce_validity: bool,
+) -> Result<bool, TlsError> {
     if certificates.len() > MAX_CERTIFICATES {
         return Err(TlsError::InvalidChain);
     }
+    let mut outside_validity = false;
     let parsed = certificates
         .iter()
         .map(|der| {
@@ -495,7 +538,10 @@ fn validate_chain(certificates: &[CertificateDer<'_>], now: ASN1Time) -> Result<
                 return Err(TlsError::InvalidCertificate);
             }
             if !certificate.validity().is_valid_at(now) {
-                return Err(TlsError::InvalidValidity);
+                if enforce_validity {
+                    return Err(TlsError::InvalidValidity);
+                }
+                outside_validity = true;
             }
             if certificate
                 .extended_key_usage()
@@ -546,7 +592,7 @@ fn validate_chain(certificates: &[CertificateDer<'_>], now: ASN1Time) -> Result<
         last.verify_signature(None)
             .map_err(|_| TlsError::InvalidChain)?;
     }
-    Ok(())
+    Ok(outside_validity)
 }
 
 #[cfg(test)]
@@ -635,7 +681,8 @@ mod tests {
             assert_eq!(
                 validate_chain(
                     &[certificate.der().clone()],
-                    ASN1Time::from_timestamp(timestamp).unwrap()
+                    ASN1Time::from_timestamp(timestamp).unwrap(),
+                    true
                 )
                 .is_ok(),
                 valid

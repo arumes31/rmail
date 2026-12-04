@@ -35,8 +35,9 @@ and runs as an unprivileged user on a read-only root file system.
 - **Admin center**: domains, mailboxes, aliases, shared mailboxes, quotas,
   DKIM keys, a DNS check, the queue, quarantine, message trace and an audit
   log, with roles, TOTP and passkeys for admins.
-- **Built to run unattended**: TLS reload without restarts, ACME, file and
-  database backups, health checks, and staged updates that roll back on
+- **Built to run unattended**: TLS reload without restarts, ACME, incremental
+  verified file backups (restore a mailbox or a message from the admin
+  center), database backups, health checks, and staged updates that roll back on
   failure.
 
 The full list, protocol by protocol, is in [doc/features.md](doc/features.md).
@@ -107,7 +108,9 @@ new image, migrates, and rolls back if rmail does not come up healthy.
 
 - [Operations guide](doc/operations.md): production settings, reverse proxy,
   MTA-STS, backups and monitoring, migrations, updates, admin accounts,
-  passkeys, import from an existing server, CLI commands.
+  passkeys, import from an existing server, CLI commands, and a
+  [troubleshooting runbook](doc/operations.md#troubleshooting) (expired
+  certificate, disk full, queue growing, blocklisting, restore and more).
 - [Features](doc/features.md): everything rmail does, protocol by protocol.
 - [Development](doc/development.md): architecture, technology stack, project
   layout, tests and CI.

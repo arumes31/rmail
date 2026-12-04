@@ -36,6 +36,8 @@ export const COLLAPSED_KEY = "rmail.web.collapsed";
 export const state = {
   token: null,
   address: "",
+  // The admin of an admin "sign in as" session (red banner), else null.
+  impersonatedBy: null,
   // A shared mailbox on screen (read-only), or null for the own one.
   shared: null,
   // Bumped on every mailbox switch; answers to older mail calls are dropped.
@@ -63,9 +65,11 @@ export const state = {
   threads: localSetting("rmail.web.threads") === "1",
   allFolders: false,
   canned: [],
-  // From the preferences: label name -> colour, folder -> { color, icon }.
+  // From the preferences: label name -> colour, folder -> { color, icon, favorite, order, count }.
   labelColors: {},
   folderStyles: {},
+  // Folder -> { archive, archive_days, retention, retention_days }, applied by the server.
+  folderPolicies: {},
 };
 
 // Per-browser conveniences; the page works without storage.

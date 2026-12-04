@@ -3,6 +3,10 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY web ./web
+# Version shown by --version, /version and the admin center: 0.1.<commits>+<sha>
+# from scripts/version.sh (CI passes it); empty builds report <crate>-dev.
+ARG RMAIL_VERSION=
+ENV RMAIL_VERSION=$RMAIL_VERSION
 RUN cargo build --locked --release -p rmail -p rmail-import
 
 # Licence notices of the linked Rust crates (cargo-about), kept out of the build
@@ -31,6 +35,8 @@ RUN apt-get update \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /data --shell /usr/sbin/nologin rmail
 USER 10001:10001
 WORKDIR /data
+ARG RMAIL_VERSION=
+LABEL org.opencontainers.image.version="$RMAIL_VERSION"
 ENTRYPOINT ["/usr/local/bin/rmail-import"]
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime-base
@@ -59,3 +65,5 @@ ENTRYPOINT ["/usr/local/bin/rmail"]
 CMD ["serve"]
 
 FROM runtime-base AS runtime
+ARG RMAIL_VERSION=
+LABEL org.opencontainers.image.version="$RMAIL_VERSION"

@@ -191,10 +191,7 @@ impl PolicySource for HttpsPolicySource {
         Box::pin(async move {
             let request = Request::builder()
                 .uri(format!("https://mta-sts.{domain}/.well-known/mta-sts.txt"))
-                .header(
-                    header::USER_AGENT,
-                    concat!("rmail/", env!("CARGO_PKG_VERSION")),
-                )
+                .header(header::USER_AGENT, format!("rmail/{}", crate::VERSION))
                 .body(BodyWrapper::<Bytes>::default())
                 .ok()?;
             let response = tokio::time::timeout(FETCH_TIMEOUT, self.client.request(request))

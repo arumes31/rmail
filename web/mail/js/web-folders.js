@@ -9,15 +9,44 @@ export function folderLabel(name) {
   return name.split(".").map((part, i) => (i === 0 ? i18n.folderName(part) : part)).join(" / ");
 }
 
-// Children directly under their parent, parents in the server's order.
+// Children directly under their parent. Siblings in their chosen order (Move up/down),
+// else top-level folders in the server's order and subfolders by name.
 function folderTree(folders) {
   const rank = new Map();
   folders.forEach((folder, i) => {
     const top = folder.name.split(".")[0].toLowerCase();
     if (!rank.has(top)) rank.set(top, i);
   });
-  const key = (folder) => rank.get(folder.name.split(".")[0].toLowerCase());
-  return folders.slice().sort((a, b) => key(a) - key(b) || a.name.localeCompare(b.name));
+  const order = (path) => state.folderStyles[path]?.order || Infinity;
+  return folders.slice().sort((a, b) => {
+    const pa = a.name.split(".");
+    const pb = b.name.split(".");
+    for (let i = 0; i < Math.min(pa.length, pb.length); i++) {
+      if (i === 0 ? pa[0].toLowerCase() === pb[0].toLowerCase() : pa[i] === pb[i]) continue;
+      const byDefault = i === 0 ? rank.get(pa[0].toLowerCase()) - rank.get(pb[0].toLowerCase()) : pa[i].localeCompare(pb[i]);
+      // Infinity - Infinity is NaN: neither has an order, so the default decides.
+      return order(pa.slice(0, i + 1).join(".")) - order(pb.slice(0, i + 1).join(".")) || byDefault;
+    }
+    return pa.length - pb.length;
+  });
+}
+
+// Standard folders always show; others when subscribed (shared with IMAP apps) or
+// holding unread mail, so folders that Sieve fileinto created are not missed.
+function folderShown(folder) {
+  return state.allFolders || folder.subscribed || folder.unread > 0 || folder.name === state.folder || FOLDER_ICONS[folder.name.toLowerCase()];
+}
+
+// The listed folders sharing `name`'s parent, in list order.
+export function folderSiblings(name) {
+  const parent = (n) => n.slice(0, Math.max(0, n.lastIndexOf(".")));
+  return folderTree(state.folders).filter((f) => parent(f.name) === parent(name) && folderShown(f));
+}
+
+// The number on a folder: unread mail, or all mail when the folder's count says "total".
+function folderCount(folder, children = []) {
+  const key = state.folderStyles[folder.name]?.count === "total" ? "total" : "unread";
+  return children.reduce((sum, f) => sum + f[key], folder[key]);
 }
 
 // A folder's icon: its chosen style, else the standard one.
@@ -56,19 +85,39 @@ export function renderFolders() {
     else collapsed.add(name);
     localSetting(COLLAPSED_KEY, JSON.stringify([...collapsed]));
     renderFolders();
-    nav.querySelector(`.web-nav__item[data-folder="${CSS.escape(name)}"]`)?.focus();
+    nav.querySelector(`.web-nav__item[data-folder="${CSS.escape(name)}"]:not([data-favorite])`)?.focus();
   };
-  // Standard folders always show; others when subscribed (shared with IMAP apps) or
-  // holding unread mail, so folders that Sieve fileinto created are not missed.
-  const shown = (folder) =>
-    state.allFolders ||
-    folder.subscribed ||
-    folder.unread > 0 ||
-    folder.name === state.folder ||
-    FOLDER_ICONS[folder.name.toLowerCase()];
+  const shown = folderShown;
   const hidden = data.folders.filter((folder) => !shown(folder)).length;
   // Inside a collapsed parent that is itself listed: hidden.
   const folded = (folder) => data.folders.some((p) => collapsed.has(p.name) && shown(p) && under(p.name, folder.name));
+  // Favorites: a flat copy at the top; the folder also stays in its place below.
+  const favorites = folderTree(data.folders).filter((folder) => state.folderStyles[folder.name]?.favorite);
+  if (favorites.length) {
+    const group = node("div", "web-nav__group");
+    const head = node("div", "web-nav__grouphead");
+    head.appendChild(node("span", "", t("Favorites")));
+    group.appendChild(head);
+    for (const folder of favorites) {
+      const item = node("button", "web-nav__item");
+      item.type = "button";
+      item.dataset.folder = folder.name;
+      item.dataset.favorite = "1";
+      if (folder.name === state.folder) item.classList.add("is-selected");
+      if (folder.unread > 0) item.classList.add("is-unread");
+      item.appendChild(folderIcon(folder.name));
+      item.appendChild(node("span", "web-nav__name", folderLabel(folder.name)));
+      const count = folderCount(folder);
+      if (count > 0) item.appendChild(node("span", "web-nav__count", String(count)));
+      item.addEventListener("click", () => openFolder(folder.name));
+      item.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        folderMenu(null, folder.name, { x: event.clientX, y: event.clientY });
+      });
+      group.appendChild(item);
+    }
+    nav.appendChild(group);
+  }
   for (const folder of folderTree(data.folders)) {
     if (!shown(folder) || folded(folder)) continue;
     const item = node("button", "web-nav__item");
@@ -103,7 +152,8 @@ export function renderFolders() {
     }
     item.appendChild(folderIcon(folder.name));
     item.appendChild(node("span", "web-nav__name", depth ? folder.name.split(".").pop() : folderLabel(folder.name)));
-    if (unread > 0) item.appendChild(node("span", "web-nav__count", String(unread)));
+    const count = folderCount(folder, closed ? children : []);
+    if (count > 0) item.appendChild(node("span", "web-nav__count", String(count)));
     if (!folder.subscribed) item.classList.add("is-unsubscribed");
     item.addEventListener("click", () => openFolder(folder.name));
     item.addEventListener("contextmenu", (event) => {

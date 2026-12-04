@@ -281,10 +281,15 @@ pub(super) async fn rename_folder(
     headers: HeaderMap,
     Json(request): Json<FolderRequest>,
 ) -> Response {
-    folder_change(state, headers, move |m| {
+    let (from, to) = (request.from.clone(), request.to.clone());
+    let response = folder_change(state.clone(), headers.clone(), move |m| {
         m.rename_mailbox(&request.from, &request.to)
     })
-    .await
+    .await;
+    if response.status().is_success() {
+        follow_policies(&state, &headers, &from, Some(&to)).await;
+    }
+    response
 }
 
 pub(super) async fn delete_folder(
@@ -292,7 +297,15 @@ pub(super) async fn delete_folder(
     headers: HeaderMap,
     Json(request): Json<FolderRequest>,
 ) -> Response {
-    folder_change(state, headers, move |m| m.delete_mailbox(&request.name)).await
+    let name = request.name.clone();
+    let response = folder_change(state.clone(), headers.clone(), move |m| {
+        m.delete_mailbox(&request.name)
+    })
+    .await;
+    if response.status().is_success() {
+        follow_policies(&state, &headers, &name, None).await;
+    }
+    response
 }
 
 pub(super) async fn subscribe_folder(
