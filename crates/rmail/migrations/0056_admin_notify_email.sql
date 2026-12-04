@@ -3,7 +3,7 @@
 -- enabled admin that has one, even with alerting turned off.
 ALTER TABLE rmail.admin_users ADD COLUMN notify_email text
     CHECK (notify_email IS NULL OR (octet_length(notify_email) BETWEEN 3 AND 254
-        AND notify_email COLLATE "C" ~ '^[!#-''*+./-9=?A-Z^-~]+@[A-Za-z0-9.-]+$'));
+        AND notify_email COLLATE "C" ~ '^[!#-''*+./-9=?A-Z^-~-]+@[A-Za-z0-9.-]+$'));
 
 CREATE FUNCTION rmail.admin_notify_addresses()
 RETURNS SETOF text

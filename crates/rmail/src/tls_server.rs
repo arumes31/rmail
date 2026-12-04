@@ -146,7 +146,11 @@ pub async fn serve_tls_source_published(
     source: TlsSource,
     reload_interval: Duration,
     initial: LoadedTls,
-    published: watch::Sender<Arc<rustls::ServerConfig>>,
+    // Also told the expiry of every activated certificate.
+    published: (
+        watch::Sender<Arc<rustls::ServerConfig>>,
+        crate::ops_health::Health,
+    ),
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), &'static str> {
     serve_tls_inner(
@@ -186,7 +190,11 @@ async fn serve_tls_inner(
     source: TlsSource,
     reload_interval: Duration,
     initial: Option<LoadedTls>,
-    published: Option<watch::Sender<Arc<rustls::ServerConfig>>>,
+    // With the health that reports the expiry of the certificate in service.
+    published: Option<(
+        watch::Sender<Arc<rustls::ServerConfig>>,
+        crate::ops_health::Health,
+    )>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), &'static str> {
     if reload_interval.is_zero() {
@@ -226,8 +234,9 @@ async fn serve_tls_inner(
         }
     };
     let mut fingerprint = initial.fingerprint;
-    if let Some(published) = &published {
+    if let Some((published, health)) = &published {
         published.send_replace(Arc::clone(&initial.server_config));
+        health.set_active_certificate(initial.not_after);
     }
     let tls = RustlsConfig::from_config(http_config(initial));
     let handle = Handle::new();
@@ -265,8 +274,9 @@ async fn serve_tls_inner(
                         reload_rejected = false;
                         if loaded.fingerprint != fingerprint {
                             fingerprint = loaded.fingerprint;
-                            if let Some(published) = &published {
+                            if let Some((published, health)) = &published {
                                 published.send_replace(Arc::clone(&loaded.server_config));
+                                health.set_active_certificate(loaded.not_after);
                             }
                             tls.reload_from_config(http_config(loaded));
                             eprintln!("TLS certificate configuration reloaded");

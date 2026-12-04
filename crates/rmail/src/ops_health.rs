@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Certificate notices start this many days before `notAfter`.
 pub const CERT_NOTICE_DAYS: i64 = 7;
@@ -49,18 +49,28 @@ impl Backup {
     }
 }
 
-#[derive(Default)]
 struct Inner {
     certificate_file: Option<PathBuf>,
     backup: Option<Backup>,
     /// Sidecars the alert loop found not answering on its last pass.
     sidecars_down: Mutex<Vec<&'static str>>,
+    /// Expiry of the certificate in service (set when a TLS configuration
+    /// is activated; a rejected reload keeps the previous one).
+    active_not_after: Mutex<Option<SystemTime>>,
+    /// A backup that never succeeded is overdue counted from here.
+    started: Instant,
 }
 
 /// Shared by the HTTP health routes and the alert loop (which probes the
 /// sidecars, so a hung scanner never slows `/readyz`).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Health(Arc<Inner>);
+
+impl Default for Health {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
 
 impl Health {
     pub fn new(certificate_file: Option<PathBuf>, backup: Option<Backup>) -> Self {
@@ -68,7 +78,18 @@ impl Health {
             certificate_file,
             backup,
             sidecars_down: Mutex::new(Vec::new()),
+            active_not_after: Mutex::new(None),
+            started: Instant::now(),
         }))
+    }
+
+    /// The TLS listener activated a certificate expiring at `not_after`.
+    pub fn set_active_certificate(&self, not_after: SystemTime) {
+        *self
+            .0
+            .active_not_after
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(not_after);
     }
 
     pub fn set_sidecars_down(&self, names: Vec<&'static str>) {
@@ -79,9 +100,18 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner()) = names;
     }
 
-    /// Seconds until the served certificate expires (negative: expired).
+    /// Seconds until the served certificate expires (negative: expired):
+    /// the activated one; the file only before the listener has started.
     pub fn certificate_seconds_left(&self) -> Option<i64> {
-        certificate_seconds_left(self.0.certificate_file.as_deref()?)
+        let active = *self
+            .0
+            .active_not_after
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match active {
+            Some(not_after) => Some(seconds_left(not_after)),
+            None => certificate_seconds_left(self.0.certificate_file.as_deref()?),
+        }
     }
 
     pub fn backup_configured(&self) -> bool {
@@ -92,7 +122,7 @@ impl Health {
         self.0
             .backup
             .as_ref()
-            .is_some_and(|b| backup_overdue(b.stamp_age(), b.interval))
+            .is_some_and(|b| backup_overdue(b.stamp_age(), self.0.started.elapsed(), b.interval))
     }
 
     /// The current reasons; blocking (reads the certificate, stats a file).
@@ -120,15 +150,22 @@ impl Health {
 }
 
 pub fn certificate_seconds_left(file: &Path) -> Option<i64> {
-    let not_after = rmail_tls::certificate_not_after(file).ok()?;
-    Some(match not_after.duration_since(SystemTime::now()) {
-        Ok(left) => left.as_secs() as i64,
-        Err(past) => -(past.duration().as_secs() as i64),
-    })
+    rmail_tls::certificate_not_after(file)
+        .ok()
+        .map(seconds_left)
 }
 
-pub fn backup_overdue(stamp_age: Option<Duration>, interval: Duration) -> bool {
-    stamp_age.is_some_and(|age| age > interval + BACKUP_GRACE)
+fn seconds_left(not_after: SystemTime) -> i64 {
+    match not_after.duration_since(SystemTime::now()) {
+        Ok(left) => left.as_secs() as i64,
+        Err(past) => -(past.duration().as_secs() as i64),
+    }
+}
+
+/// Overdue once the last good backup (or, without any, this process's
+/// start) is older than the interval plus the grace period.
+pub fn backup_overdue(stamp_age: Option<Duration>, uptime: Duration, interval: Duration) -> bool {
+    stamp_age.unwrap_or(uptime) > interval + BACKUP_GRACE
 }
 
 /// Degraded reason codes, in a fixed order.
@@ -154,13 +191,6 @@ pub fn reasons(
         reasons.push("backup_overdue");
     }
     reasons
-}
-
-/// Whether today's certificate notice is still owed: from
-/// [`CERT_NOTICE_DAYS`] before expiry (and every day after it), once per
-/// UTC day.
-pub fn cert_notice_due(seconds_left: i64, today: u64, last_day: Option<u64>) -> bool {
-    seconds_left <= CERT_NOTICE_DAYS * 86_400 && last_day != Some(today)
 }
 
 /// Who gets certificate notices and critical alerts: every admin's notice
@@ -203,19 +233,6 @@ pub async fn admin_notify_addresses(pool: &sqlx::PgPool) -> Result<Vec<String>, 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn certificate_notices_start_seven_days_ahead_once_a_day() {
-        let day = 86_400;
-        assert!(!cert_notice_due(8 * day, 100, None));
-        assert!(cert_notice_due(7 * day, 100, None));
-        assert!(cert_notice_due(3 * day, 100, Some(99)));
-        assert!(!cert_notice_due(3 * day, 100, Some(100)), "once per day");
-        assert!(
-            cert_notice_due(-5 * day, 101, Some(100)),
-            "daily while expired"
-        );
-    }
 
     #[test]
     fn recipients_fall_back_to_the_environment_then_postmaster() {
@@ -271,9 +288,16 @@ mod tests {
             ]
         );
         let hour = Duration::from_secs(3600);
-        assert!(!backup_overdue(None, 24 * hour), "no stamp yet");
-        assert!(!backup_overdue(Some(25 * hour), 24 * hour));
-        assert!(backup_overdue(Some(27 * hour), 24 * hour));
+        assert!(
+            !backup_overdue(None, hour, 24 * hour),
+            "no stamp yet, just started"
+        );
+        assert!(
+            backup_overdue(None, 27 * hour, 24 * hour),
+            "never succeeded"
+        );
+        assert!(!backup_overdue(Some(25 * hour), 27 * hour, 24 * hour));
+        assert!(backup_overdue(Some(27 * hour), hour, 24 * hour));
     }
 
     #[test]
@@ -298,5 +322,17 @@ mod tests {
         health.set_sidecars_down(vec!["rspamd"]);
         assert_eq!(health.reasons(), ["rspamd_down", "backup_overdue"]);
         assert!(Backup::from_lookup(|_| None).is_none());
+
+        // The certificate in service counts, not a file that was not activated.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fullchain.pem");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["x.test".into()]).unwrap();
+        params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(60);
+        std::fs::write(&file, params.self_signed(&key).unwrap().pem()).unwrap();
+        let health = Health::new(Some(file), None);
+        assert!(health.reasons().is_empty(), "before activation: the file");
+        health.set_active_certificate(SystemTime::now() - Duration::from_secs(3600));
+        assert_eq!(health.reasons(), ["certificate_expired"]);
     }
 }

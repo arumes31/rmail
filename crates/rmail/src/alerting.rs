@@ -167,15 +167,45 @@ pub enum Check {
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Alert {
     pub rule: String,
     pub state: &'static str,
     pub message: String,
 }
 
+/// A persisted [`Alert`]; its state is read back as one of the fixed names.
+#[derive(Deserialize)]
+struct StoredAlert {
+    rule: String,
+    state: String,
+    message: String,
+}
+
+// By hand: a derive would demand `'de: 'static` for the `&'static str`.
+impl<'de> Deserialize<'de> for Alert {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        StoredAlert::deserialize(from).map(Self::from)
+    }
+}
+
+impl From<StoredAlert> for Alert {
+    fn from(stored: StoredAlert) -> Self {
+        let state = match stored.state.as_str() {
+            "firing" => "firing",
+            "resolved" => "resolved",
+            _ => "test",
+        };
+        Self {
+            rule: stored.rule,
+            state,
+            message: stored.message,
+        }
+    }
+}
+
 /// A notice one destination has not accepted yet.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Owed {
     alert: Alert,
     failures: u32,
@@ -194,8 +224,8 @@ struct RuleState {
     /// Destinations that accepted the current start notice; only they get
     /// the clear notice.
     accepted: BTreeSet<String>,
-    /// Notices still to deliver, per destination.
-    #[serde(skip)]
+    /// Notices still to deliver, per destination (persisted, so a restart
+    /// retries them without resending to destinations that accepted).
     owed: BTreeMap<String, Owed>,
 }
 
@@ -203,13 +233,53 @@ struct RuleState {
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Persisted {
-    /// UTC day (Unix days) of the last certificate notice; `None` while the
-    /// certificate is fine.
-    cert_notice_day: Option<u64>,
+    /// The current certificate notice; `None` while the certificate is fine.
+    cert_notice: Option<CertNotice>,
     critical: BTreeMap<String, RuleState>,
 }
 
+/// One certificate notice (a day's expiry notice, or the renewed notice) and
+/// the recipients that accepted it; the others are retried.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CertNotice {
+    /// `firing` or `resolved`.
+    state: String,
+    /// UTC day (Unix days) of the expiry notice; the renewed notice keeps
+    /// the day it started.
+    day: u64,
+    sent: BTreeSet<String>,
+}
+
 const STATE_FILE: &str = "alert-state.json";
+
+/// The certificate notice owed now (with the recipients that already
+/// accepted it), or `None` when none is: an expiry notice each UTC day from
+/// [`crate::ops_health::CERT_NOTICE_DAYS`] before expiry (also while
+/// expired), then one renewed notice once the certificate in service is fine.
+fn cert_notice_plan(
+    current: Option<&CertNotice>,
+    seconds_left: i64,
+    today: u64,
+) -> Option<CertNotice> {
+    let (state, day) = if seconds_left <= crate::ops_health::CERT_NOTICE_DAYS * 86_400 {
+        ("firing", today)
+    } else {
+        match current {
+            Some(notice) if notice.state == "firing" => ("resolved", today),
+            Some(notice) => ("resolved", notice.day),
+            None => return None,
+        }
+    };
+    let sent = current
+        .filter(|notice| notice.state == state && notice.day == day)
+        .map(|notice| notice.sent.clone())
+        .unwrap_or_default();
+    Some(CertNotice {
+        state: state.to_owned(),
+        day,
+        sent,
+    })
+}
 
 /// Retry delay after `failures` failed attempts: 2, 4, 8 ... minutes, at most an hour.
 fn backoff(failures: u32) -> u64 {
@@ -501,15 +571,19 @@ impl AlertState {
         let changed = || self.generation.load(Ordering::SeqCst) != generation;
         let settings = self.current();
         let sidecars = self.probe_sidecars().await;
-        self.sources.health.set_sidecars_down(match &sidecars {
-            Some(Ok(status)) => ["rspamd", "clamav"]
-                .into_iter()
-                .filter(|name| {
-                    status[name]["configured"] == true && status[name]["reachable"] == false
-                })
-                .collect(),
-            _ => Vec::new(),
-        });
+        match &sidecars {
+            Some(Ok(status)) => self.sources.health.set_sidecars_down(
+                ["rspamd", "clamav"]
+                    .into_iter()
+                    .filter(|name| {
+                        status[name]["configured"] == true && status[name]["reachable"] == false
+                    })
+                    .collect(),
+            ),
+            // A probe that timed out tells nothing: keep the last result.
+            Some(Err(())) => {}
+            None => self.sources.health.set_sidecars_down(Vec::new()),
+        }
         self.operator_notices(&settings).await;
         if !settings.enabled {
             self.rules.lock().unwrap_or_else(|p| p.into_inner()).clear();
@@ -577,7 +651,8 @@ impl AlertState {
         let data_root = self.sources.data_root.clone();
         let (certificate_left, backup, disk) = tokio::task::spawn_blocking(move || {
             let backup = health.backup_configured().then(|| health.backup_overdue());
-            let disk = data_root.and_then(|root| {
+            // Outer: configured; inner `None`: could not be read (unknown).
+            let disk = data_root.map(|root| {
                 let minimum = std::env::var("MIN_FREE_BYTES")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
@@ -614,7 +689,7 @@ impl AlertState {
         checks.extend(breach_if(
             "disk_critical",
             disk.is_some(),
-            disk.map(|critical| {
+            disk.flatten().map(|critical| {
                 (
                     critical,
                     "the data volume has less free space than MIN_FREE_BYTES".to_owned(),
@@ -647,6 +722,7 @@ impl AlertState {
 
     /// From [`crate::ops_health::CERT_NOTICE_DAYS`] before expiry one mail a
     /// UTC day to every recipient; one more once a renewed certificate is in.
+    /// Each recipient is tracked: only those that did not accept are retried.
     async fn certificate_notice(
         &self,
         settings: &Settings,
@@ -654,24 +730,30 @@ impl AlertState {
         seconds_left: i64,
         now: u64,
     ) {
-        let today = now / 86_400;
-        let last = self
+        let current = self
             .notices
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .cert_notice_day;
-        let alert = if crate::ops_health::cert_notice_due(seconds_left, today, last) {
+            .cert_notice
+            .clone();
+        let Some(mut notice) = cert_notice_plan(current.as_ref(), seconds_left, now / 86_400)
+        else {
+            self.notices
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cert_notice = None;
+            return;
+        };
+        let alert = if notice.state == "firing" {
             let days = seconds_left.div_euclid(86_400);
             let message = if seconds_left < 0 {
                 format!(
-                    "the TLS certificate EXPIRED {} day(s) ago; clients refuse or warn. Renew it \
-                     (rmail picks up new files without a restart); see doc/operations.md#expired-certificate",
+                    "the TLS certificate EXPIRED {} day(s) ago; clients refuse or warn. Renew it                      (rmail picks up new files without a restart); see doc/operations.md#expired-certificate",
                     -days
                 )
             } else {
                 format!(
-                    "the TLS certificate expires in {days} day(s). Renew it before then; see \
-                     doc/operations.md#expired-certificate"
+                    "the TLS certificate expires in {days} day(s). Renew it before then; see                      doc/operations.md#expired-certificate"
                 )
             };
             Alert {
@@ -679,17 +761,20 @@ impl AlertState {
                 state: "firing",
                 message,
             }
-        } else if last.is_some() && seconds_left > crate::ops_health::CERT_NOTICE_DAYS * 86_400 {
+        } else {
             Alert {
                 rule: "certificate".into(),
                 state: "resolved",
                 message: "a renewed TLS certificate is in place".into(),
             }
-        } else {
-            return;
         };
-        let mut accepted = false;
-        for address in recipients {
+        let mut failed = false;
+        let pending: Vec<String> = recipients
+            .iter()
+            .filter(|a| !notice.sent.contains(*a))
+            .cloned()
+            .collect();
+        for address in &pending {
             match self
                 .send(
                     settings,
@@ -698,17 +783,23 @@ impl AlertState {
                 )
                 .await
             {
-                Ok(()) => accepted = true,
-                Err(error) => eprintln!("certificate notice to {address} failed: {error}"),
+                Ok(()) => {
+                    notice.sent.insert(address.clone());
+                }
+                Err(error) => {
+                    failed = true;
+                    eprintln!("certificate notice to {address} failed: {error}");
+                }
             }
         }
-        // Not queued anywhere: try again next minute (nothing went out to repeat).
-        self.notice_failed.store(!accepted, Ordering::SeqCst);
-        if accepted {
+        self.notice_failed.store(failed, Ordering::SeqCst);
+        let done = notice.state == "resolved" && recipients.iter().all(|a| notice.sent.contains(a));
+        // Nothing accepted yet: keep the previous state so the plan repeats.
+        if done || !notice.sent.is_empty() {
             self.notices
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .cert_notice_day = (alert.state == "firing").then_some(today);
+                .cert_notice = (!done).then_some(notice);
         }
     }
 
@@ -1648,6 +1739,39 @@ mod tests {
     }
 
     #[test]
+    fn certificate_notice_plan_is_daily_per_recipient_then_renewed_once() {
+        let day = 86_400;
+        assert_eq!(cert_notice_plan(None, 8 * day, 100), None);
+        let first = cert_notice_plan(None, 7 * day, 100).unwrap();
+        assert_eq!((first.state.as_str(), first.day), ("firing", 100));
+        let mut sent = first.clone();
+        sent.sent.insert("a@x.test".into());
+        // Same day: the accepted recipient stays accepted (only others retried).
+        assert_eq!(
+            cert_notice_plan(Some(&sent), 3 * day, 100)
+                .unwrap()
+                .sent
+                .len(),
+            1
+        );
+        // Next day (also while expired): everyone again.
+        let next = cert_notice_plan(Some(&sent), -5 * day, 101).unwrap();
+        assert!(next.sent.is_empty() && next.day == 101);
+        // Renewed: a resolved notice, kept per recipient until all have it.
+        let renewed = cert_notice_plan(Some(&sent), 60 * day, 102).unwrap();
+        assert_eq!(
+            (renewed.state.as_str(), renewed.sent.len()),
+            ("resolved", 0)
+        );
+        let mut partly = renewed.clone();
+        partly.sent.insert("a@x.test".into());
+        assert_eq!(
+            cert_notice_plan(Some(&partly), 60 * day, 103).unwrap(),
+            partly
+        );
+    }
+
+    #[test]
     fn critical_rule_state_survives_a_round_trip() {
         let mut critical = BTreeMap::new();
         let to = ["mail a@x.test".to_owned()];
@@ -1655,15 +1779,33 @@ mod tests {
         step(&mut critical, &breach, &to, 1_000, 600);
         let alerts = due(&mut critical, &to, 1_000).remove(&to[0]).unwrap();
         settle(&mut critical, &to[0], &alerts, true, 1_000);
+        // One destination still owes the start notice (it failed once).
+        let pending = "mail b@x.test".to_owned();
+        critical.get_mut("disk_critical").unwrap().owed.insert(
+            pending.clone(),
+            Owed {
+                alert: alerts[0].clone(),
+                failures: 1,
+                next_at: 1_000,
+            },
+        );
         let persisted = Persisted {
-            cert_notice_day: Some(7),
+            cert_notice: None,
             critical,
         };
         let mut back: Persisted =
             serde_json::from_slice(&serde_json::to_vec(&persisted).unwrap()).unwrap();
-        // Still breached after the restart: no second start notice.
-        step(&mut back.critical, &breach, &to, 1_060, 600);
-        assert!(due(&mut back.critical, &to, 1_060).is_empty());
+        assert_eq!(
+            back.critical["disk_critical"].owed[&pending].alert.state,
+            "firing"
+        );
+        // Still breached after the restart: no second start notice to the
+        // destination that accepted; the pending one is retried.
+        let both = [to[0].clone(), pending.clone()];
+        step(&mut back.critical, &breach, &both, 1_060, 600);
+        let retry = due(&mut back.critical, &both, 1_060);
+        assert_eq!(retry.keys().collect::<Vec<_>>(), [&pending]);
+        back.critical.get_mut("disk_critical").unwrap().owed.clear();
         // The clear goes to the destination that accepted the start.
         let clear = checks(&[("disk_critical", Check::Clear)]);
         step(&mut back.critical, &clear, &to, 1_120, 600);

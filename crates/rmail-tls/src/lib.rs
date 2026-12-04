@@ -17,6 +17,8 @@ pub use cms::{cms_sign, cms_sign_der, cms_signed_content};
 pub struct LoadedTls {
     pub server_config: Arc<rustls::ServerConfig>,
     pub fingerprint: [u8; 32],
+    /// The leaf certificate's expiry, for health of the served certificate.
+    pub not_after: std::time::SystemTime,
 }
 
 /// Owned, immutable, validated PEM bytes. Intentionally does not implement Debug.
@@ -276,6 +278,10 @@ fn validate_snapshot(
         }
     }
     let outside_validity = validate_chain(&certificates, ASN1Time::now(), enforce_validity)?;
+    // validate_chain parsed every certificate, so the leaf parses here too.
+    let not_after = X509Certificate::from_der(certificates[0].as_ref())
+        .map_err(|_| TlsError::InvalidCertificate)
+        .and_then(|(_, leaf)| leaf_not_after(&leaf))?;
     let key = private_key(&snapshot.key)?;
     let provider = provider_for(policy)?;
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
@@ -287,6 +293,7 @@ fn validate_snapshot(
     let loaded = LoadedTls {
         server_config: Arc::new(config),
         fingerprint: snapshot.fingerprint(),
+        not_after,
     };
     Ok(ValidatedPem {
         snapshot,

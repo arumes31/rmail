@@ -673,9 +673,13 @@
   function alertsUnreachableBanner(delivery) {
     const banner = node("div", "adm-banner adm-banner--bad");
     banner.setAttribute("role", "alert");
-    const why = delivery.reaching
-      ? t("Recent alert mails could not be queued.")
-      : t("Alerting is off or has no recipients, and no admin account has a notice address. Certificate notices and critical alerts go to {to} only.", { to: (delivery.recipients || []).join(", ") });
+    // A queue failure is the more urgent cause: name it first.
+    const why = [
+      delivery.failing ? t("Recent alert mails could not be queued.") : "",
+      delivery.reaching ? "" : t("Alerting is off or has no recipients, and no admin account has a notice address. Certificate notices and critical alerts go to {to} only.", { to: (delivery.recipients || []).join(", ") }),
+    ]
+      .filter(Boolean)
+      .join(" ");
     banner.append(icon("Warning"), node("strong", "", t("Alerts are not reaching anyone")), node("span", "", why));
     const fix = node("a", "", t("Set a notice address"));
     fix.href = "#/permissions/adminroles";

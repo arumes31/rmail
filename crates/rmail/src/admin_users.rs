@@ -613,13 +613,22 @@ async fn list_admins(
     )
     .fetch_all(&state.pool)
     .await;
-    // Before migration 0056 there are no notice addresses: list without them.
+    // Before migration 0056 the function is missing (undefined_function):
+    // list without notice addresses. Any other error is an error.
     let notify: std::collections::HashMap<String, Option<String>> =
-        sqlx::query_as("SELECT username, notify_email FROM rmail.admin_notify_list()")
+        match sqlx::query_as("SELECT username, notify_email FROM rmail.admin_notify_list()")
             .fetch_all(&state.pool)
             .await
-            .map(|rows: Vec<(String, Option<String>)>| rows.into_iter().collect())
-            .unwrap_or_default();
+        {
+            Ok(rows) => {
+                let rows: Vec<(String, Option<String>)> = rows;
+                rows.into_iter().collect()
+            }
+            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("42883") => {
+                Default::default()
+            }
+            Err(error) => return web_db_error(error),
+        };
     match rows {
         Ok(rows) => {
             let admins: Vec<serde_json::Value> = rows
@@ -1433,6 +1442,23 @@ mod tests {
             Ok(AdminCommand::Notify(
                 "ops".into(),
                 Some("Ops@example.test".into())
+            ))
+        );
+        // The web form uses the same normalization.
+        assert_eq!(
+            normalize_notify_email("first-last@example.test"),
+            Ok(Some("first-last@example.test".into()))
+        );
+        assert_eq!(
+            parse(&args(&[
+                "admin",
+                "notify",
+                "ops",
+                "first-last@example.test"
+            ])),
+            Ok(AdminCommand::Notify(
+                "ops".into(),
+                Some("first-last@example.test".into())
             ))
         );
         assert_eq!(

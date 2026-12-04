@@ -148,7 +148,8 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   `BACKUP_KEEP` (default 7). Every backup is a full copy (up to 1,000,000
   files and 500 GiB), so size the disk for `BACKUP_KEEP` copies of the mail
   store or lower `BACKUP_KEEP`. Each good run touches `backups/files/.last-ok`;
-  when it is older than the interval plus 2 hours rmail reports **degraded**
+  when it is older than the interval plus 2 hours (or there has been none for
+  that long since rmail started) rmail reports **degraded**
   and mails the admins (a critical alert), but the container stays healthy.
   Files are created under umask 077, so only uid 10001 (`RMAIL_UID`) and root
   can read them. These are not encrypted and the directory is

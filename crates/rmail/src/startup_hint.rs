@@ -151,8 +151,9 @@ pub async fn listen(what: &str, address: SocketAddr) -> Result<tokio::net::TcpLi
         .map_err(|error| bind(what, address, &error))
 }
 
-/// The database cannot be reached or has the wrong schema.
-pub fn database(what: &str, schema_mismatch: bool) -> String {
+/// The database behind `setting` (e.g. `DATABASE_URL`) cannot be reached
+/// or has the wrong schema.
+pub fn database(what: &str, setting: &str, schema_mismatch: bool) -> String {
     if schema_mismatch {
         format!(
             "{what}: the database schema does not match this version — run `rmail migrate` \
@@ -161,7 +162,7 @@ pub fn database(what: &str, schema_mismatch: bool) -> String {
         )
     } else {
         format!(
-            "{what}: the database is unreachable — check that PostgreSQL runs and DATABASE_URL \
+            "{what}: the database is unreachable — check that PostgreSQL runs and {setting} \
              (host, password) is right; {}",
             see("database-unreachable")
         )
@@ -179,8 +180,14 @@ pub async fn check_database(pool: sqlx::PgPool) {
     .await;
     match version {
         Ok(Ok(version)) if version == crate::migration::RUNTIME_SCHEMA_CONTRACT_VERSION => {}
-        Ok(Ok(_)) => eprintln!("rmail: warning: {}", database("startup", true)),
-        _ => eprintln!("rmail: warning: {}", database("startup", false)),
+        Ok(Ok(_)) => eprintln!(
+            "rmail: warning: {}",
+            database("startup", "DATABASE_URL", true)
+        ),
+        _ => eprintln!(
+            "rmail: warning: {}",
+            database("startup", "DATABASE_URL", false)
+        ),
     }
 }
 
@@ -210,16 +217,18 @@ mod tests {
 
         let expired = expiry_warning(
             Path::new("/certs/fullchain.pem"),
-            Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_796_288_520)),
+            Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800)),
         );
-        assert!(expired.contains("/certs/fullchain.pem expired on 2026-12-03 09:02 UTC"));
+        assert!(expired.contains("/certs/fullchain.pem expired on 2020-01-01 00:00 UTC"));
         assert!(expired.ends_with("#expired-certificate"));
 
         let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
         let message = bind("IMAP", "0.0.0.0:143".parse().unwrap(), &in_use);
         assert!(message.contains("0.0.0.0:143") && message.contains("already in use"));
         assert!(message.ends_with("#port-already-in-use"));
-        assert!(database("startup", true).contains("rmail migrate"));
+        assert!(database("startup", "DATABASE_URL", true).contains("rmail migrate"));
+        let dovecot = database("passdb", "DOVECOT_DATABASE_URL", false);
+        assert!(dovecot.contains("DOVECOT_DATABASE_URL (host"));
         assert!(config("DATABASE_URL is required").contains("DATABASE_URL is required"));
     }
 }

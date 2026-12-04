@@ -181,7 +181,8 @@ async fn serve() -> Result<(), String> {
                 .await
                 .map_err(|_| {
                     rmail::startup_hint::database(
-                        "cannot connect the Dovecot passdb database (DOVECOT_DATABASE_URL)",
+                        "cannot connect the Dovecot passdb database",
+                        "DOVECOT_DATABASE_URL",
                         false,
                     )
                 })?;
@@ -347,7 +348,7 @@ async fn serve() -> Result<(), String> {
                             "rmail: {}",
                             rmail::startup_hint::expiry_warning(
                                 &files.cert_file,
-                                rmail_tls::certificate_not_after(&files.cert_file).ok(),
+                                Some(initial.not_after),
                             )
                         );
                     }
@@ -1245,7 +1246,7 @@ async fn serve() -> Result<(), String> {
             source,
             reload_interval,
             initial,
-            published,
+            (published, http_settings.health.clone()),
             stop_requested(stop.subscribe()),
         ));
         let health_stop = stop.subscribe();
