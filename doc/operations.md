@@ -149,15 +149,18 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   Backups are incremental and content-addressed (format `rmail-backup 2`):
   file contents live once in the shared store `backups/files/objects/<aa>/<sha256>`
   and each `rmail-<time>/` holds only a manifest naming them, so every backup
-  still restores on its own (given `objects/`). A file whose inode, size and
+  still restores on its own (given `objects/`). A file whose device, inode, size and
   mtime match the previous backup is not read again; mail is written once and
   only renamed, so nothing is missed (a file rewritten in place with its old
   size and mtime kept would be). Disk use is about one copy of the mail store
   plus the mail received and deleted within the kept backups, and each
   manifest (about 300 bytes per file, ~60 MB for 200,000 files). After a good
-  backup and pruning, objects no complete manifest references are deleted;
-  an interrupted run leaves no manifest, and an unreadable manifest stops the
-  collection. Older full-copy backups (`rmail-backup 1`, own `objects/`) are
+  backup and pruning, objects no complete manifest references are deleted
+  (every directory next to `objects/` holding a manifest counts, whatever
+  its name; backup names may not start with a dot); an interrupted run
+  leaves no manifest, and an unreadable manifest stops the collection.
+  Backups, collection and mailbox restores take `objects/.lock`, also across
+  processes (`rmail backup create`). Older full-copy backups (`rmail-backup 1`, own `objects/`) are
   still restored, verified and pruned, and age out with `BACKUP_KEEP`; the
   first incremental backup after the upgrade stores everything once more.
   Do not copy the backup directory file by file while a backup runs
@@ -167,7 +170,10 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   `rmail backup verify <backup>`) rmail re-reads every object of the newest
   backup and checks its SHA-256; the result is in `backups/files/.last-verify`
   and on the backup page, and a failure mails `LIMIT_NOTICE_ADMIN` (else
-  `OUTBOUND_POSTMASTER`) as a critical alert. The weekly check runs even
+  `OUTBOUND_POSTMASTER`) as a critical alert. The server also renames an
+  object whose contents no longer match its name to `<hash>.bad` (never on
+  a read error), so the next backup stores that file again; the collection
+  then deletes the `.bad` copy. The weekly check runs even
   without `BACKUP_INTERVAL_HOURS` (backups then only on request).
   **Restore into live mailboxes**: on the backup page pick a backup, then a
   mailbox and folder; restore the whole mailbox, a folder, or messages picked

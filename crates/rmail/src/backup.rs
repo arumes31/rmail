@@ -15,8 +15,8 @@
 //! temporary directory and renamed into place last: an interrupted run leaves
 //! no manifest, and [`gc`] keeps every object a complete manifest names.
 //!
-//! Unchanged files are not read again: a file whose inode (path where there
-//! is none), size and modification time match the previous backup's entry
+//! Unchanged files are not read again: a file whose device and inode (path
+//! where there are none), size and modification time match the previous backup's entry
 //! reuses that entry's hash. A change that keeps all three (a rewrite in
 //! place within the same nanosecond, or an mtime set back by hand) is missed
 //! until the file changes again; Maildir messages are written once and only
@@ -136,7 +136,8 @@ pub struct Entry {
     object: usize,
     /// Format 2: modification time in ns since the epoch (0 before it).
     pub mtime: u64,
-    /// Format 2: inode at backup time (0 where there is none).
+    /// Format 2: device and inode at backup time (0 where there are none).
+    dev: u64,
     inode: u64,
 }
 
@@ -219,10 +220,10 @@ fn ensure_store(store: &Path) -> Result<(), BackupError> {
 /// Hashes of the previous backup's files by [`reuse_key`]: `(bytes, mtime, hash)`.
 type Previous = HashMap<String, (u64, u64, String)>;
 
-fn reuse_key(path: &str, inode: u64) -> String {
+fn reuse_key(path: &str, dev: u64, inode: u64) -> String {
     // Paths hold no control characters, so an inode key never equals a path.
     if inode != 0 {
-        format!("\0{inode}")
+        format!("\0{dev}:{inode}")
     } else {
         path.to_owned()
     }
@@ -257,7 +258,7 @@ fn previous_files(target: &Path) -> Previous {
         .filter(|entry| !entry.directory)
         .map(|entry| {
             (
-                reuse_key(&entry.path, entry.inode),
+                reuse_key(&entry.path, entry.dev, entry.inode),
                 (entry.bytes, entry.mtime, entry.hash),
             )
         })
@@ -282,8 +283,8 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn reuse(&self, relative: &str, inode: u64, bytes: u64, mtime: u64) -> Option<String> {
-        let (old_bytes, old_mtime, hash) = self.previous.get(&reuse_key(relative, inode))?;
+    fn reuse(&self, relative: &str, id: (u64, u64), bytes: u64, mtime: u64) -> Option<String> {
+        let (old_bytes, old_mtime, hash) = self.previous.get(&reuse_key(relative, id.0, id.1))?;
         // An object lost from the store must be stored again, not referenced.
         (*old_bytes == bytes
             && *old_mtime == mtime
@@ -331,6 +332,13 @@ pub fn create(
     require_absolute_dir(source)?;
     require_absent_absolute(target)?;
     let store = store_for(target)?;
+    // Dot names are staging, lock and stamp files; the store's own name too.
+    if target
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with('.') || name == STORE)
+    {
+        return Err(BackupError::InvalidPath);
+    }
     if target.starts_with(source)
         || source.starts_with(target)
         || store.starts_with(source)
@@ -408,13 +416,14 @@ fn mtime_ns(metadata: &fs::Metadata) -> u64 {
 }
 
 #[cfg(unix)]
-fn inode(metadata: &fs::Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::ino(metadata)
+fn inode(metadata: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
 }
 
 #[cfg(not(unix))]
-fn inode(_metadata: &fs::Metadata) -> u64 {
-    0
+fn inode(_metadata: &fs::Metadata) -> (u64, u64) {
+    (0, 0)
 }
 
 fn walk(
@@ -442,6 +451,7 @@ fn walk(
             hash: String::new(),
             object: 0,
             mtime: 0,
+            dev: 0,
             inode: 0,
         });
         summary.directories += 1;
@@ -480,8 +490,8 @@ fn walk(
         return Err(BackupError::TooLarge);
     }
     let remaining = limits.max_bytes - summary.bytes;
-    let (mtime, inode) = (mtime_ns(&metadata), inode(&metadata));
-    let (bytes, hash) = match writer.reuse(relative, inode, metadata.len(), mtime) {
+    let (mtime, (dev, inode)) = (mtime_ns(&metadata), inode(&metadata));
+    let (bytes, hash) = match writer.reuse(relative, (dev, inode), metadata.len(), mtime) {
         Some(hash) if metadata.len() <= remaining => (metadata.len(), hash),
         Some(_) => return Err(BackupError::TooLarge),
         None => writer.store(path, remaining)?,
@@ -495,6 +505,7 @@ fn walk(
         hash,
         object: 0,
         mtime,
+        dev,
         inode,
     });
     Ok(())
@@ -629,21 +640,31 @@ pub fn verify(backup: &Path, repair: bool) -> Result<VerifySummary, BackupError>
             continue;
         }
         summary.objects += 1;
-        let good = fs::symlink_metadata(&object)
+        // `None`: missing or unreadable (an I/O error is never repaired).
+        let read = fs::symlink_metadata(&object)
             .is_ok_and(|meta| meta.is_file())
             .then(|| File::open(&object).ok())
             .flatten()
-            .and_then(|file| hash_stream(file, None, entry.bytes).ok())
-            .is_some_and(|(bytes, hash)| bytes == entry.bytes && hash == entry.hash);
-        if good {
+            .and_then(|file| hash_stream(file, None, u64::MAX).ok());
+        if read
+            .as_ref()
+            .is_some_and(|(bytes, hash)| *bytes == entry.bytes && *hash == entry.hash)
+        {
             summary.bytes += entry.bytes;
-        } else {
-            summary.failed += 1;
-            if repair && manifest.version == 2 && object.is_file() {
-                let mut aside = object.clone().into_os_string();
-                aside.push(".bad");
-                let _ = fs::rename(&object, aside);
-            }
+            continue;
+        }
+        summary.failed += 1;
+        // Set aside only an object whose own contents no longer match its
+        // name: a wrong size or hash in one manifest leaves the shared copy alone.
+        if repair
+            && manifest.version == 2
+            && read.is_some_and(|(_, hash)| {
+                object.file_name().is_some_and(|name| name != hash.as_str())
+            })
+        {
+            let mut aside = object.clone().into_os_string();
+            aside.push(".bad");
+            let _ = fs::rename(&object, aside);
         }
     }
     Ok(summary)
@@ -667,11 +688,9 @@ pub fn gc(store: &Path) -> Result<GcSummary, BackupError> {
     for entry in fs::read_dir(parent).map_err(|_| BackupError::Io)? {
         let entry = entry.map_err(|_| BackupError::Io)?;
         let path = entry.path();
-        // Staging directories of interrupted runs are not complete backups.
-        if entry.file_name().to_string_lossy().starts_with('.')
-            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-            || !path.join("manifest").is_file()
-        {
+        // Any directory with a manifest counts, whatever its name; only the
+        // staging directories of interrupted runs are not complete backups.
+        if is_staging(&entry.file_name().to_string_lossy()) || !path.join("manifest").is_file() {
             continue;
         }
         match manifest_header(&path).as_deref() {
@@ -704,6 +723,13 @@ pub fn gc(store: &Path) -> Result<GcSummary, BackupError> {
         for object in fs::read_dir(entry.path()).map_err(|_| BackupError::Io)? {
             let object = object.map_err(|_| BackupError::Io)?;
             let hash = object.file_name().to_string_lossy().into_owned();
+            // Set aside by a verification: a referenced hash is stored again
+            // by the next backup's reading of the file.
+            if hash.len() == 68 && hash.ends_with(".bad") && hash.starts_with(&name) {
+                fs::remove_file(object.path()).map_err(|_| BackupError::Io)?;
+                summary.removed += 1;
+                continue;
+            }
             if hash.len() != 64 || !hash.starts_with(&name) {
                 continue;
             }
@@ -760,6 +786,7 @@ fn parse_manifest(text: &str, limits: BackupLimits) -> Result<Parsed, BackupErro
                     hash: String::new(),
                     object: 0,
                     mtime: 0,
+                    dev: 0,
                     inode: 0,
                 });
             }
@@ -770,7 +797,7 @@ fn parse_manifest(text: &str, limits: BackupLimits) -> Result<Parsed, BackupErro
                 if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err(BackupError::Corrupt);
                 }
-                let (mut object, mut mtime, mut inode) = (0, 0, 0);
+                let (mut object, mut mtime, mut dev, mut inode) = (0, 0, 0, 0);
                 if version == 1 {
                     let object_token = fields.next().ok_or(BackupError::Corrupt)?;
                     object = object_token.parse().map_err(|_| BackupError::Corrupt)?;
@@ -785,6 +812,7 @@ fn parse_manifest(text: &str, limits: BackupLimits) -> Result<Parsed, BackupErro
                             .ok_or(BackupError::Corrupt)
                     };
                     mtime = number()?;
+                    dev = number()?;
                     inode = number()?;
                 }
                 if fields.next().is_some() {
@@ -803,6 +831,7 @@ fn parse_manifest(text: &str, limits: BackupLimits) -> Result<Parsed, BackupErro
                     hash: hash.to_ascii_lowercase(),
                     object,
                     mtime,
+                    dev,
                     inode,
                 });
             }
@@ -835,8 +864,8 @@ fn render_manifest(entries: &[Entry], summary: BackupSummary) -> Result<String, 
             out.push_str(&format!("dir {encoded}\n"));
         } else {
             out.push_str(&format!(
-                "file {encoded} {} {} {} {}\n",
-                entry.bytes, entry.hash, entry.mtime, entry.inode
+                "file {encoded} {} {} {} {} {}\n",
+                entry.bytes, entry.hash, entry.mtime, entry.dev, entry.inode
             ));
         }
     }
@@ -949,6 +978,10 @@ fn staging_path(target: &Path) -> Result<PathBuf, BackupError> {
     Ok(parent.join(format!(".rmail-backup.{}.tmp", temp_suffix())))
 }
 
+fn is_staging(name: &str) -> bool {
+    name.starts_with(".rmail-backup.") && name.ends_with(".tmp")
+}
+
 /// `<pid>.<ns>.<n>`: a restarted container reuses its pid and counter, so the
 /// clock keeps names of an interrupted run from colliding.
 fn temp_suffix() -> String {
@@ -1048,6 +1081,7 @@ mod tests {
                 hash: "0".repeat(64),
                 object,
                 mtime: 1_736_839_615_000_000_000,
+                dev: 2049,
                 inode: 123_456_789,
             })
             .collect();
@@ -1228,7 +1262,7 @@ mod tests {
         let manifest = backup.join("manifest");
         let mut text = fs::read_to_string(&manifest).unwrap();
         let encoded = STANDARD.encode("../escape");
-        text = format!("{text}file {encoded} 0 {} 0 0\n", "0".repeat(64));
+        text = format!("{text}file {encoded} 0 {} 0 0 0\n", "0".repeat(64));
         fs::write(&manifest, text).unwrap();
         let target = destination(root.path());
         assert_eq!(
@@ -1400,6 +1434,28 @@ mod tests {
     }
 
     #[test]
+    fn any_named_backup_keeps_its_objects_and_dot_targets_are_refused() {
+        let (root, source) = source();
+        let limits = BackupLimits::default();
+        assert_eq!(
+            create(&source, &root.path().join(".manual"), &["mail"], limits),
+            Err(BackupError::InvalidPath)
+        );
+        create(&source, &root.path().join("b1"), &["mail"], limits).unwrap();
+        // Renamed by an operator: still a complete backup.
+        fs::rename(root.path().join("b1"), root.path().join(".kept")).unwrap();
+        let store = root.path().join(STORE);
+        assert_eq!(gc(&store).unwrap().removed, 0);
+        restore(
+            &root.path().join(".kept"),
+            &root.path().join("r"),
+            &["mail"],
+            limits,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn verify_reports_a_corrupted_object_and_the_lock_is_exclusive() {
         let (root, source) = source();
         let backup = root.path().join("b1");
@@ -1424,12 +1480,31 @@ mod tests {
             .iter()
             .find(|entry| !entry.directory)
             .unwrap();
-        fs::write(manifest.object(file), b"Subject: y\r\n\r\nbody\r\n").unwrap();
+        let object = manifest.object(file);
+
+        // A wrong size in a manifest fails it but never touches the shared,
+        // intact object.
+        let wrong = root.path().join("wrong");
+        fs::create_dir(&wrong).unwrap();
+        let text = fs::read_to_string(backup.join("manifest")).unwrap();
+        let line = format!("{} {} ", file.bytes, file.hash);
+        let bad = text.replacen(&line, &format!("{} {} ", file.bytes + 1, file.hash), 1);
+        let bad = bad.replacen("bytes 29\n", "bytes 30\n", 1);
+        fs::write(wrong.join("manifest"), bad).unwrap();
+        assert_eq!(verify(&wrong, true).unwrap().failed, 1);
+        assert!(object.is_file());
+        fs::remove_dir_all(&wrong).unwrap();
+
+        fs::write(&object, b"Subject: y\r\n\r\nbody\r\n").unwrap();
         let report = verify(&backup, false).unwrap();
         assert_eq!((report.objects, report.failed), (2, 1));
+        assert!(object.is_file(), "no repair without the flag");
         // Without repair the next backup would reference the damaged copy;
         // with it the file is read and stored again.
         assert_eq!(verify(&backup, true).unwrap().failed, 1);
+        let mut aside = object.clone().into_os_string();
+        aside.push(".bad");
+        assert!(Path::new(&aside).is_file());
         create(
             &source,
             &root.path().join("b2"),
@@ -1443,8 +1518,10 @@ mod tests {
             0,
             "same contents, same object"
         );
-
         let store = store_for(&backup).unwrap();
+        assert_eq!(gc(&store).unwrap().removed, 1, "the set-aside copy");
+        assert!(!Path::new(&aside).exists());
+
         let lock = lock_store(&store).unwrap();
         assert_eq!(lock_store(&store).err(), Some(BackupError::Busy));
         drop(lock);

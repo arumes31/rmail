@@ -4871,7 +4871,9 @@
             detail: verify.error || t("{failed} bad objects", { failed: verify.failed }),
             time: fmtTime(verify.at),
           });
-    const restored = data.last_restore
+    const restored = data.last_restore?.error
+      ? `${data.last_restore.mailbox}: ${data.last_restore.error}, ${fmtTime(data.last_restore.at)}`
+      : data.last_restore
       ? t("{mailbox}: {restored} restored, {skipped} still there, {failed} failed, {time}", {
           ...data.last_restore,
           mailbox: data.last_restore.mailbox + (data.last_restore.folder ? `/${data.last_restore.folder}` : ""),

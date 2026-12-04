@@ -461,6 +461,23 @@ async fn start_restore(
     let client_ip = crate::admin_audit::client_ip(client);
     let runtime = tokio::runtime::Handle::current();
     let started = state.clone().spawn_job(move |state| {
+        // Held while objects are read, so another process's collection
+        // cannot delete them mid-restore.
+        let _lock = match backup::lock_store(&state.target.join(backup::STORE)) {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!("rmail: restore from backup {name} not started: {error}");
+                if let Ok(mut last) = state.last_restore.lock() {
+                    *last = Some(json!({
+                        "at": crate::util::unix_now(),
+                        "backup": name,
+                        "mailbox": backup_restore::label(&request.mailbox),
+                        "error": error.to_string(),
+                    }));
+                }
+                return;
+            }
+        };
         let names: Option<HashSet<String>> = request.messages.map(|m| m.into_iter().collect());
         let report = backup_restore::restore(
             &state.data,
@@ -1028,6 +1045,21 @@ mod tests {
             call("POST", &restore, &viewer, &body).await,
             StatusCode::UNAUTHORIZED
         );
+        // Another process holds the store: the restore does not start.
+        let lock = backup::lock_store(&target.join(backup::STORE)).unwrap();
+        assert_eq!(
+            call("POST", &restore, &admin, &body).await,
+            StatusCode::ACCEPTED
+        );
+        for _ in 0..100 {
+            if web.last_restore.lock().unwrap().is_some() && !web.running.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let last = web.last_restore.lock().unwrap().take().unwrap();
+        assert!(last["error"].is_string());
+        drop(lock);
         assert_eq!(
             call("POST", &restore, &admin, &body).await,
             StatusCode::ACCEPTED
