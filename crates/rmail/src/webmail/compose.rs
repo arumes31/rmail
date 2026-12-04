@@ -853,6 +853,8 @@ pub(super) async fn cancel_scheduled(
         let gone = || reply(StatusCode::NOT_FOUND, "no such scheduled message");
         let job = spool.load(&request.id).map_err(|_| gone())?;
         // A margin: a job due this instant may already be with the queue worker.
+        // shortcut: not a claim; a cancel stalled > CANCEL_MARGIN_SECS between this
+        // check and the remove can still lose to the worker. Upgrade with a spool lease.
         if !own_scheduled(&job, &address, crate::util::unix_now() + CANCEL_MARGIN_SECS) {
             return Err(gone());
         }
