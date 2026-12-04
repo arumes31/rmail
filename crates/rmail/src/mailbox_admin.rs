@@ -2345,7 +2345,8 @@ mod tests {
         async fn only_a_freshly_verified_admin_session_may_sign_in_as_a_user() {
             let dir = tempfile::tempdir().unwrap();
             let sessions = Arc::new(SessionStore::new(Default::default()).unwrap());
-            let password = b"full admin password";
+            let password = crate::util::random_hex(16).unwrap();
+            let password = password.as_bytes();
             let record = AdminRecord {
                 id: 2,
                 password_hash: crate::admin_users::hash_with_rounds(password, 1_000).unwrap(),

@@ -89,7 +89,8 @@ async fn domain_admin_contract(
     assert_eq!(status, StatusCode::CREATED);
 
     let sessions = Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
-    let password = b"domain admin password";
+    let password = rmail::util::random_hex(16).unwrap();
+    let password = password.as_bytes();
     let lookup = DomainAdmin(
         rmail::admin_users::hash_password(password).unwrap(),
         Role::Domain,
@@ -903,7 +904,8 @@ async fn extras_contract(
     // code, the webmail trades it for a session that can send, the audit log
     // has the start and the end.
     let sessions = Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
-    let password = b"full admin password";
+    let password = rmail::util::random_hex(16).unwrap();
+    let password = password.as_bytes();
     let (ops, _, _) = sessions
         .login_with_code(
             &DomainAdmin(
