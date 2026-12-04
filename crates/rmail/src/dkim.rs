@@ -397,8 +397,26 @@ pub(crate) fn verify_field(message: &[u8], at: usize, record: &str) -> Result<()
         .filter(|field| field_name(field).eq_ignore_ascii_case("dkim-signature"))
         .ok_or("the message has no DKIM signature")?;
     let list = field.split_once(':').map_or("", |(_, value)| value);
+    // RFC 6376 3.2: a tag list naming a tag twice is invalid.
+    let mut seen = std::collections::HashSet::new();
+    if !list
+        .split(';')
+        .filter_map(|tag| tag.split_once('='))
+        .all(|(key, _)| seen.insert(key.trim().to_owned()))
+    {
+        return Err("the signature names a tag twice");
+    }
     let tag = |name| tag_value(list, name);
     let algorithm = tag("a").ok_or("the message has no DKIM signature")?;
+    // RFC 6376 6.1.1: an expired signature does not verify.
+    if let Some(expiry) = tag("x") {
+        let expiry: u64 = expiry
+            .parse()
+            .map_err(|_| "the signature expiry (x=) is invalid")?;
+        if expiry < crate::util::unix_now() {
+            return Err("the signature has expired (x=)");
+        }
+    }
     // A partial body signature would let anything be appended.
     if tag("l").is_some() {
         return Err("partial body signatures (l=) are not accepted");
@@ -424,6 +442,10 @@ pub(crate) fn verify_field(message: &[u8], at: usize, record: &str) -> Result<()
     }
     let names = tag("h").ok_or("the signature lists no header fields")?;
     let names: Vec<&str> = names.split(':').collect();
+    // RFC 6376 5.4: the From field must be signed.
+    if !names.iter().any(|name| name.eq_ignore_ascii_case("from")) {
+        return Err("the signature does not cover From");
+    }
     let signature = base64::engine::general_purpose::STANDARD
         .decode(tag("b").ok_or("the signature has no b= value")?)
         .map_err(|_| "the signature is not base64")?;

@@ -506,6 +506,22 @@ fn one_click_candidate(raw: &[u8], authserv: &str) -> Option<Candidate> {
     let label = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_';
     let normalized = crlf(raw);
     let (headers, _) = crate::dkim::split_message(&normalized)?;
+    // DKIM signs the bottom-most instance of a field, the reader reads the
+    // first: with a second List-Unsubscribe added on top, the URL would not be
+    // the signed one. Exactly one of each, counted as DKIM parses them.
+    let count = |wanted: &str| {
+        headers
+            .iter()
+            .filter(|field| {
+                field
+                    .split_once(':')
+                    .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case(wanted))
+            })
+            .count()
+    };
+    if count("list-unsubscribe") != 1 || count("list-unsubscribe-post") != 1 {
+        return None;
+    }
     let signatures: Vec<(usize, String, String)> = headers
         .iter()
         .enumerate()

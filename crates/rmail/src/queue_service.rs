@@ -120,9 +120,13 @@ impl LocalRoute {
         // A scheduled send (owned by the mailbox that submitted it) books its
         // resources now, not at submission: cancelled before its time, it
         // booked nothing (see `crate::resources`).
-        if let (Some(owner), Some(root), Some(sink)) =
-            (&job.owner, self.delivery.dav_root(), sink.as_mut())
-        {
+        // First attempt only: a retry would send the resource's REPLY again.
+        if let (Some(owner), Some(root), Some(sink), 0) = (
+            &job.owner,
+            self.delivery.dav_root(),
+            sink.as_mut(),
+            job.attempts,
+        ) {
             let local: Vec<String> = pending
                 .iter()
                 .map(|&i| job.recipients[i].address.clone())
@@ -139,16 +143,20 @@ impl LocalRoute {
             );
             // The organiser is a mailbox of the resource's domain, so local.
             for booking in bookings {
-                if !matches!(
+                // The REPLY comes from the resource, as on an immediate send.
+                sink.set_sender(Some(booking.resource.as_str()));
+                let delivered = matches!(
                     sink.deliver(&booking.organizer, &booking.reply),
                     DeliveryResult::Delivered
-                ) {
+                );
+                if !delivered {
                     eprintln!(
                         "queue: reply of resource {} not delivered",
                         booking.resource
                     );
                 }
             }
+            sink.set_sender(Some(job.sender.as_str()).filter(|sender| *sender != "<>"));
         }
         for &index in pending {
             let address = &job.recipients[index].address;
