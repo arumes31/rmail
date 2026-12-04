@@ -199,8 +199,8 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   Once a week (and with "Verify this backup" on the admin backup page or
   `rmail backup verify <backup>`) rmail re-reads every object of the newest
   backup and checks its SHA-256; the result is in `backups/files/.last-verify`
-  and on the backup page, and a failure mails `LIMIT_NOTICE_ADMIN` (else
-  `OUTBOUND_POSTMASTER`) as a critical alert. The server also renames an
+  and on the backup page, and a failure mails every admin notice address and `LIMIT_NOTICE_ADMIN`
+  (else `OUTBOUND_POSTMASTER`) as a critical alert. The server also renames an
   object whose contents no longer match its name to `<hash>.bad` (never on
   a read error), so the next backup stores that file again; the collection
   then deletes the `.bad` copy. The weekly check runs even
