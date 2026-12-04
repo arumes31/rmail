@@ -17,6 +17,30 @@
   marked `unscanned` right away. The classifier judges the HTML part when
   there is one (what mail clients show), and it sees rmail's own
   SPF/DKIM/DMARC results.
+  Clean ClamAV verdicts are cached by the SHA-256 of the exact message
+  bytes for 24 hours (at most 10,000 in memory; infected mail and errors
+  never; all forgotten when the ClamAV signature version changes), so one
+  message to many recipients or a resend is scanned once. Attachments are
+  not cached on their own: ClamAV has mail-context signatures, so a clean
+  verdict for a file alone does not clear the message it travels in.
+  Quarantine digests give each item the spam filter held (marked
+  `X-Rmail-Hold: spam` at hold time) a one-click release link
+  (valid 7 days, signed with a key derived from `RMAIL_SECRET_KEY_FILE`). It
+  opens a confirm page (opening it changes nothing); its button releases
+  that one message to that recipient, trains it as ham, and works once.
+  Phishing verdicts, mail-rule (admin policy) holds, imported entries and
+  entries held before this marker existed get no link and the endpoint
+  refuses them; mail-rule holds show as reason `policy`.
+- **Login protection**: failed logins count per client and account
+  (throttle) and per address (IMAP/ManageSieve bans). Password spraying is
+  detected over IMAP, SMTP AUTH, webmail, ManageSieve, DAV and ActiveSync:
+  one real client address (behind the web proxy: the forwarded address)
+  failing for 5 or more different accounts within 10 minutes, or 20 or more
+  accounts failing from 5 or more addresses within 10 minutes, blocks those
+  addresses from every mail login for 24 hours and mails the admins (notice addresses and the limit-notice
+  admin; at most one mail an hour, listing every detection). Addresses with
+  a successful login in the last 30 days are never blocked (shared NAT,
+  families); bans show and can be lifted on the sign-in log page.
 - **Delivery**: durable PostgreSQL-backed queue, outbound MX planning, DSN
   bounces, aliases, forwards, catch-all and redirect-only addresses, Sieve
   filters.
@@ -99,6 +123,11 @@
   HIGHESTMODSEQ follow). An
   APPEND with 8-bit header bytes from a client that did not enable
   UTF8=ACCEPT is still accepted (so migrations of old mail keep working).
+  SEARCH BODY and TEXT look at the decoded text: text parts decoded from
+  base64/quoted-printable and their charset (TEXT also the RFC 2047-decoded
+  header fields), case-insensitive substrings as RFC 9051 defines them
+  ("port" finds "report"), within the same `max_search_bytes` read budget;
+  the webmail's word-start index is not used for IMAP.
 - **Webmail** at `/web/`: conversation view, inline images, forwarding with
   attachments, all attachments as one ZIP, folder subscriptions shared with
   IMAP, copy to folder, emptying Trash and Junk, contact groups with vCard
@@ -106,8 +135,12 @@
   Ctrl/Shift+click, Ctrl+A) to move (also by drag and drop onto a folder),
   delete or flag them together, search in the current folder, all folders
   (without Trash and Junk) or all folders with Trash and Junk (operators
-  `from:` `to:` `subject:` `body:` `has:attachment` `is:unread`
-  `is:flagged` `before:`/`after:` and "phrases"; words match from their start,
+  `from:` `to:` `cc:` (To or Cc, like `to:`) `subject:` `body:`
+  `has:attachment` `is:unread` `is:flagged` `before:`/`after:`
+  `larger:`/`smaller:` (`200K`, `5M`, `1G`), `in:<folder>` (searches that
+  folder) and "phrases", listed by the `?` next to the search box, with
+  contact and recent-correspondent suggestions while typing `from:`, `to:`
+  or `cc:`; words match from their start,
   ignoring case and accents, so "muller" finds "Müller" and "invoic" finds
   "invoices" but "port" does not find "report"; an advanced search form, text
   attachments searched too (not PDFs), the text of large mail too (up to
@@ -122,9 +155,24 @@
   off, filtered, created from a message and run on the mail already in the
   Inbox, or a hand-written Sieve script), passkey sign-in, a list of the account's signed-in browser sessions (browser, IP, last use; sign out one or all others), a sender check
   badge from the MX's own Authentication-Results (with lookalike-sender
-  warnings), printing, PDF and image previews, message source and `.eml`
-  download, one-click List-Unsubscribe (opened by the browser, never fetched by
-  the server) and search hits highlighted in the plain-text view, pinned
+  warnings), printing, attachment previews (PDF and images; text, logs and
+  code by file name up to 2 MiB as plain text; CSV as a table of at most 500
+  rows; an attached `.eml` as its decoded headers and plain text, never its
+  HTML; MP3/OGG/WAV/MP4/WebM up to 50 MiB in `<audio>`/`<video>` from a
+  `blob:` URL; SVG and HTML are never previewed), message source and `.eml`
+  download, List-Unsubscribe (a `mailto:` link opens a prefilled message, an
+  `https:` link opens in the browser; RFC 8058 one-click when the message has
+  `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, our own
+  Authentication-Results say `dkim=pass` and `dmarc=pass` and a DKIM-Signature of the From
+  domain (or a parent domain) lists both List-Unsubscribe fields in `h=`:
+  after a confirmation the server POSTs `List-Unsubscribe=One-Click` itself,
+  https only, to public addresses only (checked again after DNS), no
+  redirects, no cookies, 10 s, only the status line read, 10 per account and
+  hour, then offers "Block sender" and "Move to Junk". Before the POST the
+  server verifies that covering signature itself with the key in DNS (via
+  `OUTBOUND_DNS_SERVER`; simple or relaxed canonicalization, no `l=`); a
+  DNS failure means no one-click for that request, and the reader falls
+  back to the unsubscribe page or mailto link) and search hits highlighted in the plain-text view, pinned
   messages (listed first), coloured labels, folder colours and icons, and
   collapsible subfolders whose unread mail counts on the parent. The folder
   right-click menu also adds a folder to Favorites (listed at the top), moves
@@ -145,7 +193,19 @@
   Junk; refused while a hand-written Sieve script is in use); a banner marks
   the first message from someone who is not a contact, not trusted and not
   in the newest 200 sent messages; invitations show overlapping events of
-  your own calendar. New mail arrives by push (`GET /api/v1/user/mail/events`,
+  your own calendar. Sending holds every message 10 s in the queue (its Date
+  header is the end of the hold; the queue is woken then) with "Sent — Undo"
+  for those 10 s: Undo cancels it like a scheduled send (back to Drafts, the
+  Sent copy removed) and reopens it in the compose pane, Bcc included. Send
+  later offers "In 1 hour", "Tomorrow 8:00", "Monday 8:00" (local time) or a
+  picked time. Snooze (later today = 3 hours, tomorrow 8:00, next Monday
+  8:00 or a picked time, up to a year) moves mail to a "Snoozed" folder,
+  visible to IMAP apps, and records the time in `rmail-snooze.json` in the
+  account's own Maildir, keyed by the Maildir file name so it survives
+  restarts and moves; a once-a-minute sweep moves due mail back to the Inbox
+  unread, and mail an IMAP app moved out of Snoozed just loses its entry.
+  The reader shows "Snoozed until …" with "Unsnooze"; shared mailboxes are
+  never snoozed. New mail arrives by push (`GET /api/v1/user/mail/events`,
   read with `fetch` so the token stays in the Authorization header; at most
   3 streams per account and 200 in all, ended after 10 minutes or when the
   session ends) with polling as the fallback.
@@ -155,6 +215,15 @@
   deploy, so a deploy replaces it; it never intercepts or stores API
   responses, mail or attachments, so nothing is readable offline. The token
   still lives only in the tab's sessionStorage.
+  Web Push (opt-in per browser in Settings): when a new message appears in
+  the Inbox, the server sends a push without any payload (VAPID only, the
+  P-256 key JMAP push uses, kept sealed in PostgreSQL), so the push service
+  learns nothing about the mail; the service worker shows a generic "New
+  mail" notification that opens webmail. Subscriptions are stored per
+  account in `rmail.webmail_push_subscriptions` (endpoint only, at most 10
+  browsers), checked every 15 s, at most one push per browser and minute
+  across instances, and deleted when the push service answers 404 or 410;
+  push service URLs must be https and resolve to public addresses.
 - **Web admin**: admin center at `/adm/` for domains, mailboxes,
   aliases, DKIM, TLS, queue, quarantine, reports and the audit log; TOTP and
   passkeys for admins, and API tokens. Its settings pages show the running configuration
@@ -181,9 +250,26 @@
   center speaks English and German (automatic, or chosen in the settings menu); a DNS lookup tool shows MX, A/AAAA, PTR, SPF and DMARC;
   "Empty" on a mailbox moves all its messages to `deleted-mail/` (kept 30
   days) without removing the mailbox.
+- **Doctor** (`rmail doctor`, `GET /api/v1/admin/doctor`, "Doctor" card on
+  the overview): one OK/WARN/FAIL list with a hint per problem: configuration,
+  database reachable and schema version, TLS certificate (expiry, host name,
+  key matches), DNS records and DKIM key vs DNS per hosted domain (up to 20),
+  PTR and blocklist listing of the server IPs, free space and inodes of
+  `/data` and `BACKUP_DIR`, age of the newest complete backup and the last
+  verification in `BACKUP_DIR/.last-verify` (free text; "ok"/"fail" words
+  decide), queue (waiting, deferred, oldest), rspamd/ClamAV/Redis, alerting
+  recipients. The CLI exits 1 when any check fails, 0 otherwise.
+- **MTA-STS policy**: rmail serves `/.well-known/mta-sts.txt` (RFC 8461,
+  CRLF, `text/plain`) for every host name, so `mta-sts.<domain>` only needs
+  to reach rmail's HTTPS listener: `mode` from `MTA_STS_MODE`
+  (`testing` default, `enforce`, `none`), `mx: MAIL_HOSTNAME`, `max_age`
+  604800 for enforce, else 86400.
 - **DNS wizard and domain health** (servers -> DNS health): for each accepted
   domain the records to publish (MX, SPF, DKIM, DMARC, optional
-  autoconfig/autodiscover, PTR of the server IPs) with one-click copy, the
+  autoconfig/autodiscover, MTA-STS `_mta-sts` TXT with the exact `id` of the
+  policy rmail serves and the `mta-sts` CNAME, TLS-RPT `_smtp._tls` TXT, SRV
+  `_imaps`/`_submission`/`_submissions`/`_caldavs`/`_carddavs`/`_autodiscover`
+  (shown, not checked), PTR of the server IPs) with one-click copy, the
   live value and whether it matches, plus a 0-100 score with grade (MX, SPF
   including this server, DKIM, DMARC policy, forward-confirmed reverse DNS,
   blocklists); the grade also shows on the accepted domains list. **Test
@@ -193,9 +279,18 @@
   `postmaster@<domain>` to an outside address through normal submission
   (five send attempts per hour per admin, failed attempts included; checks
   without a recipient are unlimited) and follows its delivery in the message trace, all
-  from what rmail itself observes (`POST /api/v1/admin/setup-test`). MTA-STS,
-  TLS-RPT and DMARC `rua=` are not suggested because rmail serves none of
-  them. **Blocklist monitoring** checks the server's public IPs (entered on
+  from what rmail itself observes (`POST /api/v1/admin/setup-test`). With
+  "Also test receiving" (preselected by **Test mail flow** on the overview)
+  it also sends an inbound probe to the domain's own public MX on port 25 the
+  way an outside sender would (verified STARTTLS required, EHLO
+  `MAIL_HOSTNAME`, `MAIL FROM:<postmaster@domain>`, DKIM signed) to a random
+  single-use `rmail-probe-<hex>@domain`; the MX skips greylisting for that
+  name, runs its usual checks and filter, records the SPF/DKIM/DMARC and spam
+  verdict and deletes the probe, so no mailbox sees it. The result lists the
+  steps (MX/STARTTLS, SPF, DKIM, DMARC, spam, acceptance) next to the
+  outbound ones; an unreachable own MX is reported as a warning (hairpin NAT:
+  test from outside). Same five-per-hour limit. DMARC `rua=` is not suggested
+  because rmail does not process aggregate reports. **Blocklist monitoring** checks the server's public IPs (entered on
   that page, else the A/AAAA records of `MAIL_HOSTNAME`) every 6 hours and on
   "Check now" against zen.spamhaus.org, bl.spamcop.net and
   b.barracudacentral.org (editable); a refused query (127.255.255.x, as
@@ -543,7 +638,13 @@
   section in `doc/operations.md`.
 - **Operations**: liveness/readiness endpoints, token-protected monitoring
   API, syslog, log retention, heartbeat pings, message trace (subjects can be
-  left out with `MESSAGE_TRACE_SUBJECTS=false`), login audit, backup/restore
+  left out with `MESSAGE_TRACE_SUBJECTS=false`; refusals at RCPT and
+  greylisting are traced with the client address, at most 20 per client and
+  minute plus one "N more suppressed" row; a "why" column explains each
+  refusal in plain English; filters by sender, recipient, Message-ID, client
+  IP and time; a row opens a timeline of every event of that message, done
+  only once every recipient was delivered, bounced or refused, else
+  `partial`), login audit, backup/restore
   (incremental, content-addressed file backups with a weekly SHA-256
   verification and critical alert mail; mailboxes, folders or single messages
   restored from the admin center back into their original folders, skipping

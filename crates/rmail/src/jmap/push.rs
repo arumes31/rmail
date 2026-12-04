@@ -177,9 +177,9 @@ impl Push {
 }
 
 /// The server's VAPID key pair and its public key (base64url, uncompressed).
-pub(super) struct Vapid {
+pub(crate) struct Vapid {
     key: ring::signature::EcdsaKeyPair,
-    pub(super) public: String,
+    pub(crate) public: String,
 }
 
 impl Vapid {
@@ -196,7 +196,7 @@ impl Vapid {
     }
 }
 
-async fn load_vapid(pool: &sqlx::PgPool) -> Result<Vapid, String> {
+pub(crate) async fn load_vapid(pool: &sqlx::PgPool) -> Result<Vapid, String> {
     let select = || {
         sqlx::query_scalar::<_, String>("SELECT private_key FROM rmail.jmap_vapid_key")
             .fetch_optional(pool)
@@ -242,7 +242,12 @@ async fn load_vapid(pool: &sqlx::PgPool) -> Result<Vapid, String> {
 
 /// RFC 8292 `vapid t=<JWT>, k=<key>` for a POST to `url`: ES256, `aud` the
 /// URL's origin, `exp` [`VAPID_LIFETIME`] after `now`.
-fn vapid_authorization(vapid: &Vapid, contact: &str, url: &str, now: i64) -> Option<String> {
+pub(crate) fn vapid_authorization(
+    vapid: &Vapid,
+    contact: &str,
+    url: &str,
+    now: i64,
+) -> Option<String> {
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     let audience = url::Url::parse(url).ok()?.origin().ascii_serialization();
     let header = b64(br#"{"typ":"JWT","alg":"ES256"}"#);
@@ -388,7 +393,7 @@ fn seal(
 
 /// An `https` URL with a host and no user info (vetted for public addresses
 /// separately).
-fn push_url(value: &str) -> Option<url::Url> {
+pub(crate) fn push_url(value: &str) -> Option<url::Url> {
     let url = url::Url::parse(value).ok()?;
     (value.len() <= MAX_URL
         && url.scheme() == "https"
@@ -400,7 +405,7 @@ fn push_url(value: &str) -> Option<url::Url> {
 
 /// Resolve the URL's host now: a private or local target is refused at
 /// create time (and again at every POST).
-async fn vet_url(url: &url::Url) -> Result<(), String> {
+pub(crate) async fn vet_url(url: &url::Url) -> Result<(), String> {
     let host = match url.host() {
         Some(url::Host::Domain(name)) => name.to_owned(),
         Some(url::Host::Ipv4(ip)) => ip.to_string(),

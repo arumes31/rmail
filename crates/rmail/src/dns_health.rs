@@ -501,6 +501,58 @@ pub struct Publish {
 /// lookup failed, timed out or there is no resolver.
 pub(crate) type Live = Result<Vec<String>, ()>;
 
+/// The `k=v` tags of a TXT record in order; `None` when a tag is malformed.
+fn txt_tags(record: &str) -> Option<Vec<(String, String)>> {
+    record
+        .split(';')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(|tag| {
+            let (key, value) = tag.split_once('=')?;
+            let (key, value) = (key.trim(), value.trim());
+            (!key.is_empty() && !value.is_empty()).then(|| (key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+/// An `_mta-sts` record (RFC 8461 §3.1): `v=STSv1` first, then an `id` of
+/// 1-32 alphanumerics equal to the expected one.
+fn sts_record_matches(record: &str, expected: &str) -> bool {
+    let id = |record: &str| {
+        let tags = txt_tags(record)?;
+        tags.first().filter(|(k, v)| k == "v" && v == "STSv1")?;
+        tags.iter()
+            .find(|(k, _)| k == "id")
+            .map(|(_, v)| v.clone())
+            .filter(|v| (1..=32).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric()))
+    };
+    id(record).is_some_and(|found| Some(found) == id(expected))
+}
+
+/// A TLS-RPT record (RFC 8460 §3): `v=TLSRPTv1` first and a `rua` of
+/// `mailto:` or `https:` addresses.
+fn valid_tlsrpt(record: &str) -> bool {
+    let Some(tags) = txt_tags(record) else {
+        return false;
+    };
+    tags.first()
+        .is_some_and(|(k, v)| k == "v" && v == "TLSRPTv1")
+        && tags
+            .iter()
+            .find(|(k, _)| k == "rua")
+            .is_some_and(|(_, rua)| {
+                rua.split(',').map(str::trim).all(|uri| {
+                    let lower = uri.to_ascii_lowercase();
+                    lower
+                        .strip_prefix("mailto:")
+                        .is_some_and(|address| address.contains('@') && !address.ends_with('@'))
+                        || lower
+                            .strip_prefix("https://")
+                            .is_some_and(|rest| !rest.is_empty())
+                })
+            })
+}
+
 fn publish(
     kind: &'static str,
     name: impl Into<String>,
@@ -548,7 +600,11 @@ pub(crate) async fn live(
 
 pub struct DnsHealthState {
     pub(crate) resolver: Option<Arc<dyn DnsResolver>>,
+    /// Primary server only: blocklists poison answers to public resolvers.
+    dnsbl_resolver: Option<Arc<dyn DnsResolver>>,
     pub(crate) hostname: String,
+    /// The policy rmail serves; its id goes into `_mta-sts` TXT.
+    mta_sts_policy: String,
     pub(crate) dkim_dir: Option<PathBuf>,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     dnsbl: Option<Arc<DnsblMonitor>>,
@@ -562,28 +618,15 @@ impl DnsHealthState {
         hostname: String,
         authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     ) -> Result<Self, &'static str> {
-        let resolver: Option<Arc<dyn DnsResolver>> = match lookup("OUTBOUND_DNS_SERVER") {
-            Some(value) => {
-                let server = value
-                    .parse::<std::net::SocketAddr>()
-                    .or_else(|_| {
-                        value
-                            .parse::<std::net::IpAddr>()
-                            .map(|ip| std::net::SocketAddr::new(ip, 53))
-                    })
-                    .map_err(|_| "invalid OUTBOUND_DNS_SERVER")?;
-                Some(Arc::new(
-                    crate::dns::UdpTcpResolver::new(crate::dns::ResolverConfig {
-                        server,
-                        ..Default::default()
-                    })
-                    .map_err(|_| "invalid OUTBOUND_DNS_SERVER")?,
-                ))
-            }
-            None => None,
-        };
+        let resolver = crate::dns::outbound_resolver(&lookup)?;
+        let dnsbl_resolver = crate::dns::dnsbl_resolver(&lookup)?;
         Ok(Self {
             resolver,
+            dnsbl_resolver,
+            mta_sts_policy: crate::mta_sts::own_policy(
+                crate::mta_sts::serving_mode(&lookup)?,
+                &hostname,
+            ),
             hostname,
             dkim_dir: lookup("DKIM_KEY_DIR").map(PathBuf::from),
             authorizer,
@@ -595,7 +638,7 @@ impl DnsHealthState {
     /// Run [`DnsblMonitor::run`] for the periodic check.
     pub fn with_dnsbl(mut self, pool: Option<sqlx::PgPool>) -> Self {
         self.dnsbl = self
-            .resolver
+            .dnsbl_resolver
             .clone()
             .map(|resolver| Arc::new(DnsblMonitor::new(resolver, self.hostname.clone(), pool)));
         self
@@ -826,6 +869,9 @@ pub(crate) async fn evaluate_domain(state: &DnsHealthState, domain: &str) -> ser
     let dmarc_name = format!("_dmarc.{domain}");
     let autoconfig_name = format!("autoconfig.{domain}");
     let autodiscover_name = format!("autodiscover.{domain}");
+    let sts_name = format!("_mta-sts.{domain}");
+    let sts_host = format!("mta-sts.{domain}");
+    let tlsrpt_name = format!("_smtp._tls.{domain}");
     let dkim_lookup = async {
         match &expected {
             Some(entry) => live(resolver, &entry.dns_name, RecordType::Txt).await,
@@ -839,6 +885,11 @@ pub(crate) async fn evaluate_domain(state: &DnsHealthState, domain: &str) -> ser
         dkim_lookup,
         live(resolver, &autoconfig_name, RecordType::Cname),
         live(resolver, &autodiscover_name, RecordType::Cname),
+    );
+    let (sts_txt, sts_cname, tlsrpt_txt) = tokio::join!(
+        live(resolver, &sts_name, RecordType::Txt),
+        live(resolver, &sts_host, RecordType::Cname),
+        live(resolver, &tlsrpt_name, RecordType::Txt),
     );
     let report = state.dnsbl.as_ref().and_then(|monitor| monitor.report());
     let ips: Vec<IpAddr> = report
@@ -943,9 +994,35 @@ pub(crate) async fn evaluate_domain(state: &DnsHealthState, domain: &str) -> ser
     ));
     // Account setup (Thunderbird autoconfig, Outlook autodiscover) is served
     // by rmail's HTTP listener under the mail hostname.
+    // MTA-STS: rmail serves the policy itself at mta-sts.<domain>.
+    let sts_value = format!(
+        "v=STSv1; id={}",
+        crate::mta_sts::policy_id(&state.mta_sts_policy)
+    );
+    let sts_ok = sts_txt
+        .as_ref()
+        .is_ok_and(|records| records.iter().any(|r| sts_record_matches(r, &sts_value)));
+    records.push(Publish {
+        optional: true,
+        ..publish("TXT", sts_name, sts_value, &sts_txt, sts_ok)
+    });
+    let tlsrpt_ok = tlsrpt_txt
+        .as_ref()
+        .is_ok_and(|records| records.iter().any(|r| valid_tlsrpt(r)));
+    records.push(Publish {
+        optional: true,
+        ..publish(
+            "TXT",
+            tlsrpt_name,
+            format!("v=TLSRPTv1; rua=mailto:postmaster@{domain}"),
+            &tlsrpt_txt,
+            tlsrpt_ok,
+        )
+    });
     for (name, live) in [
         (autoconfig_name, &autoconfig),
         (autodiscover_name, &autodiscover),
+        (sts_host, &sts_cname),
     ] {
         let ok = live.as_ref().is_ok_and(|names| {
             names
@@ -957,15 +1034,24 @@ pub(crate) async fn evaluate_domain(state: &DnsHealthState, domain: &str) -> ser
             ..publish("CNAME", name, format!("{hostname}."), live, ok)
         });
     }
-    // The resolver has no SRV support: shown, not checked.
-    records.push(Publish {
-        kind: "SRV",
-        name: format!("_autodiscover._tcp.{domain}"),
-        value: format!("0 0 443 {hostname}."),
-        live: Vec::new(),
-        status: "unchecked",
-        optional: true,
-    });
+    // The resolver has no SRV support: shown, not checked (RFC 6186, 8314, 6764).
+    for (service, port) in [
+        ("_autodiscover", 443),
+        ("_imaps", 993),
+        ("_submission", 587),
+        ("_submissions", 465),
+        ("_caldavs", 443),
+        ("_carddavs", 443),
+    ] {
+        records.push(Publish {
+            kind: "SRV",
+            name: format!("{service}._tcp.{domain}"),
+            value: format!("0 1 {port} {hostname}."),
+            live: Vec::new(),
+            status: "unchecked",
+            optional: true,
+        });
+    }
     for ip in report.iter().flat_map(|report| report.ips.iter()) {
         let suffix = if ip.ip.is_ipv4() {
             "in-addr.arpa"
@@ -1285,6 +1371,34 @@ mod tests {
     }
 
     #[test]
+    fn mta_sts_and_tlsrpt_records_need_valid_syntax() {
+        let expected = "v=STSv1; id=abc123";
+        assert!(sts_record_matches("v=STSv1;id=abc123", expected));
+        assert!(sts_record_matches(" v=STSv1 ; id=abc123 ; ", expected));
+        // v= must come first; wrong id, bad id, missing or malformed tags do not match.
+        assert!(!sts_record_matches("id=abc123; v=STSv1", expected));
+        assert!(!sts_record_matches("v=STSv1; id=abc124", expected));
+        assert!(!sts_record_matches(
+            "v=STSv1; id=abc-123",
+            "v=STSv1; id=abc-123"
+        ));
+        assert!(!sts_record_matches("v=STSv1", expected));
+        assert!(!sts_record_matches("v=STSv1; id", expected));
+
+        assert!(valid_tlsrpt(
+            "v=TLSRPTv1; rua=mailto:postmaster@example.com"
+        ));
+        assert!(valid_tlsrpt(
+            "v=TLSRPTv1;rua=mailto:a@example.com,https://reports.example.com/tlsrpt"
+        ));
+        assert!(!valid_tlsrpt("rua=mailto:a@example.com; v=TLSRPTv1"));
+        assert!(!valid_tlsrpt("v=TLSRPTv1"));
+        assert!(!valid_tlsrpt("v=TLSRPTv1; rua=ftp://example.com"));
+        assert!(!valid_tlsrpt("v=TLSRPTv1; rua=mailto:"));
+        assert!(!valid_tlsrpt("v=TLSRPTv1; rua=http://example.com/x"));
+    }
+
+    #[test]
     fn score_and_grade() {
         let c = |name: &'static str, status| check(name, status, "", Vec::new());
         let all = |status| {
@@ -1314,6 +1428,8 @@ mod tests {
     fn wizard_state(resolver: Option<Arc<dyn DnsResolver>>) -> Router {
         Arc::new(DnsHealthState {
             resolver,
+            dnsbl_resolver: None,
+            mta_sts_policy: crate::mta_sts::own_policy("testing", "mail.example.com"),
             hostname: "mail.example.com".into(),
             dkim_dir: None,
             authorizer: Arc::new(crate::admin_auth::StaticToken::new(TOKEN).unwrap()),
@@ -1368,6 +1484,14 @@ mod tests {
             vec![Record::Cname("mail.example.com.".into())],
         )
         .unwrap();
+        let policy = crate::mta_sts::own_policy("testing", "mail.example.com");
+        let id = crate::mta_sts::policy_id(&policy);
+        dns.insert(
+            "_mta-sts.example.com",
+            RecordType::Txt,
+            vec![Record::Txt(format!("v=STSv1;id={id}"))],
+        )
+        .unwrap();
         let app = wizard_state(Some(Arc::new(dns)));
         let (status, body) = get_health(app, "domain=Example.COM", None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1394,6 +1518,36 @@ mod tests {
         assert_eq!(
             find("SRV", "_autodiscover._tcp.example.com")["status"],
             "unchecked"
+        );
+        // MTA-STS id from the served policy; spacing around tags is free.
+        let sts = find("TXT", "_mta-sts.example.com");
+        assert_eq!(sts["value"], format!("v=STSv1; id={id}"));
+        assert_eq!(
+            (sts["status"].as_str(), sts["optional"].as_bool()),
+            (Some("ok"), Some(true))
+        );
+        assert_eq!(find("CNAME", "mta-sts.example.com")["status"], "missing");
+        let tlsrpt = find("TXT", "_smtp._tls.example.com");
+        assert_eq!(
+            tlsrpt["value"],
+            "v=TLSRPTv1; rua=mailto:postmaster@example.com"
+        );
+        assert_eq!(tlsrpt["status"], "missing");
+        for srv in [
+            "_imaps",
+            "_submission",
+            "_submissions",
+            "_caldavs",
+            "_carddavs",
+        ] {
+            assert_eq!(
+                find("SRV", &format!("{srv}._tcp.example.com"))["status"],
+                "unchecked"
+            );
+        }
+        assert_eq!(
+            find("SRV", "_submissions._tcp.example.com")["value"],
+            "0 1 465 mail.example.com."
         );
         // MX 20 + SPF 20 ok, DKIM (no key) half of 20, DMARC missing half of 15;
         // PTR and blocklists unknown: (40 + 10 + 7.5) / 75.

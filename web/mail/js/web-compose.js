@@ -209,9 +209,12 @@ async function recipientCandidates() {
   return out;
 }
 
-// A To/Cc/Bcc field as an ARIA combobox with a suggestion listbox.
+// A To/Cc/Bcc field as an ARIA combobox with a suggestion listbox. With
+// `search`, the field is the search box: a from:/to:/cc: word being typed
+// gets suggestions, and choosing one completes that word.
 let suggestCount = 0;
-function attachSuggestions(input) {
+const SEARCH_ADDRESS = /(^|\s)(from|to|cc):"?([^\s"]*)$/i;
+export function attachSuggestions(input, search) {
   const box = node("ul", "web-suggest");
   box.id = `web-suggest-${++suggestCount}`;
   box.setAttribute("role", "listbox");
@@ -240,16 +243,19 @@ function attachSuggestions(input) {
   };
   const choose = (r) => {
     const head = input.value.replace(/[^,;]*$/, "");
-    input.value = `${head}${head && !/\s$/.test(head) ? " " : ""}${label(r)}, `;
+    if (search) input.value = input.value.replace(SEARCH_ADDRESS, (_, space, key) => `${space}${key}:${r.address} `);
+    else input.value = `${head}${head && !/\s$/.test(head) ? " " : ""}${label(r)}, `;
     close();
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.focus();
   };
   input.addEventListener("input", async (event) => {
     if (event.isTrusted === false) return;
-    const typed = input.value.split(/[,;]/).pop().trim().toLowerCase();
+    const word = search && input.value.match(SEARCH_ADDRESS);
+    if (search && !word) return close();
+    const typed = (search ? word[3] : input.value.split(/[,;]/).pop()).trim().toLowerCase();
     if (!typed) return close();
-    const taken = new Set(addressesOf(input.value).map((a) => a.toLowerCase()));
+    const taken = new Set(search ? [] : addressesOf(input.value).map((a) => a.toLowerCase()));
     const all = await recipientCandidates();
     items = all
       .filter((r) => !taken.has(r.address.toLowerCase()) || r.address.toLowerCase() === typed)
@@ -266,7 +272,8 @@ function attachSuggestions(input) {
       });
       box.appendChild(option);
     });
-    active = items.length ? 0 : -1;
+    // The search box: Enter searches unless a suggestion was picked with the arrows.
+    active = items.length && !search ? 0 : -1;
     box.hidden = !items.length;
     input.setAttribute("aria-expanded", String(Boolean(items.length)));
     mark();
@@ -275,7 +282,9 @@ function attachSuggestions(input) {
     if (box.hidden) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      active = (active + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+      const down = event.key === "ArrowDown";
+      // Nothing picked yet: down takes the first, up the last.
+      active = active < 0 ? (down ? 0 : items.length - 1) : (active + (down ? 1 : -1) + items.length) % items.length;
       mark();
     } else if (event.key === "Enter" && active >= 0) {
       event.preventDefault();
@@ -288,8 +297,8 @@ function attachSuggestions(input) {
   input.addEventListener("blur", close);
 }
 
-// Send later: 8:00 tomorrow, 8:00 next Monday, or a picked time.
-function morningIn(days) {
+// Send later and snooze: quick picks or a picked time (local time).
+export function morningIn(days) {
   const at = new Date();
   at.setDate(at.getDate() + days);
   at.setHours(8, 0, 0, 0);
@@ -301,17 +310,25 @@ function localInputValue(date) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+export const nextMonday = () => morningIn(((8 - new Date().getDay()) % 7) || 7);
+
 function sendLaterMenu(anchor, run) {
+  const entries = [
+    [t("In 1 hour"), new Date(Date.now() + 3600000)],
+    [t("Tomorrow 8:00"), morningIn(1)],
+    [t("Monday 8:00"), nextMonday()],
+  ];
+  timeMenu(anchor, entries, { title: t("Send later"), action: t("Schedule"), days: 30 }, run);
+}
+
+// A menu of `entries` ([label, date]) and "Pick date and time…", which asks
+// for a time within `days` days; `run(date)` gets the choice.
+export function timeMenu(anchor, entries, { title, action, days }, run) {
   closeMenus();
   const menu = node("div", "mt-flyout mt-flyout--context");
   menu.id = "web-more-menu";
   menu.setAttribute("role", "menu");
   const when = (date) => date.toLocaleString(LOCALE, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-  const monday = morningIn(((8 - new Date().getDay()) % 7) || 7);
-  const entries = [
-    [t("Tomorrow 8:00"), morningIn(1)],
-    [t("Monday 8:00"), monday],
-  ];
   for (const [label, date] of entries) {
     const item = node("button", "mt-flyout__item", `${label} · ${when(date)}`);
     item.type = "button";
@@ -330,12 +347,12 @@ function sendLaterMenu(anchor, run) {
     const field = node("input", "mt-input");
     field.type = "datetime-local";
     field.min = localInputValue(new Date());
-    field.max = localInputValue(new Date(Date.now() + 30 * 86400000));
+    field.max = localInputValue(new Date(Date.now() + days * 86400000));
     field.value = localInputValue(morningIn(1));
-    dialog(t("Send later"), field, t("Schedule"), (value) => {
+    dialog(title, field, action, (value) => {
       const date = new Date(value);
-      if (!(date > new Date()) || date - new Date() > 30 * 86400000) {
-        toast(t("Choose a time within the next 30 days."), "error");
+      if (!(date > new Date()) || date - new Date() > days * 86400000) {
+        toast(t("Choose a time within the next {days} days.", { days }), "error");
         return false;
       }
       run(date);
@@ -435,6 +452,8 @@ export function openCompose(mode, preset) {
         option.value = identity;
         fromSelect.appendChild(option);
       }
+      // An undone send comes back with the identity it was sent as.
+      if (draft.from && data.identities.includes(draft.from)) fromSelect.value = draft.from;
       fromRow.hidden = data.identities.length < 2;
     })
     .catch(() => {
@@ -442,7 +461,7 @@ export function openCompose(mode, preset) {
     });
   const to = field(t("To"), draft.to);
   const cc = field(t("Cc"), draft.cc);
-  const bcc = field(t("Bcc"), "");
+  const bcc = field(t("Bcc"), draft.bcc || "");
   for (const input of [to, cc, bcc]) attachSuggestions(input);
   const subject = field(t("Subject"), draft.subject, " web-compose__input--subject");
   pane.appendChild(fields);
@@ -888,15 +907,18 @@ export function openCompose(mode, preset) {
       while (saving) await saving;
       const request = await payload();
       request.draft_uid = draftUid;
+      // Sent now: held 10 s by the server so Undo can still take it back.
       if (sendAt) request.send_at = Math.floor(sendAt.getTime() / 1000);
-      await api("/mail/send", { method: "POST", body: request });
+      else request.undo = true;
+      const result = await api("/mail/send", { method: "POST", body: request });
       if (original && (mode === "reply" || mode === "reply-all")) {
         await api("/mail/flags", {
           method: "POST",
           body: { folder: original.folder, uids: [original.uid], add: ["\\Answered"] },
         }).catch(() => {});
       }
-      toast(sendAt ? t("Scheduled for {time}.", { time: sendAt.toLocaleString(LOCALE) }) : t("Sent."));
+      if (sendAt) toast(t("Scheduled for {time}.", { time: sendAt.toLocaleString(LOCALE) }));
+      else toast(t("Sent."), "", () => undoSend(result.message_id, request.bcc, request.from), 10000);
       dirty = false;
       closeCompose();
       refresh();
@@ -976,6 +998,27 @@ export function openCompose(mode, preset) {
     window.getSelection().removeAllRanges();
     window.getSelection().addRange(range);
     editor.scrollTop = 0;
+  }
+}
+
+// Undo of a send: cancel the held message (back to Drafts) and edit it again.
+async function undoSend(messageId, bcc, from) {
+  try {
+    const list = await api("/mail/scheduled");
+    const job = list.scheduled.find((j) => messageId && j.message_id === messageId);
+    if (!job) throw new Error(t("Too late: the message has already been sent."));
+    const done = await api("/mail/scheduled/cancel", { method: "POST", body: { id: job.id } });
+    loadFolders().catch(() => {});
+    toast(t("Not sent. The message is back in Drafts."));
+    if (!done.uid) return;
+    const data = await api(`/mail/message?folder=Drafts&uid=${done.uid}`);
+    // The compose pane edits shared.current; the reader keeps its message.
+    const reading = shared.current;
+    shared.current = { ...data, folder: "Drafts", uid: done.uid };
+    openCompose("draft", { bcc: (bcc || []).join(", "), from });
+    shared.current = reading;
+  } catch (error) {
+    toast(error.message, "error");
   }
 }
 

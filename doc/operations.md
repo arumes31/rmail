@@ -11,7 +11,14 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
 ## Production settings
 
 - **`OUTBOUND_DNS_SERVER`** (required): resolver for outbound MX lookups,
-  FCrDNS, MTA-STS and DNS health. Without it the outbound queue does not start.
+  FCrDNS, MTA-STS and DNS health; a comma-separated list (`ip` or
+  `ip:port`) is tried in order. Cloudflare `1.1.1.1` is appended as a
+  built-in last fallback unless listed; `OUTBOUND_DNS_FALLBACK=off` disables
+  it. A server that times out, answers SERVFAIL/REFUSED or cannot be reached
+  is tried last for 30 s. DNSBL lookups (`MX_DNSBL_ZONES`, blocklist
+  monitoring, `rmail healthcheck dnsbl`) and FCrDNS use only the first listed
+  server, never the fallback: blocklists refuse or poison public resolvers,
+  so a failing primary makes them fail open. Without it the outbound queue does not start.
   Prefer a local DNSSEC-validating resolver (for example unbound). Use the
   same recursive resolver for rspamd (compose `dns:`): Spamhaus refuses
   lookups that arrive through public or ISP forwarders (answer
@@ -35,7 +42,22 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   / Desktop networking does not). Otherwise every client shares one address,
   and ten failed logins from one device lock everyone out for 15 minutes.
 - **`LIMIT_NOTICE_ADMIN`** (required in the compose example): the admin
-  address that gets sending-limit notices, or `off` for none.
+  address that gets sending-limit notices and password-spraying alerts (at
+  most one an hour; also sent to every admin's notice address), or `off`.
+  The alerts are mailed only by an instance whose queue worker runs (they
+  go through the spool); otherwise, or with no address at all, they are
+  written to the log
+  (`login audit: password spraying: ...`). Spraying blocks (24 h, every mail
+  login) key on the real client address, so set `HTTP_TRUSTED_PROXIES` for
+  webmail/DAV behind a proxy and publish the mail ports directly (above);
+  addresses with a successful login in the last 30 days (table
+  `rmail.login_known_ips`, migration 57) are never blocked. Lift a block on
+  Reporting > sign-in log.
+- **Quarantine digest links** need `RMAIL_SECRET_KEY_FILE` (below): the
+  release-link key is derived from it, so changing the key voids links sent
+  before. Without it digests carry only the sign-in link. Used links are
+  remembered in memory; after a restart a used link can open the confirm
+  page again, but the released message is gone, so it releases nothing.
 - **`RMAIL_SECRET_KEY_FILE`** (required): the compose example mounts
   `./secret.key` as a secret. rmail refuses to start without it (unless
   `RMAIL_ALLOW_PLAINTEXT_SECRETS=true`, for labs and tests only) and when the
@@ -120,21 +142,26 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   Nginx Proxy Manager defaults to 1 MiB: add both to the host's custom config.
 - Always pass `X-Forwarded-For` (`proxy_set_header X-Forwarded-For
   $remote_addr;`) and list the proxy in `HTTP_TRUSTED_PROXIES`.
-- MTA-STS for your domains: publish `_mta-sts.example.com. TXT "v=STSv1;
-  id=20261120"` and serve `https://mta-sts.example.com/.well-known/mta-sts.txt`
-  from the proxy (a static file, valid certificate for `mta-sts.<domain>`):
+- MTA-STS for your domains: rmail serves the policy itself at
+  `/.well-known/mta-sts.txt` on any host name. Point `mta-sts.<domain>`
+  (CNAME to `MAIL_HOSTNAME`, or the proxy forwarding that path to rmail)
+  and make sure the certificate (rmail's or the proxy's) covers
+  `mta-sts.<domain>`, or senders cannot fetch the policy. Publish the TXT
+  record the DNS wizard shows, `_mta-sts.example.com. TXT "v=STSv1;
+  id=<id>"`: the id is derived from the policy, so it changes by itself when
+  `MTA_STS_MODE` or `MAIL_HOSTNAME` changes (republish it then). The policy:
 
   ```text
   version: STSv1
   mode: testing
   mx: mail.example.com
-  max_age: 604800
+  max_age: 86400
   ```
 
-  Switch to `mode: enforce` once TLS-RPT reports are clean, and change the
-  `id` whenever the file changes.
+  Set `MTA_STS_MODE=enforce` (max_age 604800) once TLS-RPT reports are
+  clean; `none` withdraws the policy.
 - TLS-RPT: `_smtp._tls.example.com. TXT "v=TLSRPTv1;
-  rua=mailto:tlsrpt@example.com"`.
+  rua=mailto:postmaster@example.com"` (the wizard suggests it).
 
 ## Backups and monitoring
 
@@ -240,7 +267,15 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   messages in/out per hour (24 h) and per day (30 days), daily reject /
   quarantine / virus shares of inbound attempts, and the top senders,
   recipients, client IPs and domains for 24 h or 7 days (full admins and
-  viewers only; junk deliveries are not in the trace).
+  viewers only; junk deliveries are not in the trace). Refusals at RCPT
+  (unknown recipient, relay denied, mailbox full, ...) and greylisting count
+  as inbound rejections too; past 20 per client address and minute they are
+  stored as one "N more rejections suppressed" row, so a dictionary attack
+  cannot flood the table.
+- **ClamAV verdict cache**: clean verdicts by SHA-256 of the whole message,
+  in memory, per process, 10,000 entries, 24 h; rmail sends clamd one
+  `VERSION` request every 10 minutes while mail flows and drops the cache
+  when the signature version changes or cannot be read.
 
 ## Run migrations
 
@@ -773,6 +808,7 @@ record is set at the provider of the server's IP, not in the domain's zone.
 | --- | --- |
 | `rmail serve` | Run all configured listeners |
 | `rmail check-config` | Validate the configuration without network or file access |
+| `rmail doctor` | All server checks as one OK/WARN/FAIL list with hints; exit 1 on any FAIL (`docker compose exec rmail rmail doctor`) |
 | `rmail healthcheck [target]` | Health check; targets include `http`, `database`, `smtp`, `imap`, `rspamd`, `clamav`, `redis`, `disk`, `quota` |
 | `rmail quota ...` | Show and set user and domain quotas |
 | `rmail backup create\|restore\|verify ...` | File backup, full restore into a new data directory, and verification of the data directory backups |

@@ -85,7 +85,7 @@ impl DkimKey {
         }
     }
 
-    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, DkimError> {
+    pub(crate) fn sign(&self, data: &[u8]) -> Result<Vec<u8>, DkimError> {
         match self {
             Self::Rsa(key) => {
                 let mut signature = vec![0; key.public().modulus_len()];
@@ -237,6 +237,19 @@ pub fn signature_header(
 /// Canonical header data: the selected fields (bottom-up per name) followed
 /// by the signature field itself with an empty `b=` and no trailing CRLF.
 pub(crate) fn header_hash_input(headers: &[&str], names: &[&str], signature: &str) -> Vec<u8> {
+    header_input(headers, names, signature, true)
+}
+
+/// [`header_hash_input`] with relaxed or simple (fields as they are)
+/// header canonicalization.
+fn header_input(headers: &[&str], names: &[&str], signature: &str, relaxed: bool) -> Vec<u8> {
+    let canonical = |field: &str| {
+        if relaxed {
+            relaxed_header(field)
+        } else {
+            field.to_owned()
+        }
+    };
     let mut used = vec![false; headers.len()];
     let mut data = Vec::new();
     for name in names {
@@ -247,11 +260,11 @@ pub(crate) fn header_hash_input(headers: &[&str], names: &[&str], signature: &st
             .find(|&i| !used[i] && field_name(headers[i]).eq_ignore_ascii_case(name.trim()))
         {
             used[index] = true;
-            data.extend_from_slice(relaxed_header(headers[index]).as_bytes());
+            data.extend_from_slice(canonical(headers[index]).as_bytes());
             data.extend_from_slice(b"\r\n");
         }
     }
-    data.extend_from_slice(relaxed_header(signature.trim_end_matches("\r\n")).as_bytes());
+    data.extend_from_slice(canonical(signature.trim_end_matches("\r\n")).as_bytes());
     data
 }
 
@@ -355,18 +368,57 @@ pub(crate) fn signature_tag(message: &[u8], name: &str) -> Option<String> {
     tag_value(field.split_once(':')?.1, name)
 }
 
-/// Verify the first `DKIM-Signature` of `message` (relaxed/relaxed, as
-/// [`signature_header`] writes it) with the key of one published DKIM TXT
-/// `record` (untrusted input). `Err` says why it does not verify.
+/// Verify the first `DKIM-Signature` of `message` with the key of one
+/// published DKIM TXT `record` (untrusted input). `Err` says why it does
+/// not verify.
 pub(crate) fn verify_with_record(message: &[u8], record: &str) -> Result<(), &'static str> {
-    let (headers, body) = split_message(message).ok_or("the message has no header")?;
-    let tag = |name| signature_tag(message, name);
-    let algorithm = tag("a").ok_or("the message has no DKIM signature")?;
-    if tag("c").as_deref() != Some("relaxed/relaxed") {
-        return Err("unsupported canonicalization");
+    verify_field(message, 0, record)
+}
+
+/// RFC 6376 3.4.3 simple body canonicalization.
+fn simple_body(body: &[u8]) -> Vec<u8> {
+    let mut out = body.to_vec();
+    while out.ends_with(b"\r\n\r\n") {
+        out.truncate(out.len() - 2);
     }
+    if !out.ends_with(b"\r\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+/// Verify the `DKIM-Signature` that is header field number `at` of
+/// `message` (simple or relaxed canonicalization, sha256, no `l=`) with the
+/// key of one published DKIM TXT `record`.
+pub(crate) fn verify_field(message: &[u8], at: usize, record: &str) -> Result<(), &'static str> {
+    let (headers, body) = split_message(message).ok_or("the message has no header")?;
+    let field = *headers
+        .get(at)
+        .filter(|field| field_name(field).eq_ignore_ascii_case("dkim-signature"))
+        .ok_or("the message has no DKIM signature")?;
+    let list = field.split_once(':').map_or("", |(_, value)| value);
+    let tag = |name| tag_value(list, name);
+    let algorithm = tag("a").ok_or("the message has no DKIM signature")?;
+    // A partial body signature would let anything be appended.
+    if tag("l").is_some() {
+        return Err("partial body signatures (l=) are not accepted");
+    }
+    let canonicalization = tag("c").unwrap_or_else(|| "simple/simple".to_owned());
+    let (header_c, body_c) = canonicalization
+        .split_once('/')
+        .unwrap_or((canonicalization.as_str(), "simple"));
+    let relaxed = match header_c {
+        "relaxed" => true,
+        "simple" => false,
+        _ => return Err("unsupported canonicalization"),
+    };
+    let canonical_body = match body_c {
+        "relaxed" => relaxed_body(body),
+        "simple" => simple_body(body),
+        _ => return Err("unsupported canonicalization"),
+    };
     let body_hash =
-        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(relaxed_body(body)));
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(canonical_body));
     if tag("bh").as_deref() != Some(body_hash.as_str()) {
         return Err("the body hash does not match");
     }
@@ -376,7 +428,6 @@ pub(crate) fn verify_with_record(message: &[u8], record: &str) -> Result<(), &'s
         .decode(tag("b").ok_or("the signature has no b= value")?)
         .map_err(|_| "the signature is not base64")?;
     // The signature field with its b= value removed (a `b=` that starts a tag).
-    let field = headers[0];
     let start = field
         .match_indices("b=")
         .find(|(i, _)| *i > 0 && matches!(field.as_bytes()[i - 1], b' ' | b'\t' | b'\n' | b';'))
@@ -385,7 +436,13 @@ pub(crate) fn verify_with_record(message: &[u8], record: &str) -> Result<(), &'s
         + 2;
     let end = field[start..].find(';').map_or(field.len(), |i| start + i);
     let unsigned = format!("{}{}", &field[..start], &field[end..]);
-    let data = header_hash_input(&headers[1..], &names, &unsigned);
+    let others: Vec<&str> = headers
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != at)
+        .map(|(_, field)| *field)
+        .collect();
+    let data = header_input(&others, &names, &unsigned, relaxed);
 
     let kind = tag_value(record, "k").unwrap_or_else(|| "rsa".to_owned());
     // RFC 6376 3.6.1: h= in the key record lists the hashes it may be used with.

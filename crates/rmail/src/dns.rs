@@ -14,7 +14,7 @@
 //!   answers are expected to set the truncation bit and arrive over TCP.
 //! - **No system configuration.** `/etc/resolv.conf`, search domains, DNS over
 //!   TLS/HTTPS, caching and negative caching are not implemented. The caller
-//!   supplies one server address per resolver.
+//!   supplies one server address per resolver; [`FailoverResolver`] chains several.
 //! - **No IDNA.** Names must already be ASCII A-labels; non-ASCII input is
 //!   rejected rather than silently converted.
 //! - **Only A, AAAA, MX, TXT, PTR and CNAME.** Other record types in an answer are
@@ -44,7 +44,8 @@ use std::fmt;
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -668,6 +669,165 @@ impl DnsResolver for UdpTcpResolver {
     }
 }
 
+/// Built-in last-resort resolver appended to `OUTBOUND_DNS_SERVER` (Cloudflare).
+pub const FALLBACK_SERVER: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+/// How long a server that failed is tried only after the others.
+pub const FAILURE_MEMORY: Duration = Duration::from_secs(30);
+
+/// Tries its servers in order: a timeout, SERVFAIL, REFUSED or transport
+/// error moves on to the next one, and the failing server is tried last for
+/// [`FAILURE_MEMORY`] so a dead primary does not cost every query a timeout.
+/// NXDOMAIN and empty answers are answers, never a reason to ask elsewhere.
+type FailingUntil = Mutex<Option<Instant>>;
+
+pub struct FailoverResolver {
+    /// Each server with the time until which it counts as failing.
+    servers: Vec<(Arc<dyn DnsResolver>, FailingUntil)>,
+}
+
+impl FailoverResolver {
+    pub fn new(servers: Vec<Arc<dyn DnsResolver>>) -> Self {
+        Self {
+            servers: servers.into_iter().map(|s| (s, Mutex::new(None))).collect(),
+        }
+    }
+}
+
+impl DnsResolver for FailoverResolver {
+    fn query<'a>(&'a self, name: &'a str, record_type: RecordType) -> DnsFuture<'a, Answer> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let marked = |slot: &Mutex<Option<Instant>>| {
+                slot.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some_and(|until| until > now)
+            };
+            let (up, down): (Vec<_>, Vec<_>) =
+                self.servers.iter().partition(|(_, slot)| !marked(slot));
+            let mut last = DnsError::Network;
+            for (server, slot) in up.into_iter().chain(down) {
+                let result = server.query(name, record_type).await;
+                let failed = matches!(
+                    result,
+                    Err(DnsError::Timeout
+                        | DnsError::ServFail
+                        | DnsError::Refused
+                        | DnsError::Network)
+                );
+                *slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                    failed.then(|| Instant::now() + FAILURE_MEMORY);
+                match result {
+                    Err(error) if failed => last = error,
+                    other => return other,
+                }
+            }
+            Err(last)
+        })
+    }
+
+    fn max_cname_depth(&self) -> usize {
+        self.servers
+            .first()
+            .map_or(DEFAULT_MAX_CNAME_DEPTH, |(s, _)| s.max_cname_depth())
+    }
+
+    fn max_mx_exchanges(&self) -> usize {
+        self.servers
+            .first()
+            .map_or(DEFAULT_MAX_MX_EXCHANGES, |(s, _)| s.max_mx_exchanges())
+    }
+}
+
+/// One `OUTBOUND_DNS_SERVER` entry: `ip` (port 53) or `ip:port`.
+pub fn parse_server(value: &str) -> Option<SocketAddr> {
+    if let Ok(address) = value.parse::<SocketAddr>() {
+        return (address.port() != 0).then_some(address);
+    }
+    value
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|address| SocketAddr::new(address, 53))
+}
+
+/// The comma-separated `OUTBOUND_DNS_SERVER` list, plus [`FALLBACK_SERVER`]
+/// when `fallback` is on and it is not listed. `None` when an entry is invalid
+/// or the list is empty.
+pub fn outbound_servers(value: &str, fallback: bool) -> Option<Vec<SocketAddr>> {
+    let mut servers = value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(parse_server)
+        .collect::<Option<Vec<_>>>()?;
+    if servers.is_empty() {
+        return None;
+    }
+    if fallback && !servers.iter().any(|s| s.ip() == FALLBACK_SERVER.ip()) {
+        servers.push(FALLBACK_SERVER);
+    }
+    Some(servers)
+}
+
+/// The general resolver from `OUTBOUND_DNS_SERVER` with failover to the
+/// built-in fallback unless `OUTBOUND_DNS_FALLBACK=off`. `Ok(None)` when the
+/// variable is not set.
+pub fn outbound_resolver(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn DnsResolver>>, &'static str> {
+    let Some(value) = lookup("OUTBOUND_DNS_SERVER") else {
+        return Ok(None);
+    };
+    let fallback =
+        !lookup("OUTBOUND_DNS_FALLBACK").is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
+    let servers = outbound_servers(&value, fallback).ok_or("invalid OUTBOUND_DNS_SERVER")?;
+    resolver_for(&servers).map(Some)
+}
+
+/// The resolver for DNSBL lookups: the first listed server only. Blocklist
+/// operators refuse or poison answers to public resolvers (127.255.255.x), so
+/// a failing primary makes these lookups fail open instead of failing over.
+pub fn dnsbl_resolver(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn DnsResolver>>, &'static str> {
+    let Some(value) = lookup("OUTBOUND_DNS_SERVER") else {
+        return Ok(None);
+    };
+    let server = dnsbl_server(&value).ok_or("invalid OUTBOUND_DNS_SERVER")?;
+    resolver_for(&[server]).map(Some)
+}
+
+/// The first listed server: never the built-in fallback, never a second one.
+pub fn dnsbl_server(value: &str) -> Option<SocketAddr> {
+    outbound_servers(value, false).map(|servers| servers[0])
+}
+
+fn resolver_for(servers: &[SocketAddr]) -> Result<Arc<dyn DnsResolver>, &'static str> {
+    // With a next server, a timeout moves on instead of retrying the same one.
+    let retries = if servers.len() > 1 {
+        0
+    } else {
+        DEFAULT_RETRIES
+    };
+    let mut resolvers = servers
+        .iter()
+        .map(|&server| {
+            UdpTcpResolver::new(ResolverConfig {
+                server,
+                retries,
+                ..ResolverConfig::default()
+            })
+            .map(|resolver| Arc::new(resolver) as Arc<dyn DnsResolver>)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "invalid OUTBOUND_DNS_SERVER")?;
+    Ok(if resolvers.len() == 1 {
+        resolvers.remove(0)
+    } else {
+        Arc::new(FailoverResolver::new(resolvers))
+    })
+}
+
 /// In-memory resolver used by tests and by callers that already have answers.
 ///
 /// This is not a cache: there is no TTL handling and missing names default to
@@ -1055,4 +1215,123 @@ fn random_query_id() -> Result<u16, DnsError> {
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
         .map_err(|_| DnsError::Network)?;
     Ok(u16::from_be_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts queries and answers each with a fixed result.
+    struct Fixed {
+        result: Result<Vec<Record>, DnsError>,
+        calls: AtomicUsize,
+    }
+
+    impl Fixed {
+        fn new(result: Result<Vec<Record>, DnsError>) -> Arc<Self> {
+            Arc::new(Self {
+                result,
+                calls: AtomicUsize::new(0),
+            })
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl DnsResolver for Fixed {
+        fn query<'a>(&'a self, _: &'a str, _: RecordType) -> DnsFuture<'a, Answer> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let result = self.result.clone().map(|records| Answer {
+                records,
+                authoritative: false,
+                truncated: false,
+            });
+            Box::pin(async move { result })
+        }
+    }
+
+    const IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
+    #[tokio::test]
+    async fn fails_over_on_transport_errors_and_remembers_the_failure() {
+        for error in [
+            DnsError::Timeout,
+            DnsError::ServFail,
+            DnsError::Network,
+            DnsError::Refused,
+        ] {
+            let primary = Fixed::new(Err(error));
+            let fallback = Fixed::new(Ok(vec![Record::A(IP)]));
+            let resolver = FailoverResolver::new(vec![primary.clone(), fallback.clone()]);
+            assert_eq!(resolver.a("x.example").await, Ok(vec![IP]));
+            assert_eq!((primary.calls(), fallback.calls()), (1, 1));
+            // Within FAILURE_MEMORY the primary is asked only after the fallback.
+            assert_eq!(resolver.a("y.example").await, Ok(vec![IP]));
+            assert_eq!((primary.calls(), fallback.calls()), (1, 2));
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_are_not_retried_elsewhere_and_all_failing_reports_the_last_error() {
+        let primary = Fixed::new(Err(DnsError::NxDomain));
+        let fallback = Fixed::new(Ok(vec![Record::A(IP)]));
+        let resolver = FailoverResolver::new(vec![primary.clone(), fallback.clone()]);
+        assert_eq!(resolver.a("x.example").await, Err(DnsError::NxDomain));
+        assert_eq!(fallback.calls(), 0);
+
+        let (first, second) = (
+            Fixed::new(Err(DnsError::Timeout)),
+            Fixed::new(Err(DnsError::ServFail)),
+        );
+        let resolver = FailoverResolver::new(vec![first.clone(), second.clone()]);
+        assert_eq!(resolver.a("x.example").await, Err(DnsError::ServFail));
+        // Both remembered as failing: both are still tried, in order.
+        assert_eq!(resolver.a("x.example").await, Err(DnsError::ServFail));
+        assert_eq!((first.calls(), second.calls()), (2, 2));
+    }
+
+    #[test]
+    fn server_lists_get_the_builtin_fallback_unless_listed_or_off() {
+        let s = |v: &str| v.parse::<SocketAddr>().unwrap();
+        assert_eq!(
+            outbound_servers("10.0.0.2", true),
+            Some(vec![s("10.0.0.2:53"), FALLBACK_SERVER])
+        );
+        assert_eq!(
+            outbound_servers(" 10.0.0.2:5353 , [2001:db8::1]:53 ", false),
+            Some(vec![s("10.0.0.2:5353"), s("[2001:db8::1]:53")])
+        );
+        assert_eq!(
+            outbound_servers("1.1.1.1:5353,10.0.0.2", true),
+            Some(vec![s("1.1.1.1:5353"), s("10.0.0.2:53")])
+        );
+        assert_eq!(
+            outbound_servers("2001:db8::53", false),
+            Some(vec![s("[2001:db8::53]:53")])
+        );
+        assert_eq!(
+            outbound_servers("[2001:db8::53]:5353, 2001:db8::54", true),
+            Some(vec![
+                s("[2001:db8::53]:5353"),
+                s("[2001:db8::54]:53"),
+                FALLBACK_SERVER
+            ])
+        );
+        assert_eq!(outbound_servers("10.0.0.2,nope", true), None);
+        assert_eq!(outbound_servers(" , ", true), None);
+        assert_eq!(outbound_servers("10.0.0.2:0", true), None);
+        assert!(outbound_resolver(|k| (k == "OUTBOUND_DNS_SERVER").then(|| "bad".into())).is_err());
+        assert!(outbound_resolver(|_| None).unwrap().is_none());
+    }
+
+    #[test]
+    fn dnsbl_lookups_use_only_the_primary_never_the_fallback() {
+        let s = |v: &str| v.parse::<SocketAddr>().unwrap();
+        assert_eq!(dnsbl_server("10.0.0.2, 1.1.1.1"), Some(s("10.0.0.2:53")));
+        assert_eq!(dnsbl_server("10.0.0.2"), Some(s("10.0.0.2:53")));
+        assert_eq!(dnsbl_server("nope"), None);
+        assert!(dnsbl_resolver(|_| None).unwrap().is_none());
+    }
 }

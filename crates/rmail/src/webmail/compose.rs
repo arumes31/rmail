@@ -40,6 +40,10 @@ pub(crate) struct SendRequest {
     pub(crate) forwarded_html: Option<ForwardedHtml>,
     /// Send later (unix seconds); see [`schedule_time`].
     pub(crate) send_at: Option<u64>,
+    /// Hold the message [`UNDO_SECS`] so "Undo" can still cancel it. The
+    /// server adds the delay: a client clock behind would make it past.
+    #[serde(default)]
+    pub(crate) undo: bool,
     /// Draft: the previous autosave of this message, replaced by the new one.
     /// Send: the draft to delete once the message is sent.
     #[serde(alias = "replace_uid")]
@@ -524,6 +528,9 @@ pub(crate) fn drop_draft(mailbox: &mut UserMailbox, uid: u32) {
     }
 }
 
+/// How long "Undo" can take a sent message back.
+pub(super) const UNDO_SECS: u64 = 10;
+
 /// How far ahead "Send later" may go (the queue's expiry then starts).
 pub(super) const MAX_SCHEDULE_SECS: u64 = 30 * 24 * 60 * 60;
 
@@ -540,13 +547,26 @@ pub(super) fn schedule_time(send_at: Option<u64>, now: u64) -> Result<Option<u64
     }
 }
 
+/// [`schedule_time`], and a send now held [`UNDO_SECS`] with `undo`; an
+/// explicit time wins.
+pub(super) fn send_time(
+    send_at: Option<u64>,
+    undo: bool,
+    now: u64,
+) -> Result<Option<u64>, &'static str> {
+    Ok(match schedule_time(send_at, now)? {
+        None if undo => Some(now + UNDO_SECS),
+        at => at,
+    })
+}
+
 pub(super) async fn send(
     State(state): State<Arc<WebmailState>>,
     headers: HeaderMap,
     Json(mut request): Json<SendRequest>,
 ) -> Response {
     let now = crate::util::unix_now();
-    let send_at = match schedule_time(request.send_at, now) {
+    let send_at = match send_time(request.send_at, request.undo, now) {
         Ok(at) => at,
         Err(problem) => return reply(StatusCode::BAD_REQUEST, problem),
     };
@@ -596,6 +616,21 @@ pub(super) async fn send(
     let mail_root = state.mail_root.clone();
     let mailbox = state.open_address(&address);
     let draft_uid = request.draft_uid;
+    // "Undo" finds the queued message by it among the scheduled ones.
+    let message_id = crate::mime::header(
+        &crate::mime::header_fields(crate::mime::split(&message).0),
+        "message-id",
+    )
+    .map(str::to_owned);
+    if request.undo {
+        // The queue polls every QUEUE_POLL_SECS: wake it when the hold ends,
+        // so the mail leaves (close to its Date header) once Undo expires.
+        let wake = services.wake.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(UNDO_SECS + 1)).await;
+            wake.notify_one();
+        });
+    }
     blocking(move || {
         services
             .submit_scheduled(runtime, grant, &sender, &recipients, &message, send_at)
@@ -614,7 +649,10 @@ pub(super) async fn send(
         if let (Some(uid), Ok(mut mailbox)) = (draft_uid, mailbox) {
             drop_draft(&mut mailbox, uid);
         }
-        Ok(Json(json!({ "sent": true, "send_at": send_at })).into_response())
+        Ok(
+            Json(json!({ "sent": true, "send_at": send_at, "message_id": message_id }))
+                .into_response(),
+        )
     })
     .await
 }
@@ -774,6 +812,7 @@ pub(super) async fn scheduled(
                     "send_at": job.created_at,
                     "to": field("to"),
                     "subject": field("subject"),
+                    "message_id": field("message-id"),
                 })
             })
             .collect();
@@ -814,14 +853,19 @@ pub(super) async fn cancel_scheduled(
             return Err(gone());
         }
         spool.remove(&job.id).map_err(|_| gone())?;
-        if file_copy(&mail_root, &address, "Drafts", &job.payload, &['D', 'S']).is_err() {
+        let filed = file_copy_named(&mail_root, &address, "Drafts", &job.payload, &['D', 'S']);
+        if filed.is_err() {
             eprintln!("webmail: could not file a cancelled message in Drafts");
         }
         let fields = crate::mime::header_fields(crate::mime::split(&job.payload).0);
         if let Some(id) = crate::mime::header(&fields, "message-id") {
             remove_sent_copy(&mut mailbox, id);
         }
-        Ok(Json(json!({ "cancelled": true })).into_response())
+        // Its UID lets "Undo" reopen the draft for editing.
+        let uid = filed
+            .ok()
+            .and_then(|unique| uid_of(&mailbox, "Drafts", &unique));
+        Ok(Json(json!({ "cancelled": true, "uid": uid })).into_response())
     })
     .await
 }

@@ -1,0 +1,361 @@
+//! Web Push "new mail" notifications for webmail. A push carries no payload
+//! at all: only the VAPID `Authorization` (RFC 8292, the server key JMAP
+//! push uses too), so the push service learns nothing about the mail; the
+//! service worker shows a generic notification. Subscriptions live in
+//! `rmail.webmail_push_subscriptions`; a background pass watches the INBOX
+//! of every subscribed account and pushes when a new UID appears, at most
+//! once per device and minute (claimed in PostgreSQL, so instances never
+//! push twice). Push service URLs must be `https` and resolve to public
+//! addresses, vetted again at every POST ([`crate::alerting::post_https`]).
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use super::*;
+
+/// Browsers one account may register.
+pub const MAX_DEVICES: i64 = 10;
+/// How often the pass looks at the subscribed INBOXes.
+const POLL: Duration = Duration::from_secs(15);
+/// Push POSTs in flight at once, server-wide.
+const MAX_POSTS: usize = 8;
+/// RFC 8030 TTL: a "new mail" ping older than an hour is not worth showing.
+const TTL_SECONDS: u32 = 3600;
+
+/// Register `endpoint` for `address`; false when the account already has
+/// [`MAX_DEVICES`] others.
+pub async fn subscribe(
+    pool: &sqlx::PgPool,
+    address: &str,
+    endpoint: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH added AS (\
+           INSERT INTO rmail.webmail_push_subscriptions (address, endpoint) \
+           SELECT $1, $2 WHERE (SELECT count(*) FROM rmail.webmail_push_subscriptions \
+                                WHERE address = $1) < $3 \
+           ON CONFLICT (address, endpoint) DO NOTHING RETURNING 1) \
+         SELECT EXISTS (SELECT 1 FROM added) OR EXISTS (\
+           SELECT 1 FROM rmail.webmail_push_subscriptions WHERE address = $1 AND endpoint = $2)",
+    )
+    .bind(address)
+    .bind(endpoint)
+    .bind(MAX_DEVICES)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn unsubscribe(
+    pool: &sqlx::PgPool,
+    address: &str,
+    endpoint: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM rmail.webmail_push_subscriptions WHERE address = $1 AND endpoint = $2")
+        .bind(address)
+        .bind(endpoint)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// The account's devices not pushed to in the last minute, marked pushed now.
+pub async fn claim(pool: &sqlx::PgPool, address: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE rmail.webmail_push_subscriptions SET last_push = now() \
+         WHERE address = $1 AND (last_push IS NULL OR last_push < now() - interval '1 minute') \
+         RETURNING endpoint",
+    )
+    .bind(address)
+    .fetch_all(pool)
+    .await
+}
+
+/// What a push's answer means for its subscription.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Delivered,
+    /// 404/410: the browser unsubscribed or the subscription expired.
+    Gone,
+    Failed,
+}
+
+pub fn outcome(answer: &Result<u16, String>) -> Outcome {
+    match answer {
+        Ok(200..=299) => Outcome::Delivered,
+        Ok(404 | 410) => Outcome::Gone,
+        _ => Outcome::Failed,
+    }
+}
+
+pub async fn record(
+    pool: &sqlx::PgPool,
+    address: &str,
+    endpoint: &str,
+    outcome: Outcome,
+) -> Result<(), sqlx::Error> {
+    let sql = match outcome {
+        Outcome::Delivered => {
+            "UPDATE rmail.webmail_push_subscriptions SET last_ok = now(), failures = 0 \
+             WHERE address = $1 AND endpoint = $2"
+        }
+        Outcome::Gone => {
+            "DELETE FROM rmail.webmail_push_subscriptions WHERE address = $1 AND endpoint = $2"
+        }
+        Outcome::Failed => {
+            "UPDATE rmail.webmail_push_subscriptions SET failures = failures + 1 \
+             WHERE address = $1 AND endpoint = $2"
+        }
+    };
+    sqlx::query(sql)
+        .bind(address)
+        .bind(endpoint)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// Header lines of a payload-less push to `endpoint`.
+fn push_headers(vapid: &crate::jmap::Vapid, contact: &str, endpoint: &str) -> Option<String> {
+    let now = i64::try_from(crate::util::unix_now()).unwrap_or(i64::MAX);
+    let authorization = crate::jmap::vapid_authorization(vapid, contact, endpoint, now)?;
+    Some(format!(
+        "User-Agent: rmail-webmail\r\nTTL: {TTL_SECONDS}\r\nUrgency: normal\r\nAuthorization: {authorization}\r\n"
+    ))
+}
+
+/// `(UIDVALIDITY, highest UID)` of the account's INBOX.
+fn inbox_mark(state: &WebmailState, address: &str) -> Option<(u32, u32)> {
+    // Opening creates a missing Maildir: never for a deleted mailbox.
+    let (user, domain) = address.split_once('@')?;
+    let path = crate::user_mailbox::user_maildir_path(
+        &state.mail_root,
+        &AuthenticatedUser {
+            username: user.to_owned(),
+            domain: Some(domain.to_owned()),
+        },
+    )
+    .ok()?;
+    if !path.is_dir() {
+        return None;
+    }
+    let mailbox = state.open_address(address).ok()?;
+    let snapshot = mailbox.snapshot("INBOX").ok()??;
+    Some((
+        snapshot.uid_validity,
+        snapshot.messages.last().map_or(0, |m| m.uid),
+    ))
+}
+
+impl WebmailState {
+    /// Start the push pass (with a database only).
+    pub fn spawn_push(self: &Arc<Self>) {
+        let Some(pool) = self.pool.clone() else {
+            return;
+        };
+        let state = self.clone();
+        tokio::spawn(async move {
+            let contact = format!(
+                "mailto:postmaster@{}",
+                state.authserv.as_deref().unwrap_or("localhost")
+            );
+            let mut vapid = None;
+            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_POSTS));
+            // Per address: the INBOX mark last seen (none yet: no push).
+            let mut seen: HashMap<String, (u32, u32)> = HashMap::new();
+            let mut tick = tokio::time::interval(POLL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if vapid.is_none() {
+                    vapid = crate::jmap::load_vapid(&pool).await.ok();
+                }
+                let Some(vapid) = vapid.as_ref() else {
+                    continue;
+                };
+                // Only enabled mailboxes with storage (as for shared mailboxes).
+                let Ok(addresses) = sqlx::query_scalar::<_, String>(
+                    "SELECT DISTINCT s.address FROM rmail.webmail_push_subscriptions s \
+                     JOIN rmail.identity_recipient_users u ON lower(u.address) = lower(s.address) \
+                     WHERE u.disabled IS NOT TRUE AND u.redirect_only IS NOT TRUE LIMIT 10000",
+                )
+                .fetch_all(&pool)
+                .await
+                else {
+                    continue;
+                };
+                seen.retain(|address, _| addresses.contains(address));
+                for address in addresses {
+                    let (inner, who) = (state.clone(), address.clone());
+                    let Ok(Some(mark)) =
+                        tokio::task::spawn_blocking(move || inbox_mark(&inner, &who)).await
+                    else {
+                        continue;
+                    };
+                    let before = seen.insert(address.clone(), mark);
+                    let new_mail =
+                        before.is_some_and(|(validity, uid)| validity == mark.0 && mark.1 > uid);
+                    if !new_mail {
+                        continue;
+                    }
+                    // Each POST in its own task (at most MAX_POSTS at once, each
+                    // bounded by post_https's 10 s): a slow push service never
+                    // delays other accounts or the next pass.
+                    for endpoint in claim(&pool, &address).await.unwrap_or_default() {
+                        let Some(headers) = push_headers(vapid, &contact, &endpoint) else {
+                            continue;
+                        };
+                        let (pool, address, slots) = (pool.clone(), address.clone(), slots.clone());
+                        tokio::spawn(async move {
+                            let Ok(_slot) = slots.acquire_owned().await else {
+                                return;
+                            };
+                            let answer =
+                                crate::alerting::post_https(&endpoint, &headers, b"").await;
+                            let _ = record(&pool, &address, &endpoint, outcome(&answer)).await;
+                        });
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// `{"key": VAPID public key (base64url) or null}`: what the browser
+/// subscribes with.
+/// With `?endpoint=`, also `"registered"`: whether this account has that
+/// browser's subscription (the settings switch shows on only then).
+pub(super) async fn push_key(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Query(query): Query<PushQuery>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(pool) = &state.pool else {
+        return Json(json!({ "key": null, "registered": false })).into_response();
+    };
+    let key = crate::jmap::load_vapid(pool).await.ok().map(|v| v.public);
+    let registered = match &query.endpoint {
+        Some(endpoint) => registered(pool, &address, endpoint).await.unwrap_or(false),
+        None => false,
+    };
+    Json(json!({ "key": key, "registered": registered })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct PushQuery {
+    endpoint: Option<String>,
+}
+
+/// Whether `address` has registered `endpoint`.
+pub async fn registered(
+    pool: &sqlx::PgPool,
+    address: &str,
+    endpoint: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM rmail.webmail_push_subscriptions \
+         WHERE address = $1 AND endpoint = $2)",
+    )
+    .bind(address)
+    .bind(endpoint)
+    .fetch_one(pool)
+    .await
+}
+
+#[derive(Deserialize)]
+pub(super) struct PushRequest {
+    endpoint: String,
+}
+
+/// Turn notifications on for this browser.
+pub(super) async fn push_subscribe(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<PushRequest>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(pool) = &state.pool else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "notifications are not available",
+        );
+    };
+    let Some(url) = crate::jmap::push_url(&request.endpoint) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "the push address must be an https:// URL",
+        );
+    };
+    if crate::jmap::vet_url(&url).await.is_err() {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "the push address is not a public server",
+        );
+    }
+    match subscribe(pool, &address, &request.endpoint).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => reply(
+            StatusCode::CONFLICT,
+            "notifications are already on for 10 browsers; turn one off first",
+        ),
+        Err(_) => reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the database is unavailable",
+        ),
+    }
+}
+
+/// Turn notifications off for this browser.
+pub(super) async fn push_unsubscribe(
+    State(state): State<Arc<WebmailState>>,
+    headers: HeaderMap,
+    Json(request): Json<PushRequest>,
+) -> Response {
+    let Some(address) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(pool) = &state.pool else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    match unsubscribe(pool, &address, &request.endpoint).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the database is unavailable",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_answers_map_to_keep_drop_or_count() {
+        assert_eq!(outcome(&Ok(201)), Outcome::Delivered);
+        assert_eq!(outcome(&Ok(410)), Outcome::Gone);
+        assert_eq!(outcome(&Ok(404)), Outcome::Gone);
+        assert_eq!(outcome(&Ok(429)), Outcome::Failed);
+        assert_eq!(outcome(&Err("timeout".into())), Outcome::Failed);
+    }
+
+    #[tokio::test]
+    async fn private_push_services_are_refused() {
+        for endpoint in [
+            "https://127.0.0.1/p",
+            "https://[::1]/p",
+            "https://10.0.0.1/p",
+        ] {
+            assert!(
+                crate::alerting::post_https(endpoint, "", b"")
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(crate::jmap::push_url("http://push.example/p").is_none());
+    }
+}

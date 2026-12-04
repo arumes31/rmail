@@ -665,9 +665,62 @@
       main.appendChild(banner);
     }
     main.appendChild(overviewTiles(overview));
+    if (!domainSession()) main.appendChild(doctorPanel());
     if (thresholds) main.appendChild(thresholdPanel(thresholds));
     main.appendChild(topPanel());
     main.appendChild(livePanel());
+  }
+
+  // "Doctor": every server check in one OK/WARN/FAIL list, and the mail flow
+  // test (outbound and inbound) for one domain.
+  function doctorPanel() {
+    const box = section("doctor");
+    const results = node("div");
+    const flow = node("div");
+    const run = async () => {
+      results.replaceChildren(node("div", "adm-listempty", t("Checking...")));
+      try {
+        const report = await api("/doctor");
+        const rows = report.checks.map((check) => ({
+          check: check.check,
+          state: { ok: "ok", warn: "warning", fail: "failed" }[check.status] || check.status,
+          detail: check.detail,
+          fix: t(check.hint || ""),
+        }));
+        results.replaceChildren(
+          buildTable(
+            [
+              { key: "check", label: "Check", width: "22%" },
+              { key: "state", label: "State", width: "10%", status: true },
+              { key: "detail", label: "Finding" },
+              { key: "fix", label: "How to fix" },
+            ],
+            rows
+          )
+        );
+      } catch (error) {
+        results.replaceChildren();
+        handleError(error);
+      }
+    };
+    const actions = [{ label: "Run doctor", icon: "Health", run }];
+    if (session.role !== "viewer") {
+      actions.push({
+        label: "Test mail flow",
+        icon: "Mail",
+        run: async () => {
+          try {
+            const domains = ((await api("/domains")).domains || []).filter((d) => !d.disabled).map((d) => d.name);
+            if (!domains.length) return toast("Add an accepted domain first.", "warning");
+            setupTestDialog(domains[0], flow, { domains, inbound: true });
+          } catch (error) {
+            handleError(error);
+          }
+        },
+      });
+    }
+    box.append(toolbar(actions), node("p", "adm-hint", t("Checks configuration, database, certificate, DNS, blocklists, disks, backups, queue, sidecars and alerting.")), results, flow);
+    return box;
   }
 
   function alertsUnreachableBanner(delivery) {
@@ -1298,7 +1351,7 @@
       filterBar(quarantineFilter, [
         ["sender", "Sender", input("text")],
         ["recipient", "Recipient", input("email")],
-        ["reason", "Reason", choice([["", "Any reason"], ["phishing", "phishing"], ["score", "spam score"], ["other", "other"]])],
+        ["reason", "Reason", choice([["", "Any reason"], ["phishing", "phishing"], ["score", "spam score"], ["policy", "mail rule (admin policy)"], ["other", "other"]])],
         ["min_score", "Score from", input("number")],
         ["since", "Held from", input("date")],
         ["until", "Held until", input("date")],
@@ -2795,7 +2848,48 @@
     main.appendChild(form);
   }
 
-  const traceFilter = { sender: "", recipient: "", message_id: "", mailbox: "", days: "7" };
+  const traceFilter = { sender: "", recipient: "", message_id: "", ip: "", from: "", to: "", mailbox: "", days: "7" };
+
+  // datetime-local value (browser time) -> Unix seconds for the trace API.
+  const unixSeconds = (value) => (value ? String(Math.floor(new Date(value).getTime() / 1000)) : "");
+
+  // "3 min after the first event" style offsets for the timeline.
+  function offset(seconds) {
+    if (seconds < 60) return t("+{n} s", { n: seconds });
+    if (seconds < 3600) return t("+{n} min", { n: Math.round(seconds / 60) });
+    if (seconds < 86400) return t("+{n} h", { n: Math.round(seconds / 360) / 10 });
+    return t("+{n} days", { n: Math.round(seconds / 8640) / 10 });
+  }
+
+  // Every event of one message as a vertical timeline in the detail pane.
+  async function traceTimeline(pane, messageId) {
+    const section = node("section", "adm-details__section");
+    section.appendChild(node("h4", "", t("Timeline")));
+    const status = node("p", "adm-hint", t("Loading..."));
+    section.appendChild(status);
+    pane.appendChild(section);
+    let data;
+    try {
+      data = await api(`/trace/timeline?${new URLSearchParams({ message_id: messageId })}`);
+    } catch (error) {
+      status.textContent = error.message;
+      return;
+    }
+    status.textContent = t("State: {state}", { state: t(data.state) });
+    const list = node("ol", "adm-timeline");
+    const first = data.events.length ? Date.parse(data.events[0].at) : 0;
+    for (const event of data.events) {
+      const item = node("li", "adm-timeline__item");
+      item.dataset.state = event.event;
+      const when = node("div", "adm-timeline__when", `${event.at.replace("T", " ").replace("Z", " UTC")} (${offset(Math.round((Date.parse(event.at) - first) / 1000))})`);
+      const what = node("div", "adm-timeline__what", `${t(event.event)} - ${event.direction}${event.recipients.length ? `: ${event.recipients.join(", ")}` : ""}`);
+      item.append(when, what);
+      if (event.why) item.appendChild(node("div", "adm-timeline__why", t(event.why)));
+      if (event.detail) item.appendChild(node("div", "adm-timeline__detail", event.detail));
+      list.appendChild(item);
+    }
+    section.appendChild(list);
+  }
 
   async function loadTrace(main, mode) {
     const form = node("form", "adm-form adm-tracebar");
@@ -2809,6 +2903,9 @@
       add("sender", "Sender", "email");
       add("recipient", "Recipient", "email");
       add("message_id", "Message-ID");
+      add("ip", "Client IP");
+      add("from", "From", "datetime-local");
+      add("to", "Before", "datetime-local");
     }
     const days = document.createElement("select");
     days.className = "mt-select";
@@ -2852,7 +2949,14 @@
       }
       events.sort((a, b) => b.at.localeCompare(a.at));
     } else {
-      events = (await query({ sender: traceFilter.sender, recipient: traceFilter.recipient, message_id: traceFilter.message_id })).events;
+      events = (await query({
+        sender: traceFilter.sender,
+        recipient: traceFilter.recipient,
+        message_id: traceFilter.message_id,
+        ip: traceFilter.ip,
+        from: unixSeconds(traceFilter.from),
+        to: unixSeconds(traceFilter.to),
+      })).events;
     }
     const rows = events.map((event, index) => ({
       id: index,
@@ -2861,15 +2965,17 @@
       direction: event.direction,
       sender: event.sender,
       recipients: event.recipients.join(", "),
+      why: event.why ? t(event.why) : "",
       subject: event.subject || "(no subject)",
       event,
     }));
     const view = listView(
       [
-        { key: "at", label: "Time (UTC)", width: "16%" },
-        { key: "state", label: "Event", width: "11%", status: true },
-        { key: "sender", label: "Sender", width: "22%" },
-        { key: "recipients", label: "Recipients", width: "24%" },
+        { key: "at", label: "Time (UTC)", width: "14%" },
+        { key: "state", label: "Event", width: "9%", status: true },
+        { key: "sender", label: "Sender", width: "17%" },
+        { key: "recipients", label: "Recipients", width: "18%" },
+        { key: "why", label: "Why", width: "24%" },
         { key: "subject", label: "Subject" },
       ],
       rows,
@@ -2880,20 +2986,13 @@
           ["Time (UTC)", row.at],
           ["Sender", row.sender],
           ["Recipients", row.recipients],
+          ["Client IP", row.event.client_ip || "-"],
           ["Message-ID", row.event.message_id || "-"],
+          ["Why", row.why || "-"],
           ["Details", row.event.detail || "-"],
         ]);
-        if (row.event.message_id) {
-          const follow = node("button", "mt-btn", t("Show every event of this message"));
-          follow.type = "button";
-          follow.addEventListener("click", () => {
-            traceFilter.sender = "";
-            traceFilter.recipient = "";
-            traceFilter.message_id = row.event.message_id;
-            navigate("mailflow/messagetrace");
-          });
-          pane.appendChild(follow);
-        }
+        // Refusals before DATA have no Message-ID: the row is all there is.
+        if (row.event.message_id) traceTimeline(pane, row.event.message_id);
       }
     );
     main.appendChild(view.element);
@@ -3516,11 +3615,27 @@
 
   // "Test setup": DNS, DKIM signature, certificate and an optional real test
   // message; the results replace `host`, the message state is polled ~2 minutes.
-  function setupTestDialog(domain, host) {
+  // `options.domains` adds a domain choice; `options.inbound` preselects the inbound probe.
+  function setupTestDialog(domain, host, options = {}) {
     const wrapper = node("div", "adm-form adm-form--dialog");
-    wrapper.appendChild(node("p", "adm-hint", t("Checks {domain} with what this server sees itself; nothing is sent to outside checking services.", { domain })));
+    let choice;
+    if (options.domains) {
+      choice = document.createElement("select");
+      choice.className = "mt-select";
+      for (const name of options.domains) {
+        const option = node("option", "", name);
+        option.value = name;
+        choice.appendChild(option);
+      }
+      choice.value = domain;
+      field(wrapper, "Domain", choice);
+      wrapper.appendChild(node("p", "adm-hint", t("Checks the domain with what this server sees itself; nothing is sent to outside checking services.")));
+    } else {
+      wrapper.appendChild(node("p", "adm-hint", t("Checks {domain} with what this server sees itself; nothing is sent to outside checking services.", { domain })));
+    }
     const sendTo = field(wrapper, "Send a test message to", input("email", ""), "Optional: an address outside this server. The message is real mail; at most 5 per hour.");
     const from = field(wrapper, "Sender", input("email", ""), "Optional: an existing mailbox of the domain. Default: its postmaster address.");
+    const inbound = checkbox(wrapper, "Also test receiving: send a probe to the domain's public MX (deleted on arrival)", options.inbound);
     showDialog({
       title: "Test setup",
       body: wrapper,
@@ -3532,7 +3647,8 @@
         host.replaceChildren(node("div", "adm-listempty", t("Testing...")));
         let result;
         try {
-          result = await api("/setup-test", "POST", { domain, send_to: sendTo.value.trim() || undefined, from: from.value.trim() || undefined }, controller.signal);
+          if (choice) domain = choice.value;
+          result = await api("/setup-test", "POST", { domain, send_to: sendTo.value.trim() || undefined, from: from.value.trim() || undefined, inbound: inbound.checked }, controller.signal);
         } catch (error) {
           // A discarded run (newer run, other domain) shows nothing.
           if (!current()) return true;

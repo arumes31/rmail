@@ -836,12 +836,10 @@ impl RecipientSink for SubmitSink {
             .block_on(auth.authenticate_mail_client(login, password))
         {
             Ok(Some(grant)) => grant,
-            Ok(None)
-            | Err(
-                SmtpAuthError::InvalidInput
-                | SmtpAuthError::LimitExceeded
-                | SmtpAuthError::UnsupportedCredential,
-            ) => {
+            // Size or cost limits: no password verdict, not counted as spraying.
+            Err(SmtpAuthError::LimitExceeded) => return AuthResult::Rejected,
+            Ok(None) | Err(SmtpAuthError::InvalidInput | SmtpAuthError::UnsupportedCredential) => {
+                throttle.fail_login(&keys);
                 return AuthResult::Rejected;
             }
             Err(_) => {
@@ -1036,6 +1034,9 @@ impl SubmitSink {
             let mut prefix = outcome.headers.clone();
             if outcome.junk {
                 prefix.insert_str(0, &format!("{}: junk\r\n", crate::spam_policy::JUNK_HEADER));
+            }
+            if outcome.quarantine {
+                prefix.insert_str(0, crate::quarantine_store::POLICY_HOLD);
             }
             let mut held = prefix.into_bytes();
             held.extend_from_slice(message);

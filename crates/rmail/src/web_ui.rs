@@ -93,7 +93,7 @@ const WEB_MANIFEST: &str = include_str!("../../../web/mail/manifest.webmanifest"
 const ICON_192: &[u8] = include_bytes!("../../../web/mail/icon-192.png");
 const ICON_512: &[u8] = include_bytes!("../../../web/mail/icon-512.png");
 
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; frame-src 'self' blob:; \
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; frame-src 'self' blob:; media-src blob:; \
 style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; \
 object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -499,6 +499,8 @@ mod tests {
             .unwrap();
         assert!(policy.contains("script-src 'self'"));
         assert!(!policy.contains("unsafe-inline"));
+        // Audio and video previews play from blob: URLs only.
+        assert!(policy.contains("media-src blob:;"));
         assert_eq!(response.headers()["x-frame-options"], "DENY");
     }
 }

@@ -404,6 +404,20 @@ fn migrations() -> Migrator {
             false,
         ),
         Migration::new(
+            57,
+            "login known ips".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0057_login_known_ips.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            58,
+            "webmail push subscriptions".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0058_webmail_push_subscriptions.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
             59,
             "mailbox resources".into(),
             MigrationType::Simple,
@@ -414,6 +428,16 @@ fn migrations() -> Migrator {
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");
     migrator
+}
+
+/// The newest migration this build carries.
+pub fn latest() -> i64 {
+    migrations()
+        .migrations
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .unwrap_or(0)
 }
 
 /// Explicit maintenance operation. Serving never invokes this function.
@@ -458,7 +482,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        // 57..=58 are taken by parallel branches.
-        assert_eq!(versions, (1..=56).chain([59]).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=59).collect::<Vec<_>>());
     }
 }

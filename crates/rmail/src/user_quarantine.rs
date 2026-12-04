@@ -2,7 +2,20 @@
 //!
 //! Users sign in with their mailbox address and password (the same check as
 //! SMTP AUTH, throttled) and see only their own share of held mail. A digest
-//! links to `/quarantine/`; a forwarded digest cannot release anything.
+//! links to `/quarantine/`.
+//!
+//! With a server secret (`RMAIL_SECRET_KEY_FILE`), each spam-class item in a
+//! digest also gets a one-click release link: an HMAC token (key derived from
+//! the secret) over the item id, the recipient, the action "release" and an
+//! expiry 7 days out. The link opens a confirm page; a GET changes nothing.
+//! The page's POST (the token is the CSRF proof, plus a same-origin check)
+//! releases only that recipient's share and trains it as ham. Each link works
+//! once: used (item, recipient) pairs are remembered here until they expire,
+//! and a released share is gone from the quarantine everywhere. Only rspamd
+//! spam holds (`score`) get links and the endpoint refuses everything else:
+//! phishing verdicts, mail-rule (admin policy) holds and imported entries.
+//! Infected mail is never held. Whoever holds a digest (also a forward of it)
+//! can release those listed messages to the original recipient, nothing else.
 //!
 //! ```text
 //! POST   /api/v1/user/session                {"login","password"} -> {"token","address"}
@@ -16,6 +29,8 @@
 //!                                            (one-time code from an admin's "sign in as")
 //! POST   /api/v1/user/quarantine/{id}/release
 //! DELETE /api/v1/user/quarantine/{id}
+//! GET    /api/v1/user/quarantine/link?t=      digest link: confirm page (HTML)
+//! POST   /api/v1/user/quarantine/link         t=<token> (form): release that one message
 //! ```
 
 use std::collections::HashMap;
@@ -337,6 +352,10 @@ pub struct UserQuarantineState {
     codes: Mutex<HashMap<[u8; 32], PendingImpersonation>>,
     /// Where JMAP push subscriptions live: they end with their session.
     pool: std::sync::OnceLock<sqlx::PgPool>,
+    /// Digest release links: their key (none without a server secret) and
+    /// the (item, recipient) pairs already released, until their expiry.
+    link_key: Option<ring::hmac::Key>,
+    used_links: Mutex<HashMap<(String, String), u64>>,
     /// Test seam: the re-check verdict for grantless sessions (None = skip).
     #[cfg(test)]
     revalidate_for_test: Mutex<Option<Result<bool, crate::smtp_auth::SmtpAuthError>>>,
@@ -356,8 +375,51 @@ impl UserQuarantineState {
             sessions: Sessions::default(),
             codes: Mutex::default(),
             pool: std::sync::OnceLock::new(),
+            link_key: release_link_key(),
+            used_links: Mutex::default(),
             #[cfg(test)]
             revalidate_for_test: Mutex::new(None),
+        }
+    }
+
+    /// Digest links signed and checked with `key` (tests).
+    #[cfg(test)]
+    fn with_link_key(mut self, key: ring::hmac::Key) -> Self {
+        self.link_key = Some(key);
+        self
+    }
+
+    /// The claim of a valid, unexpired release link.
+    fn link_claim(&self, token: &str) -> Option<ReleaseClaim> {
+        verify_release_token(self.link_key.as_ref()?, token, crate::util::unix_now())
+    }
+
+    /// Mark a link's share used; false when it already was (or, under a
+    /// flood of links, when no more can be remembered: refuse, never forget).
+    fn claim_link(&self, claim: &ReleaseClaim, now: u64) -> bool {
+        let Ok(mut used) = self.used_links.lock() else {
+            return false;
+        };
+        if used.len() >= MAX_USED_LINKS {
+            used.retain(|_, expires| *expires >= now);
+            if used.len() >= MAX_USED_LINKS {
+                return false;
+            }
+        }
+        used.insert((claim.id.clone(), claim.recipient.clone()), claim.expires)
+            .is_none()
+    }
+
+    fn link_used(&self, claim: &ReleaseClaim) -> bool {
+        self.used_links.lock().map_or(true, |used| {
+            used.contains_key(&(claim.id.clone(), claim.recipient.clone()))
+        })
+    }
+
+    /// Forget a claim whose release did not happen (store unavailable).
+    fn unclaim_link(&self, claim: &ReleaseClaim) {
+        if let Ok(mut used) = self.used_links.lock() {
+            used.remove(&(claim.id.clone(), claim.recipient.clone()));
         }
     }
 
@@ -413,6 +475,10 @@ impl UserQuarantineState {
                 post(revoke_other_sessions),
             )
             .route("/api/v1/user/quarantine", get(list))
+            .route(
+                "/api/v1/user/quarantine/link",
+                get(link_page).post(link_release),
+            )
             .route("/api/v1/user/quarantine/{id}/release", post(release))
             .route("/api/v1/user/quarantine/{id}", delete(remove))
             .layer(axum::extract::DefaultBodyLimit::max(4096))
@@ -751,12 +817,16 @@ async fn login(
         .await
     {
         Ok(Some(grant)) => grant,
+        // Size or cost limits: no password verdict, not counted as spraying.
+        Err(crate::smtp_auth::SmtpAuthError::LimitExceeded) => {
+            return reply(StatusCode::UNAUTHORIZED, "wrong address or password");
+        }
         Ok(None)
         | Err(
             crate::smtp_auth::SmtpAuthError::InvalidInput
-            | crate::smtp_auth::SmtpAuthError::LimitExceeded
             | crate::smtp_auth::SmtpAuthError::UnsupportedCredential,
         ) => {
+            state.throttle.fail_login(&keys);
             return reply(StatusCode::UNAUTHORIZED, "wrong address or password");
         }
         Err(_) => {
@@ -929,6 +999,10 @@ fn store_error(error: QuarantineError) -> Response {
         QuarantineError::Unavailable => {
             reply(StatusCode::SERVICE_UNAVAILABLE, "quarantine unavailable")
         }
+        QuarantineError::Published => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "released, but the held copy could not be removed",
+        ),
     }
 }
 
@@ -992,6 +1066,273 @@ async fn act(
     }
 }
 
+/// How long a digest release link works.
+pub const RELEASE_LINK_SECS: u64 = 7 * 24 * 3600;
+const RELEASE_LINK_CONTEXT: &str = "quarantine-release-link";
+/// Used links remembered at most (each for up to 7 days).
+const MAX_USED_LINKS: usize = 100_000;
+const MAX_TOKEN_CHARS: usize = 2048;
+
+/// The release-link key derived from the server secret; `None` without one.
+fn release_link_key() -> Option<ring::hmac::Key> {
+    crate::secret_box::mac_key(RELEASE_LINK_CONTEXT)
+        .ok()
+        .flatten()
+}
+
+const LINK_BASE64: base64::engine::GeneralPurpose =
+    base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+/// What a valid release link allows: releasing `id` to `recipient`.
+#[derive(Debug, PartialEq, Eq)]
+struct ReleaseClaim {
+    id: String,
+    recipient: String,
+    expires: u64,
+}
+
+/// `payload.tag`, both base64url: the payload names action, item,
+/// recipient and expiry, the tag is the HMAC over it.
+fn release_token(key: &ring::hmac::Key, id: &str, recipient: &str, expires: u64) -> String {
+    use base64::Engine as _;
+    let payload = format!(
+        "release\n{id}\n{}\n{expires}",
+        recipient.to_ascii_lowercase()
+    );
+    let tag = ring::hmac::sign(key, payload.as_bytes());
+    format!(
+        "{}.{}",
+        LINK_BASE64.encode(payload),
+        LINK_BASE64.encode(tag.as_ref())
+    )
+}
+
+fn verify_release_token(key: &ring::hmac::Key, token: &str, now: u64) -> Option<ReleaseClaim> {
+    use base64::Engine as _;
+    if token.len() > MAX_TOKEN_CHARS {
+        return None;
+    }
+    let (payload, tag) = token.split_once('.')?;
+    let payload = LINK_BASE64.decode(payload).ok()?;
+    ring::hmac::verify(key, &payload, &LINK_BASE64.decode(tag).ok()?).ok()?;
+    let text = String::from_utf8(payload).ok()?;
+    let mut fields = text.split('\n');
+    let (action, id, recipient, expires) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    );
+    let expires: u64 = expires.parse().ok()?;
+    (action == "release" && fields.next().is_none() && expires >= now).then(|| ReleaseClaim {
+        id: id.to_owned(),
+        recipient: recipient.to_owned(),
+        expires,
+    })
+}
+
+/// Only spam-score holds of this recipient may be released from a link.
+/// Positive provenance only: the spam filter held it (see `SPAM_HOLD`).
+fn link_releasable(held: &crate::quarantine_store::HeldMessage, recipient: &str) -> bool {
+    held.spam_hold
+        && held
+            .recipients
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(recipient))
+}
+
+/// The POST comes from a page of this server (`Origin` names the `Host`).
+fn same_origin(headers: &HeaderMap) -> bool {
+    let text = |name| {
+        headers
+            .get(name)
+            .and_then(|v: &header::HeaderValue| v.to_str().ok())
+    };
+    let (Some(origin), Some(host)) = (text(header::ORIGIN), text(header::HOST)) else {
+        return false;
+    };
+    origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+}
+
+/// A small self-contained HTML page: no script, nothing remote, not cached.
+/// `token` adds the release button (a POST form back to this page).
+fn link_page_response(
+    status: StatusCode,
+    title: &str,
+    text: &str,
+    token: Option<&str>,
+) -> Response {
+    let escape = crate::activesync::escape_html;
+    // The token is base64url and '.', checked before it gets here.
+    let form = token.map_or_else(String::new, |token| {
+        format!(
+            "<form method=\"post\" action=\"/api/v1/user/quarantine/link\">\
+             <input type=\"hidden\" name=\"t\" value=\"{token}\">\
+             <button type=\"submit\">Release to my inbox</button></form>"
+        )
+    });
+    let body = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{title}</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:40em;\
+         margin:3em auto;padding:0 1em}}button{{font:inherit;padding:.5em 1.2em}}\
+         dd{{margin:0 0 .8em}}</style></head><body><h1>{title}</h1>{text}{form}\
+         <p><a href=\"/quarantine/\">Open the quarantine page</a></p></body></html>",
+        title = escape(title),
+    );
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            // `same-origin`, not `no-referrer`: the latter makes the form's
+            // Origin header "null" and the POST would fail its check.
+            (header::REFERRER_POLICY, "same-origin"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+            ),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn invalid_link() -> Response {
+    link_page_response(
+        StatusCode::FORBIDDEN,
+        "Link not valid",
+        "<p>This release link is invalid or has expired. Sign in to the quarantine page to review held mail.</p>",
+        None,
+    )
+}
+
+fn link_gone() -> Response {
+    link_page_response(
+        StatusCode::GONE,
+        "Nothing to release",
+        "<p>This message was already released or deleted, or it cannot be released from a link.</p>",
+        None,
+    )
+}
+
+fn link_unavailable() -> Response {
+    link_page_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Try again later",
+        "<p>The quarantine is not available right now. Please try again later.</p>",
+        None,
+    )
+}
+
+/// The held message of a link, when this recipient may release it from one;
+/// else the page to show.
+async fn link_target(
+    state: &UserQuarantineState,
+    claim: &ReleaseClaim,
+) -> Result<crate::quarantine_store::HeldMessage, fn() -> Response> {
+    let store = state.store.clone();
+    let id = claim.id.clone();
+    match tokio::task::spawn_blocking(move || store.get(&id)).await {
+        Ok(Ok(held)) if link_releasable(&held, &claim.recipient) => Ok(held),
+        Ok(Ok(_)) | Ok(Err(QuarantineError::NotFound | QuarantineError::Invalid)) => Err(link_gone),
+        _ => Err(link_unavailable),
+    }
+}
+
+#[derive(Deserialize)]
+struct LinkQuery {
+    t: String,
+}
+
+/// GET of a digest link: what would be released, and the button. Changes nothing.
+async fn link_page(
+    State(state): State<Arc<UserQuarantineState>>,
+    axum::extract::Query(query): axum::extract::Query<LinkQuery>,
+) -> Response {
+    let Some(claim) = state.link_claim(&query.t) else {
+        return invalid_link();
+    };
+    let held = match link_target(&state, &claim).await {
+        Ok(held) => held,
+        Err(page) => return page(),
+    };
+    if state.link_used(&claim) {
+        return link_gone();
+    }
+    let escape = crate::activesync::escape_html;
+    let text = format!(
+        "<p>This message to {} was held as suspected spam. Release it only if you trust it.</p>\
+         <dl><dt>From</dt><dd>{}</dd><dt>Subject</dt><dd>{}</dd></dl>",
+        escape(&claim.recipient),
+        escape(&held.sender),
+        escape(&held.subject),
+    );
+    link_page_response(
+        StatusCode::OK,
+        "Release this message?",
+        &text,
+        Some(&query.t),
+    )
+}
+
+/// POST of the confirm page: release that one share, train it as ham.
+async fn link_release(
+    State(state): State<Arc<UserQuarantineState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let token = url::form_urlencoded::parse(&body)
+        .find(|(key, _)| key == "t")
+        .map(|(_, value)| value.into_owned());
+    let Some(claim) = token.as_deref().and_then(|token| state.link_claim(token)) else {
+        return invalid_link();
+    };
+    if !same_origin(&headers) {
+        return link_page_response(
+            StatusCode::FORBIDDEN,
+            "Not released",
+            "<p>Open the link from your digest again and use the button on that page.</p>",
+            None,
+        );
+    }
+    if let Err(page) = link_target(&state, &claim).await {
+        return page();
+    }
+    if !state.claim_link(&claim, crate::util::unix_now()) {
+        return link_gone();
+    }
+    let store = state.store.clone();
+    let (id, recipient) = (claim.id.clone(), claim.recipient.clone());
+    match tokio::task::spawn_blocking(move || store.release(&id, Some(&recipient))).await {
+        Ok(Ok(())) => link_page_response(
+            StatusCode::OK,
+            "Released",
+            "<p>The message is on its way to your inbox. It also teaches the spam filter that mail like this is wanted.</p>",
+            None,
+        ),
+        Ok(Err(QuarantineError::NotFound | QuarantineError::Invalid)) => link_gone(),
+        // Queued, only the held copy is left over: the link stays used.
+        Ok(Err(QuarantineError::Published)) => link_page_response(
+            StatusCode::OK,
+            "Released",
+            "<p>The message is on its way to your inbox. Its copy in the quarantine could not be removed yet; ignore it if it still shows there.</p>",
+            None,
+        ),
+        // Nothing was queued: the link may be used again.
+        Ok(Err(QuarantineError::Unavailable)) => {
+            state.unclaim_link(&claim);
+            link_unavailable()
+        }
+        // Unknown whether it was queued: keep the claim, never release twice.
+        Err(_) => link_unavailable(),
+    }
+}
+
 /// Digest settings: `QUARANTINE_DIGEST_HOURS` (default 24, 0 = off).
 pub fn digest_interval(
     lookup: impl Fn(&str) -> Option<String>,
@@ -1005,12 +1346,14 @@ pub fn digest_interval(
     Ok((hours > 0).then(|| Duration::from_secs(hours * 3600)))
 }
 
-/// Build one digest message for `recipient` (plain text, CRLF).
+/// Build one digest message for `recipient` (plain text, CRLF). With
+/// `links` (the release-link key) spam-class items get a release link.
 pub fn digest_message(
     hostname: &str,
     recipient: &str,
     held: &[crate::quarantine_store::HeldMessage],
     now: u64,
+    links: Option<&ring::hmac::Key>,
 ) -> Vec<u8> {
     let clean = |s: &str| {
         s.chars()
@@ -1034,6 +1377,14 @@ pub fn digest_message(
                 .score
                 .map_or_else(|| "-".to_owned(), |s| format!("{s:.1}"))
         ));
+        if let Some(key) = links
+            && link_releasable(message, recipient)
+        {
+            let token = release_token(key, &message.id, recipient, now + RELEASE_LINK_SECS);
+            body.push_str(&format!(
+                "  release (7 days): https://{hostname}/api/v1/user/quarantine/link?t={token}\r\n"
+            ));
+        }
     }
     format!(
         "From: Quarantine <postmaster@{hostname}>\r\nTo: <{recipient}>\r\n\
@@ -1106,13 +1457,14 @@ pub fn send_digests(
                 .push(message.clone());
         }
     }
+    let links = release_link_key();
     let mut sent = 0;
     for (recipient, held) in by_recipient {
         let domain = recipient.rsplit_once('@').map_or("", |(_, d)| d);
         if !directory.is_local_domain(domain).unwrap_or(false) {
             continue;
         }
-        let digest = digest_message(hostname, &recipient, &held, now);
+        let digest = digest_message(hostname, &recipient, &held, now, links.as_ref());
         if queue
             .publish(None, std::slice::from_ref(&recipient), &digest)
             .is_ok()
@@ -1501,5 +1853,278 @@ mod tests {
             SessionMeta::new(None, &headers, "password").agent.len(),
             MAX_AGENT_CHARS
         );
+    }
+
+    fn link_key() -> ring::hmac::Key {
+        crate::secret_box::SecretBox::from_key_bytes(&[9u8; 32])
+            .unwrap()
+            .mac_key(RELEASE_LINK_CONTEXT)
+    }
+
+    #[test]
+    fn release_tokens_bind_item_recipient_action_and_expiry() {
+        use base64::Engine as _;
+        let key = link_key();
+        let token = release_token(&key, "job1", "Ann@Example.TEST", 1_000);
+        let claim = verify_release_token(&key, &token, 999).unwrap();
+        assert_eq!(
+            claim,
+            ReleaseClaim {
+                id: "job1".into(),
+                recipient: "ann@example.test".into(),
+                expires: 1_000
+            }
+        );
+        assert!(verify_release_token(&key, &token, 1_000).is_some());
+        assert!(
+            verify_release_token(&key, &token, 1_001).is_none(),
+            "expired"
+        );
+        // Another purpose's key from the same secret does not verify it.
+        let other = crate::secret_box::SecretBox::from_key_bytes(&[9u8; 32])
+            .unwrap()
+            .mac_key("another purpose");
+        assert!(verify_release_token(&other, &token, 0).is_none());
+        // A changed payload (another recipient) breaks the tag.
+        let (_, tag) = token.split_once('.').unwrap();
+        let forged = format!(
+            "{}.{tag}",
+            LINK_BASE64.encode("release\njob1\nmallory@example.test\n1000")
+        );
+        assert!(verify_release_token(&key, &forged, 0).is_none());
+        // A correctly signed token for another action is no release link.
+        let payload = "delete\njob1\nann@example.test\n1000";
+        let other_action = format!(
+            "{}.{}",
+            LINK_BASE64.encode(payload),
+            LINK_BASE64.encode(ring::hmac::sign(&key, payload.as_bytes()))
+        );
+        assert!(verify_release_token(&key, &other_action, 0).is_none());
+        assert!(verify_release_token(&key, "garbage", 0).is_none());
+    }
+
+    #[test]
+    fn digests_link_only_spam_class_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::open(dir.path(), Arc::new(Queue::default())).unwrap();
+        let scored = b"X-Spam-Score: 9.0 / 15\r\nSubject: Prize\r\n\r\nx\r\n".to_vec();
+        let hold = |message: &[u8]| {
+            store
+                .hold(Some("s@bad.example"), &["ann@example.test".into()], message)
+                .unwrap()
+        };
+        let spam_hold = crate::quarantine_store::SPAM_HOLD.as_bytes();
+        let spam = hold(&[spam_hold, &scored].concat());
+        // A mail rule also held it, a phishing verdict, and an entry without
+        // our spam-hold provenance (imported, or held before it existed).
+        hold(
+            &[
+                crate::quarantine_store::POLICY_HOLD.as_bytes(),
+                spam_hold,
+                &scored,
+            ]
+            .concat(),
+        );
+        hold(
+            &[
+                b"X-Rmail-Antispam: phishing\r\n".as_slice(),
+                spam_hold,
+                &scored,
+            ]
+            .concat(),
+        );
+        hold(&scored);
+        let held = store.list(None).unwrap();
+        assert_eq!(held.len(), 4);
+        let key = link_key();
+        let text = String::from_utf8(digest_message(
+            "mx.example.test",
+            "ann@example.test",
+            &held,
+            100,
+            Some(&key),
+        ))
+        .unwrap();
+        let links: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split("?t=").nth(1))
+            .collect();
+        assert_eq!(links.len(), 1, "{text}");
+        let claim = verify_release_token(&key, links[0], 100).unwrap();
+        assert_eq!(claim.id, spam);
+        assert_eq!(claim.expires, 100 + RELEASE_LINK_SECS);
+        assert!(text.contains("https://mx.example.test/api/v1/user/quarantine/link?t="));
+        // Without a server secret there are no links at all.
+        let plain = digest_message("mx.example.test", "ann@example.test", &held, 100, None);
+        assert!(!String::from_utf8(plain).unwrap().contains("?t="));
+    }
+
+    #[tokio::test]
+    async fn a_release_that_queued_nothing_frees_the_link_again() {
+        struct Down;
+        impl AliasForwarder for Down {
+            fn publish(
+                &self,
+                _: Option<&str>,
+                _: &[String],
+                _: &[u8],
+            ) -> Result<(), crate::alias_forward::ForwardError> {
+                Err(crate::alias_forward::ForwardError)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(QuarantineStore::open(dir.path(), Arc::new(Down)).unwrap());
+        let message = [
+            crate::quarantine_store::SPAM_HOLD.as_bytes(),
+            b"X-Spam-Score: 9.0 / 15\r\nSubject: s\r\n\r\nx\r\n",
+        ]
+        .concat();
+        let id = store
+            .hold(
+                Some("s@bad.example"),
+                &["ann@example.test".into()],
+                &message,
+            )
+            .unwrap();
+        let state = UserQuarantineState::new(
+            store,
+            SmtpAuthenticator::new(
+                "postgres://u:p@127.0.0.1:1/x",
+                crate::smtp_auth::SmtpAuthPolicy::default(),
+            )
+            .unwrap(),
+            crate::submit::default_throttle(),
+        )
+        .with_link_key(link_key());
+        let state = Arc::new(state);
+        let token = release_token(
+            &link_key(),
+            &id,
+            "ann@example.test",
+            crate::util::unix_now() + 60,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "mail.example.test".parse().unwrap());
+        headers.insert(header::ORIGIN, "https://mail.example.test".parse().unwrap());
+        let response = link_release(
+            State(state.clone()),
+            headers,
+            axum::body::Bytes::from(format!("t={token}")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let claim = state.link_claim(&token).unwrap();
+        assert!(!state.link_used(&claim), "nothing was queued: usable again");
+    }
+
+    #[tokio::test]
+    async fn a_digest_link_confirms_on_get_and_releases_once_on_a_same_origin_post() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Queue::default());
+        let store = Arc::new(QuarantineStore::open(dir.path(), queue.clone()).unwrap());
+        let unmarked = b"X-Spam-Score: 9.0 / 15\r\nSubject: <b>Prize</b>\r\n\r\nx\r\n".to_vec();
+        let scored = [crate::quarantine_store::SPAM_HOLD.as_bytes(), &unmarked].concat();
+        let recipients = ["ann@example.test".to_owned(), "bob@example.test".to_owned()];
+        let spam = store
+            .hold(Some("s@bad.example"), &recipients, &scored)
+            .unwrap();
+        let policy = store
+            .hold(
+                Some("s@bad.example"),
+                &recipients,
+                &[crate::quarantine_store::POLICY_HOLD.as_bytes(), &scored].concat(),
+            )
+            .unwrap();
+        let legacy = store
+            .hold(Some("s@bad.example"), &recipients, &unmarked)
+            .unwrap();
+        let key = link_key();
+        let state = Arc::new(
+            UserQuarantineState::new(
+                store.clone(),
+                SmtpAuthenticator::new(
+                    "postgres://u:p@127.0.0.1:1/x",
+                    crate::smtp_auth::SmtpAuthPolicy::default(),
+                )
+                .unwrap(),
+                crate::submit::default_throttle(),
+            )
+            .with_link_key(link_key()),
+        );
+        let later = crate::util::unix_now() + 3600;
+        let token = release_token(&key, &spam, "ann@example.test", later);
+        let call = |request: Request<Body>| {
+            let router = state.clone().router();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        let get = |token: &str| {
+            Request::get(format!("/api/v1/user/quarantine/link?t={token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let post = |token: &str, origin: Option<&str>| {
+            let mut request = Request::post("/api/v1/user/quarantine/link")
+                .header(header::HOST, "mail.example.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            request.body(Body::from(format!("t={token}"))).unwrap()
+        };
+
+        // GET shows what would be released (escaped) and changes nothing.
+        for _ in 0..2 {
+            let (status, page) = call(get(&token)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(page.contains("&lt;b&gt;Prize&lt;/b&gt;") && !page.contains("<b>Prize"));
+            assert!(page.contains("method=\"post\""));
+        }
+        assert!(queue.0.lock().unwrap().is_empty());
+        assert_eq!(store.get(&spam).unwrap().recipients.len(), 2);
+
+        // A cross-site or origin-less POST is refused, even with the token.
+        for origin in [None, Some("https://evil.example")] {
+            assert_eq!(call(post(&token, origin)).await.0, StatusCode::FORBIDDEN);
+        }
+        assert!(queue.0.lock().unwrap().is_empty());
+
+        // The same-origin POST releases only ann's share, once.
+        let origin = Some("https://mail.example.test");
+        assert_eq!(call(post(&token, origin)).await.0, StatusCode::OK);
+        {
+            let published = queue.0.lock().unwrap();
+            assert_eq!(published.len(), 1);
+            assert_eq!(published[0].1, ["ann@example.test"]);
+        }
+        assert_eq!(store.get(&spam).unwrap().recipients, ["bob@example.test"]);
+        assert_eq!(call(post(&token, origin)).await.0, StatusCode::GONE);
+        assert_eq!(call(get(&token)).await.0, StatusCode::GONE);
+        assert_eq!(queue.0.lock().unwrap().len(), 1);
+
+        // Policy holds are refused even with a validly signed link.
+        let refused = release_token(&key, &policy, "ann@example.test", later);
+        assert_eq!(call(get(&refused)).await.0, StatusCode::GONE);
+        assert_eq!(call(post(&refused, origin)).await.0, StatusCode::GONE);
+        // So are entries without the spam-hold marker, signed link or not.
+        let unproven = release_token(&key, &legacy, "ann@example.test", later);
+        assert_eq!(call(get(&unproven)).await.0, StatusCode::GONE);
+        assert_eq!(call(post(&unproven, origin)).await.0, StatusCode::GONE);
+        // A link for someone who is not a recipient, and an expired one.
+        let stranger = release_token(&key, &spam, "eve@example.test", later);
+        assert_eq!(call(get(&stranger)).await.0, StatusCode::GONE);
+        let expired = release_token(&key, &spam, "bob@example.test", 1);
+        assert_eq!(call(post(&expired, origin)).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(queue.0.lock().unwrap().len(), 1);
     }
 }

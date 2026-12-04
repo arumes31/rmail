@@ -338,6 +338,23 @@ pub(super) struct SearchTerms {
     pub(super) after: Option<i64>,
     /// Arrival strictly before this day, Unix seconds UTC.
     pub(super) before: Option<i64>,
+    /// Size in bytes strictly above / below.
+    pub(super) larger: Option<u64>,
+    pub(super) smaller: Option<u64>,
+    /// `in:` folder as typed (not folded), searched instead of the open one.
+    pub(super) folder: Option<String>,
+}
+
+/// `5M`, `200K`, `1G` or plain bytes (binary multiples).
+fn search_size(value: &str) -> Option<u64> {
+    let unit = match value.chars().last()? {
+        'k' => 1 << 10,
+        'm' => 1 << 20,
+        'g' => 1 << 30,
+        _ => 1,
+    };
+    let digits = value.trim_end_matches(['k', 'm', 'g']);
+    digits.parse::<u64>().ok()?.checked_mul(unit)
 }
 
 /// `from:a to:b subject:"two words" body:x has:attachment is:unread
@@ -375,7 +392,21 @@ pub(super) fn parse_search(q: &str) -> Result<SearchTerms, &'static str> {
         };
         match (key.as_str(), value.as_str()) {
             ("from", v) if !v.is_empty() => terms.from.push(v.to_owned()),
-            ("to", v) if !v.is_empty() => terms.to.push(v.to_owned()),
+            // shortcut: cc: matches To or Cc like to: (the index keeps them
+            // as one field); split the field if Cc-only is ever needed.
+            ("to" | "cc", v) if !v.is_empty() => terms.to.push(v.to_owned()),
+            ("larger" | "smaller", v) => {
+                let bytes = search_size(v).ok_or("write sizes like 200K or 5M")?;
+                if key == "larger" {
+                    terms.larger = Some(bytes);
+                } else {
+                    terms.smaller = Some(bytes);
+                }
+            }
+            ("in", v) if !v.is_empty() => {
+                let name = token[3..].replace('"', "");
+                terms.folder = Some(name.trim().to_owned());
+            }
             ("subject", v) if !v.is_empty() => terms.subject.push(v.to_owned()),
             ("body", v) if !v.is_empty() => terms.body.push(v.to_owned()),
             ("has", "attachment") => terms.attachment = true,
@@ -439,9 +470,9 @@ pub(super) async fn search(
         Some(Ok(key)) => Some(key),
         Some(Err(())) => return reply(StatusCode::BAD_REQUEST, "invalid search cursor"),
     };
-    let folder = query.folder.unwrap_or_else(|| "INBOX".into());
+    let mut folder = query.folder.unwrap_or_else(|| "INBOX".into());
     let user = state.users.signed_in(&headers).unwrap_or_default();
-    let (all, trash) = (query.all, query.trash);
+    let (mut all, trash) = (query.all, query.trash);
     // The index lives in the account's own Maildir: a session reading a
     // mailbox shared with it (read-only) never writes there.
     let own = headers.get(DELEGATE_HEADER).is_none();
@@ -466,6 +497,19 @@ pub(super) async fn search(
                 "too many searches are running; try again in a moment",
             ));
         };
+        if let Some(name) = &terms.folder {
+            // `in:sent` names the folder as listed, any case.
+            folder = mailbox
+                .entries()
+                .ok()
+                .and_then(|entries| {
+                    entries
+                        .into_iter()
+                        .find(|entry| entry.name.eq_ignore_ascii_case(name))
+                })
+                .map_or_else(|| name.clone(), |entry| entry.name);
+            all = false;
+        }
         let folders = if all {
             searched_folders(&mailbox, trash)?
         } else {
@@ -652,7 +696,10 @@ pub(super) fn search_messages(
                 continue;
             }
             let at = arrival_secs(&message.internal_date);
-            if terms.after.is_some_and(|day| at < day) || terms.before.is_some_and(|day| at >= day)
+            if terms.after.is_some_and(|day| at < day)
+                || terms.before.is_some_and(|day| at >= day)
+                || terms.larger.is_some_and(|bytes| message.size <= bytes)
+                || terms.smaller.is_some_and(|bytes| message.size >= bytes)
             {
                 continue;
             }

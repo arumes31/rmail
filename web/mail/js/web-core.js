@@ -107,8 +107,8 @@ export function node(tag, className, text) {
   return item;
 }
 
-// `undo` adds an Undo button and keeps the toast for 8 seconds.
-export function toast(message, kind, undo) {
+// `undo` adds an Undo button and keeps the toast for 8 seconds (or `ms`).
+export function toast(message, kind, undo, ms) {
   const item = node("div", kind === "error" ? "mt-toast mt-toast--error" : "mt-toast");
   item.appendChild(icon(kind === "error" ? "Error" : "Info"));
   item.appendChild(node("span", "", message));
@@ -122,7 +122,7 @@ export function toast(message, kind, undo) {
     item.appendChild(button);
   }
   el("web-toast-host").appendChild(item);
-  window.setTimeout(() => item.remove(), undo ? 8000 : 4200);
+  window.setTimeout(() => item.remove(), ms || (undo ? 8000 : 4200));
 }
 
 // Own-account routes that never carry a shared mailbox's folder or uid.

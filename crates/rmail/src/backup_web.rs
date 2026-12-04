@@ -713,7 +713,7 @@ fn seed_stamp(target: &Path) {
 }
 
 /// Age of the newest complete backup (by its manifest's mtime).
-fn newest_backup_age(target: &Path) -> Option<std::time::Duration> {
+pub(crate) fn newest_backup_age(target: &Path) -> Option<std::time::Duration> {
     newest_backup_time(target).map(|newest| newest.elapsed().unwrap_or_default())
 }
 

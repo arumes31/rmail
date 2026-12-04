@@ -37,11 +37,19 @@
 //!                                 "in_reply_to","references","attachments":[{name,type,data,cid}],
 //!                                 "forward":{"folder","uid"}}  adds the original's attachments
 //!                                 "send_at": unix time (send later, up to 30 days),
+//!                                 "undo": true holds it 10 s so the cancel below takes it back,
 //!                                 "draft_uid": the draft deleted once sent
 //! POST /api/v1/user/mail/draft   same body; saved to Drafts -> {"uid"}; "replace_uid"
 //!                                 removes the previous autosave
 //! GET  /api/v1/user/mail/scheduled          the user's scheduled sends
-//! POST /api/v1/user/mail/scheduled/cancel {"id"}  back to Drafts
+//! POST /api/v1/user/mail/scheduled/cancel {"id"}  back to Drafts -> {"uid"} of the draft
+//! POST /api/v1/user/mail/snooze   {"folder","uids":[..],"until"}  to Snoozed until then
+//! POST /api/v1/user/mail/unsnooze {"folder":"Snoozed","uids":[..]}  back to the Inbox now
+//! GET  /api/v1/user/mail/snoozed  {"snoozed":{"<uid>":until}} for the Snoozed folder
+//! POST /api/v1/user/mail/unsubscribe {"folder","uid"}  RFC 8058 one-click POST by the server
+//! GET  /api/v1/user/mail/push     {"key"}  VAPID key for a browser push subscription
+//! POST /api/v1/user/mail/push     {"endpoint"}  "new mail" pushes (no payload) to it
+//! POST /api/v1/user/mail/push/delete {"endpoint"}
 //! GET  /api/v1/user/mail/settings  {"vacation":{..},"rules":[..],"spam_to_junk",
 //!                                   "custom_script":false,"script":".."}
 //! PUT  /api/v1/user/mail/settings  out-of-office + inbox rules -> the user's Sieve script
@@ -105,8 +113,10 @@ mod folders;
 mod invites;
 mod list;
 mod prefs;
+pub mod push;
 mod read;
 mod settings;
+mod snooze;
 pub(crate) use account::identity_list;
 use account::*;
 use actions::*;
@@ -126,10 +136,13 @@ pub(crate) use list::{
     unspaced,
 };
 use prefs::*;
+use push::{push_key, push_subscribe, push_unsubscribe};
 use read::*;
 pub(crate) use read::{listed_attachment, percent_encode};
 use settings::*;
 pub(crate) use settings::{ExternalReply, settings_script, stored_settings};
+use snooze::*;
+pub use snooze::{snooze_loop, sweep_snoozed};
 
 const MAX_PAGE: usize = 200;
 const MAX_UIDS: usize = 1000;
@@ -281,6 +294,12 @@ impl WebmailState {
             .route("/api/v1/user/mail/identities", get(identities))
             .route("/api/v1/user/mail/scheduled", get(scheduled))
             .route("/api/v1/user/mail/scheduled/cancel", post(cancel_scheduled))
+            .route("/api/v1/user/mail/snooze", post(snooze))
+            .route("/api/v1/user/mail/unsnooze", post(unsnooze))
+            .route("/api/v1/user/mail/snoozed", get(snoozed))
+            .route("/api/v1/user/mail/unsubscribe", post(one_click_unsubscribe))
+            .route("/api/v1/user/mail/push", get(push_key).post(push_subscribe))
+            .route("/api/v1/user/mail/push/delete", post(push_unsubscribe))
             .route("/api/v1/user/password", post(change_password))
             .route(
                 "/api/v1/user/app-passwords",
@@ -1617,6 +1636,11 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         }
         assert_eq!(schedule_time(Some(now + 3600), now), Ok(Some(now + 3600)));
         assert_eq!(schedule_time(None, now), Ok(None));
+        // Undo send: held 10 s; an explicit send-later time wins; past times stay refused.
+        assert_eq!(send_time(None, true, now), Ok(Some(now + 10)));
+        assert_eq!(send_time(None, false, now), Ok(None));
+        assert_eq!(send_time(Some(now + 3600), true, now), Ok(Some(now + 3600)));
+        assert!(send_time(Some(now - 1), true, now).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1692,7 +1716,18 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         assert_eq!(cancel(id_of("due")).await, StatusCode::NOT_FOUND);
         assert_eq!(cancel("../../etc".into()).await, StatusCode::NOT_FOUND);
         assert!(spool.contains(&id_of("his")) && spool.contains(&id_of("due")));
-        assert_eq!(cancel(id_of("mine")).await, StatusCode::OK);
+        let body = json!({ "id": id_of("mine") }).to_string();
+        let (status, reply, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/scheduled/cancel",
+            token,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // "Undo" reopens the draft by this UID.
+        assert!(json_of(&reply)["uid"].as_u64().is_some(), "{reply:?}");
         assert!(!spool.contains(&id_of("mine")));
         // Back in Drafts, and the Sent copy filed when it was scheduled is gone.
         let count = |folder: &str| {
@@ -1701,6 +1736,258 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         };
         assert_eq!(count(".Drafts"), 1);
         assert_eq!(count(".Sent"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_and_size_operators_pick_the_folder_and_the_mail() {
+        let (_dir, router, token, _) = setup();
+        let token = Some(token.as_str());
+        let search = |query: &'static str| {
+            let router = router.clone();
+            async move {
+                let (status, body, _) = call(&router, "GET", query, token, None).await;
+                assert_eq!(status, StatusCode::OK, "{query}");
+                json_of(&body)
+            }
+        };
+        // in: overrides "all folders" and names the folder in any case.
+        let found = search("/api/v1/user/mail/search?all=true&q=in:inbox%20larger:200").await;
+        assert_eq!(found["folder"], "INBOX");
+        let subjects: Vec<&str> = found["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["subject"].as_str().unwrap())
+            .collect();
+        assert_eq!(subjects, ["Invoice"]);
+        let small = search("/api/v1/user/mail/search?folder=INBOX&q=smaller:200").await;
+        assert_eq!(small["messages"][0]["subject"], "First");
+        assert_eq!(small["total"], 1);
+        let junk = search("/api/v1/user/mail/search?folder=INBOX&q=in:JUNK").await;
+        assert_eq!(
+            (junk["folder"].clone(), junk["total"].clone()),
+            (json!("Junk"), json!(0))
+        );
+        // Without a database: no push key, no subscriptions; no one-click here.
+        let (_, key, _) = call(&router, "GET", "/api/v1/user/mail/push", token, None).await;
+        assert_eq!(json_of(&key)["key"], Value::Null);
+        let endpoint = r#"{"endpoint":"https://push.example.net/x"}"#;
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/push",
+            token,
+            Some(endpoint),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let one = r#"{"folder":"INBOX","uid":1}"#;
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/unsubscribe",
+            token,
+            Some(one),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn attached_messages_preview_as_decoded_text_only() {
+        let raw = b"From: =?UTF-8?Q?J=C3=BCrgen?= <j@example.org>\r\nSubject: Fwd\r\n\
+            Content-Type: text/html; charset=utf-8\r\n\r\n\
+            <p>Hello <script>alert(1)</script><img src=\"https://t.example/p\">there</p>\r\n";
+        let preview = attached_message(raw);
+        assert_eq!(preview["from"], "Jürgen <j@example.org>");
+        let text = preview["text"].as_str().unwrap();
+        assert!(text.contains("Hello") && text.contains("there"), "{text}");
+        assert!(
+            !text.contains("<") && !text.contains("alert") && !text.contains("t.example"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_click_needs_a_signature_that_verifies_not_just_its_tags() {
+        use crate::dns::{DnsError, MemoryResolver, Record, RecordType};
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let record = {
+            use ring::signature::KeyPair as _;
+            format!("v=DKIM1; k=ed25519; p={}", b64(pair.public_key().as_ref()))
+        };
+        let key = crate::dkim::DkimKey::Ed25519(pair);
+        let head = "From: News <news@mail.shop.example>\r\n\
+            List-Unsubscribe: <https://shop.example/u?id=1>\r\n\
+            List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nSubject: Sale\r\n";
+        let body = "hi\r\n";
+        let auth = "Authentication-Results: mx.example.test;\r\n\tdkim=pass;\r\n\tdmarc=pass\r\n";
+        // A signature by `domain` over `names`, really signed with the key.
+        let sign = |domain: &str, names: &[&str]| {
+            let bh = b64(&sha2::Sha256::digest(crate::dkim::relaxed_body(
+                body.as_bytes(),
+            )));
+            let unsigned = format!(
+                "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d={domain}; s=s1;\r\n\th={}; bh={bh}; b=",
+                names.join(":")
+            );
+            let message = format!("{head}\r\n{body}");
+            let (headers, _) = crate::dkim::split_message(message.as_bytes()).unwrap();
+            let data = crate::dkim::header_hash_input(&headers, names, &unsigned);
+            format!("{unsigned}{}\r\n", b64(&key.sign(&data).unwrap()))
+        };
+        use sha2::Digest as _;
+        let covering = [
+            "from",
+            " list-unsubscribe",
+            "list-unsubscribe-post",
+            "subject",
+        ];
+        let mut dns = MemoryResolver::new();
+        for domain in ["shop.example", "other.example"] {
+            let name = format!("s1._domainkey.{domain}");
+            dns.insert(&name, RecordType::Txt, vec![Record::Txt(record.clone())])
+                .unwrap();
+        }
+        async fn check(raw: String, dns: &MemoryResolver) -> Option<String> {
+            verified_one_click(raw.as_bytes(), "mx.example.test", dns).await
+        }
+        let raw = |signatures: &str| format!("{auth}{signatures}{head}\r\n{body}");
+        let good = sign("shop.example", &covering);
+        assert_eq!(
+            check(raw(&good), &dns).await.as_deref(),
+            Some("https://shop.example/u?id=1")
+        );
+        // A valid signature of another domain plus a forged one claiming the
+        // From domain over both fields: the forged one does not verify.
+        let other = sign("other.example", &["from", "subject"]);
+        let forged = good.replace("b=", "b=AAAA");
+        assert!(
+            check(raw(&format!("{other}{forged}")), &dns)
+                .await
+                .is_none()
+        );
+        // The key cannot be looked up: no one-click this time.
+        let mut down = MemoryResolver::new();
+        down.insert_error(
+            "s1._domainkey.shop.example",
+            RecordType::Txt,
+            DnsError::ServFail,
+        )
+        .unwrap();
+        assert!(check(raw(&good), &down).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn one_click_unsubscribe_needs_post_header_dkim_cover_and_a_public_target() {
+        let message = |auth: &str, h: &str, d: &str, post: &str| {
+            format!(
+                "Authentication-Results: mx.example.test;\r\n\tdkim={auth}\r\n\
+                 DKIM-Signature: v=1; a=rsa-sha256; d={d}; s=s1;\r\n\th={h}; bh=x; b=y\r\n\
+                 From: News <news@mail.shop.example>\r\n\
+                 List-Unsubscribe: <mailto:u@shop.example>, <https://shop.example/u?id=1>\r\n\
+                 {post}\r\nSubject: Sale\r\n\r\nhi\r\n"
+            )
+            .into_bytes()
+        };
+        let both = "from:subject:list-unsubscribe:list-unsubscribe-post";
+        let post = "List-Unsubscribe-Post: List-Unsubscribe=One-Click";
+        let ok = "pass;\r\n\tdmarc=pass";
+        let url = |raw: Vec<u8>| one_click_url(&raw, "mx.example.test");
+        assert_eq!(
+            url(message(ok, both, "shop.example", post)).as_deref(),
+            Some("https://shop.example/u?id=1")
+        );
+        assert!(url(message("fail", both, "shop.example", post)).is_none());
+        // dkim=pass alone: the passing signature may be another domain's.
+        let no_dmarc = "pass;\r\n\tdmarc=fail";
+        assert!(url(message(no_dmarc, both, "shop.example", post)).is_none());
+        assert!(url(message(ok, "from:list-unsubscribe", "shop.example", post)).is_none());
+        assert!(url(message(ok, both, "other.example", post)).is_none());
+        assert!(url(message(ok, both, "example", post)).is_none());
+        assert!(url(message(ok, both, "shop.example", "X-Other: 1")).is_none());
+        // Someone else's Authentication-Results do not count.
+        assert!(one_click_url(&message(ok, both, "shop.example", post), "evil.test").is_none());
+        // Ten an hour per account.
+        for _ in 0..10 {
+            assert!(unsubscribe_allowed("limit@example.test", 1_000));
+        }
+        assert!(!unsubscribe_allowed("limit@example.test", 1_000));
+        assert!(unsubscribe_allowed("limit@example.test", 4_601));
+        // The POST never goes to a private or loopback address.
+        for target in [
+            "https://127.0.0.1/u",
+            "https://169.254.169.254/u",
+            "https://[fe80::1]/u",
+        ] {
+            let sent = crate::alerting::post_https(target, "", b"List-Unsubscribe=One-Click");
+            assert!(sent.await.is_err(), "{target}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snoozed_mail_returns_unread_when_due_and_moved_mail_drops_out() {
+        let (dir, router, token, maildir_path) = setup();
+        let token = Some(token.as_str());
+        let now = crate::util::unix_now();
+        let post = |uri: &'static str, body: String| {
+            let router = router.clone();
+            async move { call(&router, "POST", uri, token, Some(&body)).await }
+        };
+        for bad in [now, now + 400 * 86_400] {
+            let body = json!({"folder": "INBOX", "uids": [1], "until": bad}).to_string();
+            let (status, _, _) = post("/api/v1/user/mail/snooze", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "until {bad}");
+        }
+        // Read before snoozing: it must come back unread.
+        let seen = json!({"folder": "INBOX", "uids": [1, 2], "add": ["\\Seen"]}).to_string();
+        let (status, _, _) = post("/api/v1/user/mail/flags", seen).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let body = json!({"folder": "INBOX", "uids": [1, 2], "until": now + 3600}).to_string();
+        let (status, _, _) = post("/api/v1/user/mail/snooze", body).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed, _) = call(&router, "GET", "/api/v1/user/mail/snoozed", token, None).await;
+        let listed = json_of(&listed)["snoozed"].as_object().unwrap().clone();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(listed.values().all(|at| at == now + 3600));
+        // An IMAP client moves one out of Snoozed: its entry goes.
+        let (_, moved, _) = post(
+            "/api/v1/user/mail/move",
+            json!({"folder": "Snoozed", "uids": [1], "to": "Trash"}).to_string(),
+        )
+        .await;
+        assert_eq!(json_of(&moved)["moved"], 1);
+        let mail_root = dir.path().join("mail");
+        assert_eq!(sweep_snoozed(&mail_root, now + 60), 0, "not due yet");
+        assert_eq!(sweep_snoozed(&mail_root, now + 3600), 1);
+        assert!(!maildir_path.join(SNOOZE_FILE).exists(), "no entries left");
+        let new_or_cur = |folder: &std::path::Path| {
+            ["new", "cur"]
+                .iter()
+                .flat_map(|sub| std::fs::read_dir(folder.join(sub)).unwrap())
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert!(new_or_cur(&maildir_path.join(".Snoozed")).is_empty());
+        // Back in the Inbox, unread (no S flag).
+        let inbox = new_or_cur(&maildir_path);
+        assert_eq!(inbox.len(), 1, "{inbox:?}");
+        assert!(
+            !inbox[0]
+                .rsplit_once(":2,")
+                .is_some_and(|(_, f)| f.contains('S'))
+        );
+        // Unsnooze from elsewhere than Snoozed is refused.
+        let (status, _, _) = post(
+            "/api/v1/user/mail/unsnooze",
+            json!({"folder": "INBOX", "uids": [1]}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2202,6 +2489,14 @@ Content-Transfer-Encoding: base64\r\n\r\n{attachment}--z--\r\n"
         assert_eq!(flags.after, Some(1_767_312_000));
         assert_eq!(parse_search("has:pdf").unwrap().words, ["has:pdf"]);
         assert!(parse_search("before:2028-02-29").is_ok(), "leap day");
+        let more = parse_search(r#"cc:Ann larger:5M smaller:200k in:"Sent""#).unwrap();
+        assert_eq!(more.to, ["ann"]);
+        assert_eq!(more.larger, Some(5 << 20));
+        assert_eq!(more.smaller, Some(200 << 10));
+        assert_eq!(more.folder.as_deref(), Some("Sent"));
+        assert_eq!(parse_search("larger:1234").unwrap().larger, Some(1234));
+        assert!(parse_search("larger:5X").is_err());
+        assert!(parse_search("smaller:").is_err());
         for bad in [
             "",
             "  ",
