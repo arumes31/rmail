@@ -1,0 +1,746 @@
+//! Free/busy: when a mailbox's calendars are taken, without any detail of
+//! the events (only time ranges, BUSY or BUSY-TENTATIVE).
+//!
+//! - Users see the free/busy of mailboxes in their own domain (resources
+//!   included). A mailbox of another domain on this server shows its
+//!   free/busy only after its owner opted in (webmail calendar setting,
+//!   the marker file [`OPT_IN_FILE`] in its DAV home). Anything else (no such
+//!   mailbox, an alias, a mailbox elsewhere, not opted in) is "unknown",
+//!   all through one code path, so the answer never tells them apart.
+//! - Events marked TRANSPARENT or CANCELLED do not count; TENTATIVE ones are
+//!   BUSY-TENTATIVE. Recurring events are expanded within the range as the
+//!   web calendar expands them ([`crate::pim::expand`]).
+//!
+//! A series [`crate::pim::expand`] cannot expand (BYMONTHDAY, BYSETPOS,
+//! monthly or yearly BYDAY, RDATE, any other rule part) counts as BUSY from
+//! its first instance to the end of the asked range: free/busy over-reports
+//! such series rather than miss an instance, so a resource is never booked
+//! over one ([`unsupported_recurrence`] lets bookings refuse them).
+
+use std::path::Path;
+
+use jiff::Timestamp;
+
+/// Marker in `<dav-root>/<owner>/`: other domains on this server may see
+/// the owner's free/busy.
+pub const OPT_IN_FILE: &str = ".freebusy-other-domains";
+/// Most busy periods one mailbox reports for one query.
+pub const MAX_PERIODS: usize = 2000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Busy {
+    pub start: Timestamp,
+    pub end: Timestamp,
+    pub tentative: bool,
+}
+
+/// A property's TZID parameter, case kept (custom VTIMEZONE ids).
+fn tzid(params: &str) -> Option<&str> {
+    params.split(';').find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("TZID")
+            .then(|| v.trim().trim_matches('"'))
+    })
+}
+
+/// An iCalendar DURATION (`PT1H30M`, `P1D`, `-P1W`) in seconds.
+fn duration_secs(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let (sign, rest) = match value.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, value.strip_prefix('+').unwrap_or(value)),
+    };
+    let rest = rest.strip_prefix('P')?;
+    let (mut total, mut number, mut time) = (0i64, String::new(), false);
+    for c in rest.chars() {
+        match c {
+            '0'..='9' => number.push(c),
+            'T' if number.is_empty() => time = true,
+            _ => {
+                let n: i64 = number.parse().ok()?;
+                number.clear();
+                let unit = match (c, time) {
+                    ('W', false) => 7 * 86_400,
+                    ('D', false) => 86_400,
+                    ('H', true) => 3_600,
+                    ('M', true) => 60,
+                    ('S', true) => 1,
+                    _ => return None,
+                };
+                total = total.checked_add(n.checked_mul(unit)?)?;
+            }
+        }
+    }
+    number.is_empty().then_some(sign * total)
+}
+
+/// Busy periods of calendar texts and what limited them.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub busy: Vec<Busy>,
+    /// Something was cut (a series at its occurrence cap, more periods
+    /// than [`MAX_PERIODS`], texts left unread): not proof of free time.
+    pub capped: bool,
+    /// A series [`crate::pim::expand`] cannot expand (counted as busy from
+    /// its first instance to the range end).
+    pub unsupported: bool,
+    /// A series without COUNT or UNTIL.
+    pub open_ended: bool,
+}
+
+/// How a scan counts events: `Display` skips TRANSPARENT ones (free time
+/// for people); `Booking` counts them, as a booking always occupies a resource.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Display,
+    Booking,
+}
+
+/// One calendar file's periods within `from`..`to`, clipped to it, into
+/// `scan`; events with UID `skip_uid` do not count.
+fn scan_file(
+    scan: &mut Scan,
+    text: &str,
+    from: Timestamp,
+    to: Timestamp,
+    skip_uid: Option<&str>,
+    mode: Mode,
+) {
+    use crate::pim::{at_time, format_ics, parse_ics, shift};
+    let events = crate::pim::vevents(text);
+    let overrides: Vec<crate::pim::Moment> = events
+        .iter()
+        .filter_map(|e| parse_ics(&e.get("RECURRENCE-ID")?.2).map(|(m, _)| m))
+        .collect();
+    let day = |at: Timestamp, days: i64| {
+        let date = at.to_zoned(jiff::tz::TimeZone::UTC).date();
+        time::Date::from_calendar_date(
+            i32::from(date.year()),
+            time::Month::try_from(u8::try_from(date.month()).ok()?).ok()?,
+            u8::try_from(date.day()).ok()?,
+        )
+        .ok()?
+        .checked_add(time::Duration::days(days))
+    };
+    for event in &events {
+        let value = |name: &str| {
+            event
+                .get(name)
+                .map(|(_, _, v)| v.trim().to_ascii_uppercase())
+        };
+        if skip_uid.is_some_and(|uid| event.get("UID").is_some_and(|(_, _, v)| v.trim() == uid))
+            || value("STATUS").as_deref() == Some("CANCELLED")
+            || (mode == Mode::Display && value("TRANSP").as_deref() == Some("TRANSPARENT"))
+        {
+            continue;
+        }
+        let Some((_, params, start_value)) = event.get("DTSTART") else {
+            continue;
+        };
+        let Some((start, utc)) = parse_ics(start_value) else {
+            continue;
+        };
+        let zone = tzid(params)
+            .filter(|_| !utc && start.1.is_some())
+            .and_then(|id| crate::ical_tz::file_zone(text, id));
+        // Wall-clock moments in the event's zone (dates, floating: UTC).
+        let instant = |moment: crate::pim::Moment| {
+            let value = format_ics(moment, utc);
+            match &zone {
+                Some(tz) => crate::ical_tz::instant_in(&value, tz),
+                None => crate::ical_tz::instant(&value, None),
+            }
+        };
+        let length = match (event.get("DTEND"), event.get("DURATION")) {
+            (Some((_, _, end)), _) => parse_ics(end).map(|(end, _)| at_time(end) - at_time(start)),
+            (None, Some((_, _, d))) => duration_secs(d).map(time::Duration::seconds),
+            // RFC 5545 3.6.1: a date takes the day, a date-time no time.
+            (None, None) if start.1.is_none() => Some(time::Duration::days(1)),
+            (None, None) => None,
+        };
+        let Some(length) = length.filter(|l| l.is_positive()) else {
+            continue;
+        };
+        let master = event.get("RECURRENCE-ID").is_none();
+        let rule = event.get("RRULE").filter(|_| master);
+        let tentative = value("STATUS").as_deref() == Some("TENTATIVE");
+        if let Some((_, _, rule)) = rule {
+            let bounded = rule.split(';').any(|part| {
+                part.split_once('=').is_some_and(|(k, _)| {
+                    ["COUNT", "UNTIL"].contains(&k.trim().to_ascii_uppercase().as_str())
+                })
+            });
+            scan.open_ended |= !bounded;
+        }
+        if master
+            && (event.get("RDATE").is_some() || rule.is_some_and(|(_, _, r)| !rule_supported(r)))
+        {
+            scan.unsupported = true;
+            // Conservative: busy from the first instance on.
+            if let Some(s) = instant(start).filter(|s| *s < to) {
+                scan.busy.push(Busy {
+                    start: s.max(from),
+                    end: to,
+                    tentative,
+                });
+            }
+            continue;
+        }
+        let starts = match rule {
+            Some((_, _, rule)) => {
+                let mut excluded = overrides.clone();
+                for (_, _, list) in event.props.iter().filter(|(n, _, _)| n == "EXDATE") {
+                    excluded.extend(list.split(',').filter_map(|v| parse_ics(v).map(|(m, _)| m)));
+                }
+                // A day of slack each side for the zone, more for long events.
+                let before = 1 + length.whole_days();
+                let starts =
+                    crate::pim::expand(rule, start, utc, &excluded, day(from, -before), day(to, 1))
+                        .unwrap_or_else(|| vec![start]);
+                scan.capped |= starts.len() >= crate::pim::MAX_OCCURRENCES;
+                starts
+            }
+            None => vec![start],
+        };
+        for at in starts {
+            let (Some(s), Some(e)) = (instant(at), shift(at, length).and_then(instant)) else {
+                continue;
+            };
+            if e > from && s < to {
+                scan.busy.push(Busy {
+                    start: s.max(from),
+                    end: e.min(to),
+                    tentative,
+                });
+            }
+        }
+    }
+}
+
+/// The busy periods of one calendar file within `from`..`to`, clipped to
+/// it, as people see them; events with UID `skip_uid` do not count.
+pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&str>) -> Vec<Busy> {
+    let mut scan = Scan::default();
+    scan_file(&mut scan, text, from, to, skip_uid, Mode::Display);
+    scan.busy
+}
+
+/// Whether [`crate::pim::expand`] can expand `rule`.
+fn rule_supported(rule: &str) -> bool {
+    let day = time::Date::from_calendar_date(2000, time::Month::January, 3).ok();
+    day.is_some_and(|d| crate::pim::expand(rule, (d, None), false, &[], None, Some(d)).is_some())
+}
+
+/// Whether a (not cancelled) series in `text` uses recurrence that
+/// [`crate::pim::expand`] cannot expand (see the module notes).
+pub fn unsupported_recurrence(text: &str) -> bool {
+    crate::pim::vevents(text).iter().any(|e| {
+        e.get("RECURRENCE-ID").is_none()
+            && e.get("STATUS")
+                .is_none_or(|(_, _, v)| !v.trim().eq_ignore_ascii_case("CANCELLED"))
+            && (e.get("RDATE").is_some()
+                || e.get("RRULE").is_some_and(|(_, _, r)| !rule_supported(r)))
+    })
+}
+
+/// The start of the series (or single event) in `text`, the first VEVENT
+/// without RECURRENCE-ID.
+pub fn first_start(text: &str) -> Option<Timestamp> {
+    let events = crate::pim::vevents(text);
+    let event = events.iter().find(|e| e.get("RECURRENCE-ID").is_none())?;
+    let (_, params, value) = event.get("DTSTART")?;
+    let value = value.trim();
+    match tzid(params).filter(|_| !value.ends_with('Z') && value.len() > 8) {
+        Some(id) => crate::ical_tz::instant_in(value, &crate::ical_tz::file_zone(text, id)?),
+        None => crate::ical_tz::instant(value, None),
+    }
+}
+
+/// Sorted, with overlapping periods of the same kind merged; capped at
+/// [`MAX_PERIODS`] (true when cut).
+fn merged(mut busy: Vec<Busy>) -> (Vec<Busy>, bool) {
+    busy.sort_by_key(|b| (b.tentative, b.start, b.end));
+    let mut out: Vec<Busy> = Vec::new();
+    for b in busy {
+        match out.last_mut() {
+            Some(last) if last.tentative == b.tentative && b.start <= last.end => {
+                last.end = last.end.max(b.end)
+            }
+            _ => out.push(b),
+        }
+    }
+    out.sort_by_key(|b| (b.start, b.end));
+    let cut = out.len() > MAX_PERIODS;
+    out.truncate(MAX_PERIODS);
+    (out, cut)
+}
+
+/// The periods of calendar texts, merged.
+pub fn scan<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    from: Timestamp,
+    to: Timestamp,
+    skip_uid: Option<&str>,
+    mode: Mode,
+) -> Scan {
+    let mut scan = Scan::default();
+    for text in texts {
+        if scan.busy.len() > 4 * MAX_PERIODS {
+            // Unread texts: whatever is left is unknown.
+            scan.capped = true;
+            break;
+        }
+        scan_file(&mut scan, text, from, to, skip_uid, mode);
+    }
+    let (busy, cut) = merged(std::mem::take(&mut scan.busy));
+    scan.busy = busy;
+    scan.capped |= cut;
+    scan
+}
+
+/// The busy periods of calendar texts as people see them, merged.
+pub fn texts_busy<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    from: Timestamp,
+    to: Timestamp,
+    skip_uid: Option<&str>,
+) -> Vec<Busy> {
+    scan(texts, from, to, skip_uid, Mode::Display).busy
+}
+
+/// [`scan`] of all of `owner`'s calendars (not the To Do list), or `None`
+/// when one is over the read limits. `owner` must be a checked address (it
+/// becomes a path segment).
+pub fn owner_scan(
+    dav_root: &Path,
+    owner: &str,
+    from: Timestamp,
+    to: Timestamp,
+    skip_uid: Option<&str>,
+    mode: Mode,
+) -> Option<Scan> {
+    if !crate::dav_server::valid_segment(owner) {
+        return None;
+    }
+    let home = dav_root.join(owner).join("calendars");
+    let mut texts = Vec::new();
+    if let Ok(read) = std::fs::read_dir(&home) {
+        for entry in read.filter_map(|e| e.ok()).take(100) {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name == "tasks" || !crate::dav_server::valid_segment(&name) {
+                continue;
+            }
+            for (_, text) in crate::pim::files(&entry.path(), ".ics")? {
+                texts.push(text);
+            }
+        }
+    }
+    Some(scan(
+        texts.iter().map(String::as_str),
+        from,
+        to,
+        skip_uid,
+        mode,
+    ))
+}
+
+/// The busy periods of all of `owner`'s calendars as people see them.
+pub fn owner_busy(
+    dav_root: &Path,
+    owner: &str,
+    from: Timestamp,
+    to: Timestamp,
+    skip_uid: Option<&str>,
+) -> Option<Vec<Busy>> {
+    owner_scan(dav_root, owner, from, to, skip_uid, Mode::Display).map(|s| s.busy)
+}
+
+pub fn opted_in(dav_root: &Path, owner: &str) -> bool {
+    crate::dav_server::valid_segment(owner) && dav_root.join(owner).join(OPT_IN_FILE).is_file()
+}
+
+/// Turn sharing with other domains on or off for `owner`.
+pub fn set_opt_in(dav_root: &Path, owner: &str, on: bool) -> std::io::Result<()> {
+    if !crate::dav_server::valid_segment(owner) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let path = dav_root.join(owner).join(OPT_IN_FILE);
+    if on {
+        std::fs::create_dir_all(dav_root.join(owner))?;
+        std::fs::write(path, b"1")
+    } else {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn domain(address: &str) -> &str {
+    address.rsplit_once('@').map_or("", |(_, d)| d)
+}
+
+pub fn same_domain(a: &str, b: &str) -> bool {
+    !domain(a).is_empty() && domain(a).eq_ignore_ascii_case(domain(b))
+}
+
+/// What `viewer` may know of `target`'s free/busy; `None` is "unknown".
+/// `mailbox` maps an address to the mailbox it names here (lower case),
+/// none for unknown addresses and aliases.
+pub fn lookup(
+    dav_root: &Path,
+    viewer: &str,
+    target: &str,
+    mailbox: impl Fn(&str) -> Option<String>,
+    from: Timestamp,
+    to: Timestamp,
+) -> Option<Vec<Busy>> {
+    let address = mailbox(target.trim())?;
+    if !same_domain(viewer, &address) && !opted_in(dav_root, &address) {
+        return None;
+    }
+    owner_busy(dav_root, &address, from, to, None)
+}
+
+/// A VFREEBUSY (RFC 5545 3.6.4) answer for `from`..`to`.
+pub fn vfreebusy(busy: &[Busy], from: Timestamp, to: Timestamp, now: Timestamp) -> String {
+    use crate::ical_tz::utc_value;
+    let mut out = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rmail//Free-Busy//EN\r\nBEGIN:VFREEBUSY\r\n\
+DTSTAMP:{}\r\nDTSTART:{}\r\nDTEND:{}\r\n",
+        utc_value(now),
+        utc_value(from),
+        utc_value(to)
+    );
+    for b in busy {
+        out.push_str(&format!(
+            "FREEBUSY;FBTYPE={}:{}/{}\r\n",
+            if b.tentative {
+                "BUSY-TENTATIVE"
+            } else {
+                "BUSY"
+            },
+            utc_value(b.start),
+            utc_value(b.end)
+        ));
+    }
+    out.push_str("END:VFREEBUSY\r\nEND:VCALENDAR\r\n");
+    out
+}
+
+/// Free/busy queries per user and minute (the webmail invite dialog asks
+/// once per change of time or attendees).
+const RATE_PER_MINUTE: u32 = 30;
+
+static RATE: std::sync::Mutex<Vec<(String, std::time::Instant, u32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether `user` may run another free/busy query now.
+pub fn rate_ok(user: &str, now: std::time::Instant) -> bool {
+    let mut rate = RATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let window = std::time::Duration::from_secs(60);
+    rate.retain(|(_, since, _)| now.duration_since(*since) < window);
+    match rate.iter_mut().find(|(u, _, _)| u == user) {
+        Some((_, _, count)) if *count >= RATE_PER_MINUTE => false,
+        Some((_, _, count)) => {
+            *count += 1;
+            true
+        }
+        None => {
+            rate.push((user.to_owned(), now, 1));
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(value: &str) -> Timestamp {
+        crate::ical_tz::instant(value, None).unwrap()
+    }
+
+    fn cal(events: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{events}END:VCALENDAR\r\n")
+    }
+
+    fn periods(busy: &[Busy]) -> Vec<(String, String, bool)> {
+        busy.iter()
+            .map(|b| {
+                (
+                    crate::ical_tz::utc_value(b.start),
+                    crate::ical_tz::utc_value(b.end),
+                    b.tentative,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration_secs("PT1H30M"), Some(5400));
+        assert_eq!(duration_secs("P1W"), Some(7 * 86_400));
+        assert_eq!(duration_secs("P1DT2H"), Some(93_600));
+        assert_eq!(duration_secs("-PT15M"), Some(-900));
+        assert_eq!(duration_secs("PT"), Some(0));
+        assert_eq!(duration_secs("P1H"), None);
+        assert_eq!(duration_secs("1H"), None);
+    }
+
+    #[test]
+    fn busy_kinds_and_exclusions() {
+        let text = cal(
+            "BEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Secret\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T100000Z\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:b\r\nSTATUS:TENTATIVE\r\nDTSTART:20261201T110000Z\r\nDURATION:PT30M\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:c\r\nTRANSP:TRANSPARENT\r\nDTSTART:20261201T120000Z\r\nDTEND:20261201T130000Z\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:d\r\nSTATUS:CANCELLED\r\nDTSTART:20261201T140000Z\r\nDTEND:20261201T150000Z\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:e\r\nDTSTART:20261201T160000Z\r\nEND:VEVENT\r\n",
+        );
+        let busy = texts_busy(
+            [text.as_str()],
+            at("20261201T000000Z"),
+            at("20261202T000000Z"),
+            None,
+        );
+        assert_eq!(
+            periods(&busy),
+            [
+                ("20261201T090000Z".into(), "20261201T100000Z".into(), false),
+                ("20261201T110000Z".into(), "20261201T113000Z".into(), true),
+            ]
+        );
+        // The VFREEBUSY carries times only, never a title.
+        let fb = vfreebusy(
+            &busy,
+            at("20261201T000000Z"),
+            at("20261202T000000Z"),
+            at("20261130T000000Z"),
+        );
+        assert!(fb.contains("FREEBUSY;FBTYPE=BUSY:20261201T090000Z/20261201T100000Z\r\n"));
+        assert!(
+            fb.contains("FREEBUSY;FBTYPE=BUSY-TENTATIVE:20261201T110000Z/20261201T113000Z\r\n")
+        );
+        assert!(!fb.contains("Secret") && !fb.contains("UID"));
+        // The skipped UID (the booking being changed) does not count.
+        let skipped = texts_busy(
+            [text.as_str()],
+            at("20261201T000000Z"),
+            at("20261202T000000Z"),
+            Some("a"),
+        );
+        assert_eq!(skipped.len(), 1);
+    }
+
+    #[test]
+    fn zones_all_day_and_clipping() {
+        let text = cal(
+            "BEGIN:VEVENT\r\nUID:z\r\nDTSTART;TZID=Europe/Vienna:20260701T100000\r\nDTEND;TZID=Europe/Vienna:20260701T110000\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:d\r\nDTSTART;VALUE=DATE:20260702\r\nEND:VEVENT\r\n",
+        );
+        let busy = texts_busy(
+            [text.as_str()],
+            at("20260701T000000Z"),
+            at("20260702T120000Z"),
+            None,
+        );
+        assert_eq!(
+            periods(&busy),
+            [
+                ("20260701T080000Z".into(), "20260701T090000Z".into(), false),
+                // The all-day event, clipped at the range end.
+                ("20260702T000000Z".into(), "20260702T120000Z".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn recurrence_is_expanded_in_the_range_only() {
+        let text = cal(
+            "BEGIN:VEVENT\r\nUID:s\r\nDTSTART;TZID=Europe/Vienna:20260105T090000\r\nDTEND;TZID=Europe/Vienna:20260105T100000\r\n\
+RRULE:FREQ=WEEKLY;BYDAY=MO,WE\r\nEXDATE;TZID=Europe/Vienna:20260706T090000\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID;TZID=Europe/Vienna:20260708T090000\r\nDTSTART;TZID=Europe/Vienna:20260708T140000\r\n\
+DTEND;TZID=Europe/Vienna:20260708T150000\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID;TZID=Europe/Vienna:20260713T090000\r\nSTATUS:CANCELLED\r\n\
+DTSTART;TZID=Europe/Vienna:20260713T090000\r\nDTEND;TZID=Europe/Vienna:20260713T100000\r\nEND:VEVENT\r\n",
+        );
+        // Summer time: 09:00 in Vienna is 07:00 UTC.
+        let busy = texts_busy(
+            [text.as_str()],
+            at("20260706T000000Z"),
+            at("20260716T000000Z"),
+            None,
+        );
+        assert_eq!(
+            periods(&busy),
+            [
+                // Monday 6th excluded; Wednesday 8th moved to the afternoon.
+                ("20260708T120000Z".into(), "20260708T130000Z".into(), false),
+                // Monday 13th cancelled.
+                ("20260715T070000Z".into(), "20260715T080000Z".into(), false),
+            ]
+        );
+        // Winter time: 08:00 UTC.
+        let winter = texts_busy(
+            [text.as_str()],
+            at("20260105T000000Z"),
+            at("20260106T000000Z"),
+            None,
+        );
+        assert_eq!(
+            periods(&winter),
+            [("20260105T080000Z".into(), "20260105T090000Z".into(), false)]
+        );
+    }
+
+    #[test]
+    fn unsupported_series_count_as_busy_from_their_start() {
+        let text = cal("BEGIN:VEVENT
+UID:m
+DTSTART:20261110T090000Z
+DTEND:20261110T100000Z
+RRULE:FREQ=MONTHLY;BYMONTHDAY=10,20
+END:VEVENT
+");
+        assert!(unsupported_recurrence(&text));
+        let busy = texts_busy(
+            [text.as_str()],
+            at("20261101T000000Z"),
+            at("20261201T000000Z"),
+            None,
+        );
+        assert_eq!(
+            periods(&busy),
+            [("20261110T090000Z".into(), "20261201T000000Z".into(), false)]
+        );
+        for supported in [
+            "RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4",
+            "RRULE:FREQ=DAILY;INTERVAL=2",
+        ] {
+            let text = cal(&format!(
+                "BEGIN:VEVENT
+UID:s
+DTSTART:20261110T090000Z
+DTEND:20261110T100000Z
+{supported}
+END:VEVENT
+"
+            ));
+            assert!(!unsupported_recurrence(&text), "{supported}");
+        }
+        for unsupported in [
+            "RDATE:20261201T090000Z",
+            "RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=3",
+            "RRULE:FREQ=MONTHLY;BYSETPOS=-1;BYDAY=FR",
+        ] {
+            let text = cal(&format!(
+                "BEGIN:VEVENT
+UID:s
+DTSTART:20261110T090000Z
+DTEND:20261110T100000Z
+{unsupported}
+END:VEVENT
+"
+            ));
+            assert!(unsupported_recurrence(&text), "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn endless_series_are_capped() {
+        let text = cal(
+            "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:20200101T000000Z\r\nDTEND:20200101T000100Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:y\r\nDTSTART:20200101T000200Z\r\nDTEND:20200101T000300Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:z\r\nDTSTART:20200101T000400Z\r\nDTEND:20200101T000500Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:w\r\nDTSTART:20200101T000600Z\r\nDTEND:20200101T000700Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:v\r\nDTSTART:20200101T000800Z\r\nDTEND:20200101T000900Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n",
+        );
+        let busy = texts_busy(
+            [text.as_str()],
+            at("20260101T000000Z"),
+            at("20290101T000000Z"),
+            None,
+        );
+        assert!(busy.len() <= MAX_PERIODS);
+        assert!(!busy.is_empty());
+    }
+
+    #[test]
+    fn overlapping_periods_merge() {
+        let b = |s: &str, e: &str, tentative| Busy {
+            start: at(s),
+            end: at(e),
+            tentative,
+        };
+        let (out, _) = merged(vec![
+            b("20260101T100000Z", "20260101T110000Z", false),
+            b("20260101T103000Z", "20260101T120000Z", false),
+            b("20260101T090000Z", "20260101T093000Z", true),
+        ]);
+        assert_eq!(
+            periods(&out),
+            [
+                ("20260101T090000Z".into(), "20260101T093000Z".into(), true),
+                ("20260101T100000Z".into(), "20260101T120000Z".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn visibility_needs_the_domain_or_an_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let event = cal(
+            "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T100000Z\r\nEND:VEVENT\r\n",
+        );
+        for owner in ["bob@x.test", "carl@y.test"] {
+            let cal_dir = root.join(owner).join("calendars/default");
+            std::fs::create_dir_all(&cal_dir).unwrap();
+            std::fs::write(cal_dir.join("a.ics"), &event).unwrap();
+        }
+        let mailboxes = |a: &str| {
+            let a = a.to_ascii_lowercase();
+            ["bob@x.test", "carl@y.test", "dora@y.test"]
+                .contains(&a.as_str())
+                .then_some(a)
+        };
+        let (from, to) = (at("20261201T000000Z"), at("20261202T000000Z"));
+        let ask = |target: &str| lookup(root, "ann@x.test", target, mailboxes, from, to);
+        assert_eq!(ask("BOB@x.test").map(|b| b.len()), Some(1), "same domain");
+        // Other domain, not opted in: exactly like an unknown address.
+        assert_eq!(ask("carl@y.test"), None);
+        assert_eq!(ask("dora@y.test"), None);
+        assert_eq!(ask("nobody@y.test"), None);
+        assert_eq!(ask("someone@elsewhere.test"), None);
+        set_opt_in(root, "carl@y.test", true).unwrap();
+        assert_eq!(ask("carl@y.test").map(|b| b.len()), Some(1), "opted in");
+        // A same-domain mailbox without calendars is free, not unknown.
+        assert_eq!(
+            lookup(root, "eve@y.test", "dora@y.test", mailboxes, from, to),
+            Some(Vec::new())
+        );
+        set_opt_in(root, "carl@y.test", false).unwrap();
+        assert_eq!(ask("carl@y.test"), None);
+        set_opt_in(root, "carl@y.test", false).unwrap();
+        assert!(set_opt_in(root, "../x", true).is_err());
+    }
+
+    #[test]
+    fn queries_are_rate_limited_per_user() {
+        let now = std::time::Instant::now();
+        for _ in 0..RATE_PER_MINUTE {
+            assert!(rate_ok("rate@x.test", now));
+        }
+        assert!(!rate_ok("rate@x.test", now));
+        assert!(rate_ok("other-rate@x.test", now));
+        assert!(rate_ok(
+            "rate@x.test",
+            now + std::time::Duration::from_secs(61)
+        ));
+    }
+}

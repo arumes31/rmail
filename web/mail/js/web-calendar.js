@@ -935,6 +935,68 @@ async function calCreate(draft) {
   calLoad();
 }
 
+// Free/busy of `addresses` for start..end: address -> "free" | "busy" | "tentative" | "unknown".
+async function calAvailability(addresses, start, end) {
+  const out = {};
+  if (!addresses.length) return out;
+  const to = new Date(Math.min(end.getTime(), start.getTime() + 31 * 86400000));
+  const query = new URLSearchParams({ from: start.toISOString(), to: to.toISOString(), attendees: addresses.join(",") });
+  const data = await api(`/calendar/freebusy?${query}`);
+  for (const a of data.attendees || []) {
+    const overlaps = (a.busy || []).filter((b) => new Date(b.start) < to && new Date(b.end) > start);
+    out[a.address] = !a.known ? "unknown" : overlaps.some((b) => !b.tentative) ? "busy" : overlaps.length ? "tentative" : "free";
+  }
+  return out;
+}
+
+const calAvailabilityLabel = (status) => ({ free: t("Free"), busy: t("Busy"), tentative: t("Tentative") })[status] || t("Unknown");
+
+// Attendees and a room for a new event, with their free/busy for the slot.
+function calInviteRows(slot) {
+  const people = node("input", "mt-input");
+  people.placeholder = "name@example.org, …";
+  people.setAttribute("aria-label", t("Attendees"));
+  const room = node("select", "mt-input");
+  room.setAttribute("aria-label", t("Room or equipment"));
+  let resources = [];
+  const status = node("p", "web-setting__hint");
+  status.setAttribute("aria-live", "polite");
+  const check = node("button", "mt-btn", t("Check availability"));
+  check.type = "button";
+  const addresses = () => people.value.split(/[,;\s]+/).map((a) => a.trim().toLowerCase()).filter((a) => a.includes("@"));
+  const drawRooms = (found = {}) => {
+    const chosen = room.value;
+    room.textContent = "";
+    addOptions(room, [["", t("No room or equipment")], ...resources.map((r) => {
+      const label = `${r.name || r.address}${r.capacity ? ` (${r.capacity})` : ""}`;
+      return [r.address, found[r.address] ? `${label} · ${calAvailabilityLabel(found[r.address])}` : label];
+    })]);
+    room.value = chosen;
+  };
+  const refresh = async () => {
+    const range = slot();
+    if (!range) return;
+    const wanted = [...new Set([...addresses(), ...resources.map((r) => r.address)])].slice(0, 20);
+    try {
+      const found = await calAvailability(wanted, range.start, range.end);
+      drawRooms(found);
+      status.textContent = addresses().map((a) => `${a}: ${calAvailabilityLabel(found[a])}`).join(" · ");
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  };
+  check.addEventListener("click", refresh);
+  api("/calendar/resources").then((data) => { resources = data.resources || []; drawRooms(); if (resources.length) refresh(); }).catch(() => {});
+  drawRooms();
+  const pair = node("span", "web-cal__pair");
+  pair.append(people, check);
+  return {
+    rows: [labelled(t("Attendees") + " ", pair), labelled(t("Room or equipment") + " ", room), status],
+    refresh,
+    value: () => [...new Set([...addresses(), room.value].filter(Boolean))],
+  };
+}
+
 // Full editor: a new event (occ null, draft given) or one of the user's own.
 function calEditor(occ, draft) {
   const existing = Boolean(occ);
@@ -996,6 +1058,17 @@ function calEditor(occ, draft) {
   body.append(labelled(t("All day") + " ", allDay), labelled(t("Starts") + " ", pair(startDate, startTime)), labelled(t("Ends") + " ", pair(endDate, endTime)));
   if (!readOnly && !(existing && occ.event.scheduled)) body.append(...repeat.rows);
   body.append(labelled(t("Reminder") + " ", reminder), labelled(t("Location") + " ", location), labelled(t("Notes") + " ", notes));
+  // The slot as typed so far, for free/busy.
+  const slot = () => {
+    const start = allDay.checked ? calFromIso(startDate.value) : new Date(`${startDate.value}T${startTime.value || "09:00"}`);
+    const end = allDay.checked ? calAddDays(calFromIso(endDate.value || startDate.value), 1) : new Date(`${endDate.value || startDate.value}T${endTime.value || "09:30"}`);
+    return Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start ? null : { start, end };
+  };
+  const invite = existing ? null : calInviteRows(slot);
+  if (invite) {
+    body.append(...invite.rows);
+    for (const field of [startDate, startTime, endDate, endTime]) field.addEventListener("change", invite.refresh);
+  }
   if (existing && occ.event.recurring && !readOnly) body.appendChild(node("p", "web-setting__hint", t("Changes apply to every event in the series.")));
   const problem = node("p", "web-cal__problem");
   problem.setAttribute("role", "alert");
@@ -1030,9 +1103,9 @@ function calEditor(occ, draft) {
         const series = repeat.value(isAllDay ? null : `${wallTime(start).slice(11)}`);
         await api("/calendar/events", {
           method: "POST",
-          body: { summary: title.value.trim(), location: location.value.trim(), description: notes.value, reminder: reminderValue(reminder), repeat: series && series.freq !== "none" ? series : undefined, ...calTimes(start, end, isAllDay) },
+          body: { summary: title.value.trim(), location: location.value.trim(), description: notes.value, reminder: reminderValue(reminder), repeat: series && series.freq !== "none" ? series : undefined, attendees: invite.value(), ...calTimes(start, end, isAllDay) },
         });
-        toast(t("Added “{title}”.", { title: title.value.trim() }));
+        toast(invite.value().length ? t("Added “{title}” and sent the invitations.", { title: title.value.trim() }) : t("Added “{title}”.", { title: title.value.trim() }));
       } else {
         const change = { reminder: reminderValue(reminder) };
         if (!readOnly) {
@@ -1164,6 +1237,21 @@ function calSettingsMenu(anchor) {
   select(t("Time scale") + " ", "zoom", "1", [["0.8", t("Compact")], ["1", t("Normal")], ["1.4", t("Large")]]);
   toggle(t("Week numbers") + " ", "weeknums");
   toggle(t("Shade non-working hours") + " ", "shade");
+  // Stored on the server: other domains' users ask the server, not this browser.
+  const share = node("input");
+  share.type = "checkbox";
+  share.disabled = true;
+  api("/calendar/freebusy-sharing").then((data) => { share.checked = Boolean(data.other_domains); share.disabled = false; }).catch(() => {});
+  share.addEventListener("change", async () => {
+    try {
+      await api("/calendar/freebusy-sharing", { method: "PUT", body: { other_domains: share.checked } });
+      toast(t("Sharing saved."));
+    } catch (error) {
+      share.checked = !share.checked;
+      toast(error.message, "error");
+    }
+  });
+  pop.appendChild(labelled(t("Share my free/busy with users of other domains on this server") + " ", share));
   pop.appendChild(node("p", "web-setting__hint", t("Keys: N new event, T today, ← → previous/next, 1 day, 2 work week, 3 week, 4 month, 5 agenda.")));
   const rect = anchor.getBoundingClientRect();
   calPlace(pop, rect.left - 300, rect.bottom);

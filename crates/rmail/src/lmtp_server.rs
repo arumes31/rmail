@@ -151,6 +151,11 @@ impl LocalDelivery {
         self
     }
 
+    /// The CalDAV data root, when calendars are served.
+    pub fn dav_root(&self) -> Option<&std::path::Path> {
+        self.dav_root.as_deref()
+    }
+
     /// Calendar answers from outside need DMARC under this authserv-id
     /// (see [`MaildirSink::with_reply_authserv`]).
     pub fn with_reply_authserv(mut self, authserv_id: Option<String>) -> Self {

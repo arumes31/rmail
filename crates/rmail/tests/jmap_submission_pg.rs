@@ -178,6 +178,7 @@ async fn jmap_submission_postgres_contract() {
         stats: None,
         notices: None,
         authserv_id: String::new(),
+        dav_root: None,
     });
     let router = Arc::new(rmail::jmap::JmapState::new(
         Arc::new(webmail),

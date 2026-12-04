@@ -30,7 +30,9 @@
 //! ```
 //!
 //! `POST /mailboxes` also takes `"expires_at"` (unix seconds, 0 clears): an
-//! alias stops delivering after it. The list carries each mailbox's last
+//! alias stops delivering after it, and `"resource"` (`"room"`,
+//! `"equipment"`, `""` for none) with `"capacity"`: a resource mailbox books
+//! itself ([`crate::resources`]). The list carries each mailbox's last
 //! activity ([`crate::last_seen`]), expiry and whether it is shared.
 
 use std::io::Read;
@@ -82,6 +84,9 @@ struct MailboxRow {
     expired: bool,
     /// Other mailboxes may open it in the webmail.
     shared: bool,
+    /// A resource that books itself (crate::resources): room or equipment.
+    resource: Option<String>,
+    capacity: Option<i32>,
 }
 
 fn mailbox_row(row: &sqlx::postgres::PgRow) -> MailboxRow {
@@ -99,6 +104,8 @@ fn mailbox_row(row: &sqlx::postgres::PgRow) -> MailboxRow {
         expires_at: None,
         expired: false,
         shared: false,
+        resource: None,
+        capacity: None,
     }
 }
 
@@ -124,6 +131,10 @@ struct MailboxRequest {
     domain_admin: Option<bool>,
     /// Alias expiry, unix seconds; 0 removes it.
     expires_at: Option<i64>,
+    /// "room" or "equipment" makes it a resource (with `capacity`, 0 or
+    /// none for no capacity); "" makes it a normal mailbox again.
+    resource: Option<String>,
+    capacity: Option<i32>,
 }
 
 /// Latest accepted expiry (9999-12-31).
@@ -482,6 +493,16 @@ async fn list_mailboxes(
             .unwrap_or_default()
             .into_iter()
             .collect();
+    let resources: std::collections::HashMap<String, (String, Option<i32>)> =
+        sqlx::query_as::<_, (String, String, Option<i32>)>(
+            "SELECT address, kind, capacity FROM rmail.mailbox_resources",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(address, kind, capacity)| (address, (kind, capacity)))
+        .collect();
     let mailboxes: Vec<MailboxRow> = rows
         .iter()
         .filter(|row| {
@@ -500,6 +521,10 @@ async fn list_mailboxes(
                 mailbox.expired = *expired;
             }
             mailbox.shared = shared.contains(&mailbox.address);
+            if let Some((kind, capacity)) = resources.get(&mailbox.address.to_ascii_lowercase()) {
+                mailbox.resource = Some(kind.clone());
+                mailbox.capacity = *capacity;
+            }
             mailbox
         })
         .collect();
@@ -539,6 +564,16 @@ async fn upsert_mailbox(
         .is_some_and(|at| !(0..=MAX_EXPIRY).contains(&at))
     {
         return reply(StatusCode::BAD_REQUEST, "invalid expiry");
+    }
+    if request
+        .resource
+        .as_deref()
+        .is_some_and(|kind| !matches!(kind, "" | "room" | "equipment"))
+        || request
+            .capacity
+            .is_some_and(|c| !(0..=100_000).contains(&c))
+    {
+        return reply(StatusCode::BAD_REQUEST, "invalid resource");
     }
     let password = request.password.map(Zeroizing::new);
     let hash = match password.as_ref().filter(|p| !p.is_empty()) {
@@ -602,6 +637,27 @@ async fn upsert_mailbox(
             }
             None => {}
         }
+        match request.resource.as_deref() {
+            Some("") => {
+                sqlx::query("DELETE FROM rmail.mailbox_resources WHERE address = $1")
+                    .bind(&address)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Some(kind) => {
+                sqlx::query(
+                    "INSERT INTO rmail.mailbox_resources(address, kind, capacity) \
+                     VALUES($1, $2, NULLIF($3, 0)) ON CONFLICT (address) \
+                     DO UPDATE SET kind = EXCLUDED.kind, capacity = EXCLUDED.capacity",
+                )
+                .bind(&address)
+                .bind(kind)
+                .bind(request.capacity.unwrap_or(0))
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {}
+        }
         tx.commit().await?;
         Ok::<_, sqlx::Error>(created)
     }
@@ -625,6 +681,7 @@ async fn upsert_mailbox(
                     "domain_admin": request.domain_admin,
                     "redirect_changed": request.redirect_to.is_some(),
                     "expires_at": request.expires_at,
+                    "resource": request.resource,
                 }),
             )
             .await;
@@ -763,6 +820,7 @@ async fn delete_mailbox(
                 "DELETE FROM rmail.mailbox_shares WHERE mailbox = $1 OR member = $1",
                 "DELETE FROM rmail.mailbox_last_seen WHERE address = $1",
                 "DELETE FROM rmail.mailbox_app_passwords WHERE address = $1",
+                "DELETE FROM rmail.mailbox_resources WHERE address = $1",
             ] {
                 sqlx::query(sql).bind(&address).execute(&mut *tx).await?;
             }

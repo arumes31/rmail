@@ -4,12 +4,19 @@
 //!
 //! ```text
 //! GET    /api/v1/user/calendar/events?from=2026-11-01&to=2026-12-01
-//! POST   /api/v1/user/calendar/events     {"summary","start","end","all_day","location","description","reminder","repeat"}
+//! POST   /api/v1/user/calendar/events     {"summary","start","end","all_day","location","description","reminder","repeat","attendees":[..]}
+//!        attendees make it a meeting the user organises: invitations (and
+//!        later updates, cancels) go out as iMIP through submission
 //! PUT    /api/v1/user/calendar/events/{uid}  {"reminder": minutes before start | null, "repeat"} (fields optional)
 //!        repeat: {"freq": none|daily|weekly|monthly|yearly, "until": "2026-12-31", "count": 1..=1000}
 //! DELETE /api/v1/user/calendar/events/{uid}
 //! GET    /api/v1/user/calendar/shares     {"shares":[{"address","write"}]}
 //! PUT    /api/v1/user/calendar/shares     share the default calendar
+//! GET    /api/v1/user/calendar/freebusy?from=2026-11-02T08:00:00Z&to=...&attendees=a@x,b@y
+//!        -> {"attendees":[{"address","known":true,"busy":[{"start","end","tentative"}]}]}
+//!        (see crate::freebusy: at most 31 days and 20 attendees, rate-limited)
+//! GET    /api/v1/user/calendar/resources  rooms and equipment of the user's domain
+//! GET|PUT /api/v1/user/calendar/freebusy-sharing  {"other_domains": bool}
 //! GET    /api/v1/user/contacts
 //! POST   /api/v1/user/contacts            {"name","email","phone","org","groups":[..]}
 //! PUT    /api/v1/user/contacts/{uid}      {"groups":[..]}
@@ -50,11 +57,43 @@ const MAX_IMPORT_CARDS: usize = 5000;
 pub struct PimState {
     users: Arc<UserQuarantineState>,
     root: PathBuf,
+    /// Mailboxes and resources for free/busy; none answers "unknown".
+    pool: Option<sqlx::PgPool>,
+    /// Sends iMIP for meetings the user organises or answers.
+    submit: std::sync::OnceLock<(crate::submit::SubmitServices, tokio::runtime::Handle)>,
 }
 
 impl PimState {
     pub fn new(users: Arc<UserQuarantineState>, root: PathBuf) -> Self {
-        Self { users, root }
+        Self {
+            users,
+            root,
+            pool: None,
+            submit: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn with_pool(mut self, pool: sqlx::PgPool) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
+    /// Send iMIP for meeting changes. Must be called inside the server runtime.
+    pub fn enable_sending(&self, services: crate::submit::SubmitServices) {
+        let _ = self
+            .submit
+            .set((services, tokio::runtime::Handle::current()));
+    }
+
+    /// iMIP for the signed-in user's change of the event at `path`, as
+    /// CalDAV sends it ([`crate::dav_server::send_scheduling`]).
+    fn schedule(&self, headers: &HeaderMap, path: &Path, old: Option<&str>, new: Option<&str>) {
+        if let (Some(submit), Some((user, grant))) = (
+            self.submit.get().cloned(),
+            self.users.session_grant(headers),
+        ) {
+            crate::dav_server::send_scheduling(submit, &self.root, &user, grant, path, old, new);
+        }
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -70,6 +109,12 @@ impl PimState {
             .route(
                 "/api/v1/user/calendar/shares",
                 get(get_shares).put(put_shares),
+            )
+            .route("/api/v1/user/calendar/freebusy", get(free_busy))
+            .route("/api/v1/user/calendar/resources", get(list_resources))
+            .route(
+                "/api/v1/user/calendar/freebusy-sharing",
+                get(get_sharing).put(put_sharing),
             )
             .route(
                 "/api/v1/user/contacts",
@@ -229,18 +274,18 @@ pub(crate) fn new_uid() -> String {
 /// One `VEVENT`: its own properties (not those of nested `VALARM`s or of a
 /// `VTIMEZONE`) and the `TRIGGER`s (params, value) of its `DISPLAY` alarms.
 #[derive(Default)]
-struct Vevent {
-    props: Vec<(String, String, String)>,
+pub(crate) struct Vevent {
+    pub(crate) props: Vec<(String, String, String)>,
     triggers: Vec<(String, String)>,
 }
 
 impl Vevent {
-    fn get(&self, name: &str) -> Option<&(String, String, String)> {
+    pub(crate) fn get(&self, name: &str) -> Option<&(String, String, String)> {
         self.props.iter().find(|(n, _, _)| n == name)
     }
 }
 
-fn vevents(text: &str) -> Vec<Vevent> {
+pub(crate) fn vevents(text: &str) -> Vec<Vevent> {
     let mut out = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     // The current alarm's TRIGGER and whether it is a DISPLAY alarm.
@@ -783,15 +828,15 @@ fn event_value(event: &Vevent, owner: &str, file: &str) -> Option<Value> {
 
 /// Most occurrences one recurring event lists, periods (days, weeks, months,
 /// years) the expansion steps through past the range end, and at most in all.
-const MAX_OCCURRENCES: usize = 500;
+pub(crate) const MAX_OCCURRENCES: usize = 500;
 const MAX_PERIODS: i64 = 5000;
 const MAX_STEPS: i64 = 100_000;
 
 /// A date, with a wall-clock time unless it is an all-day value.
-type Moment = (time::Date, Option<time::Time>);
+pub(crate) type Moment = (time::Date, Option<time::Time>);
 
 /// `20261113`, `20261113T100000` or `20261113T100000Z` (UTC flag second).
-fn parse_ics(value: &str) -> Option<(Moment, bool)> {
+pub(crate) fn parse_ics(value: &str) -> Option<(Moment, bool)> {
     let v = value.trim();
     let num = |range: std::ops::Range<usize>| v.get(range)?.parse::<u8>().ok();
     let year: i32 = v.get(..4)?.parse().ok()?;
@@ -807,7 +852,7 @@ fn parse_ics(value: &str) -> Option<(Moment, bool)> {
     Some(((date, Some(clock)), v.ends_with('Z')))
 }
 
-fn format_ics((date, clock): Moment, utc: bool) -> String {
+pub(crate) fn format_ics((date, clock): Moment, utc: bool) -> String {
     let day = format!(
         "{:04}{:02}{:02}",
         date.year(),
@@ -826,11 +871,11 @@ fn format_ics((date, clock): Moment, utc: bool) -> String {
     }
 }
 
-fn at_time((date, clock): Moment) -> time::PrimitiveDateTime {
+pub(crate) fn at_time((date, clock): Moment) -> time::PrimitiveDateTime {
     time::PrimitiveDateTime::new(date, clock.unwrap_or(time::Time::MIDNIGHT))
 }
 
-fn shift(moment: Moment, by: time::Duration) -> Option<Moment> {
+pub(crate) fn shift(moment: Moment, by: time::Duration) -> Option<Moment> {
     let moved = at_time(moment).checked_add(by)?;
     Some((moved.date(), moment.1.map(|_| moved.time())))
 }
@@ -847,7 +892,7 @@ fn add_months(date: time::Date, months: i64) -> Option<time::Date> {
 /// `first_day` (listing range start) up to the day `last_day` (range end),
 /// skipping `excluded`; `utc` is whether DTSTART is in UTC. None when the
 /// rule uses parts this expansion does not support.
-fn expand(
+pub(crate) fn expand(
     rule: &str,
     start: Moment,
     utc: bool,
@@ -1153,6 +1198,25 @@ struct NewEvent {
     /// The browser's IANA zone: start and end are then wall-clock times.
     #[serde(default)]
     zone: Option<String>,
+    /// People and resources to invite (at most [`MAX_INVITEES`]).
+    #[serde(default)]
+    attendees: Vec<String>,
+}
+
+const MAX_INVITEES: usize = 20;
+
+/// A plain address as the share list accepts it (no header or iCalendar
+/// syntax can ride along), lower case.
+fn plain_address(address: &str) -> Option<String> {
+    let a = address.trim();
+    let (local, domain) = a.split_once('@')?;
+    (a.len() <= 254
+        && !local.is_empty()
+        && domain.contains('.')
+        && !domain.contains('@')
+        && a.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "@._+-".contains(c)))
+    .then(|| a.to_ascii_lowercase())
 }
 
 /// Wall-clock start / end in the browser's zone -> `;TZID=` params and
@@ -1203,6 +1267,35 @@ async fn create_event(
         Some(Ok(rule)) => rule,
         None => None,
     };
+    let mut invitees: Vec<String> = Vec::new();
+    for address in &event.attendees {
+        match plain_address(address) {
+            Some(a) if a != user && !invitees.contains(&a) => invitees.push(a),
+            Some(_) => {}
+            None => return reply(StatusCode::BAD_REQUEST, "check the attendees"),
+        }
+    }
+    if invitees.len() > MAX_INVITEES {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "invite at most 20 people and resources",
+        );
+    }
+    if !invitees.is_empty()
+        && (state.submit.get().is_none() || state.users.session_grant(&headers).is_none())
+    {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sending invitations is not available",
+        );
+    }
+    // Only the user's own domain: the event must not reveal other domains' resources.
+    let colleagues: Vec<String> = invitees
+        .iter()
+        .filter(|a| crate::freebusy::same_domain(a, &user))
+        .cloned()
+        .collect();
+    let kinds = resource_kinds(state.pool.as_ref(), &colleagues).await;
     let uid = new_uid();
     let mut ics = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rmail//Web//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
@@ -1225,6 +1318,19 @@ DTSTAMP:{}\r\nSUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
             escape(event.description.trim())
         ));
     }
+    if !invitees.is_empty() {
+        ics.push_str(&format!("ORGANIZER:mailto:{user}\r\n"));
+    }
+    for address in &invitees {
+        let cutype = match kinds.iter().find(|(a, _)| a == address) {
+            Some((_, kind)) if kind == "room" => ";CUTYPE=ROOM",
+            Some(_) => ";CUTYPE=RESOURCE",
+            None => "",
+        };
+        ics.push_str(&format!(
+            "ATTENDEE{cutype};ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{address}\r\n"
+        ));
+    }
     if let Some(minutes) = event.reminder {
         ics.push_str(&alarm_block(minutes));
     }
@@ -1234,9 +1340,29 @@ DTSTAMP:{}\r\nSUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
     if !crate::dav_server::fits(&path, ics.len()) {
         return reply(StatusCode::INSUFFICIENT_STORAGE, "the calendar is full");
     }
-    match std::fs::write(path, ics) {
-        Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
+    match std::fs::write(&path, &ics) {
+        Ok(()) => {
+            state.schedule(&headers, &path, None, Some(&ics));
+            (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response()
+        }
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
+    }
+}
+
+/// (address, kind) of the resources among `addresses`.
+async fn resource_kinds(
+    pool: Option<&sqlx::PgPool>,
+    addresses: &[String],
+) -> Vec<(String, String)> {
+    match pool {
+        Some(pool) if !addresses.is_empty() => sqlx::query_as(
+            "SELECT address, kind FROM rmail.mailbox_resources WHERE address = ANY($1)",
+        )
+        .bind(addresses)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
@@ -1585,6 +1711,7 @@ async fn update_event(
     let Ok(mut updated) = std::fs::read_to_string(&path) else {
         return reply(StatusCode::NOT_FOUND, "not found");
     };
+    let old = updated.clone();
     if let Some(reminder) = change.reminder {
         let Some(text) = with_reminder(&updated, reminder) else {
             return reply(StatusCode::BAD_REQUEST, "not an event");
@@ -1624,7 +1751,11 @@ async fn update_event(
     }
     // Unique fsynced temp renamed over the event: no cut-off or racing writes.
     match crate::util::write_atomic(&path, updated.as_bytes(), 0o600) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            // A meeting's attendees (and booked resources) follow the change.
+            state.schedule(&headers, &path, Some(&old), Some(&updated));
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
     }
 }
@@ -1634,7 +1765,20 @@ async fn delete_event(
     headers: HeaderMap,
     UrlPath(uid): UrlPath<String>,
 ) -> Response {
-    remove(&state, &headers, Kind::Calendar, &uid, "ics")
+    if !safe_uid(&uid) {
+        return reply(StatusCode::BAD_REQUEST, "invalid id");
+    }
+    let old = state.users.signed_in(&headers).and_then(|user| {
+        let path = state.dir(&user, Kind::Calendar).join(format!("{uid}.ics"));
+        Some((std::fs::read_to_string(&path).ok()?, path))
+    });
+    let response = remove(&state, &headers, Kind::Calendar, &uid, "ics");
+    if let Some((old, path)) = old
+        && response.status().is_success()
+    {
+        state.schedule(&headers, &path, Some(&old), None);
+    }
+    response
 }
 
 fn remove(
@@ -2434,6 +2578,165 @@ async fn put_shares(
         .collect();
     state.dir(&user, Kind::Calendar);
     match crate::dav_server::set_shares(&state.root, &user, Kind::Calendar, "default", &shares) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
+    }
+}
+
+#[derive(Deserialize)]
+struct FreeBusyQuery {
+    from: String,
+    to: String,
+    #[serde(default)]
+    attendees: String,
+}
+
+/// Longest free/busy range the web client may ask for.
+const MAX_FREEBUSY_DAYS: i64 = 31;
+
+/// Free/busy of up to [`MAX_INVITEES`] addresses (see [`crate::freebusy`]):
+/// `known: false` for anything the user may not see, whatever the reason.
+async fn free_busy(
+    State(state): State<Arc<PimState>>,
+    headers: HeaderMap,
+    Query(query): Query<FreeBusyQuery>,
+) -> Response {
+    let Some(user) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let (Ok(from), Ok(to)) = (
+        query.from.trim().parse::<jiff::Timestamp>(),
+        query.to.trim().parse::<jiff::Timestamp>(),
+    ) else {
+        return reply(StatusCode::BAD_REQUEST, "check the time range");
+    };
+    if to <= from || to.duration_since(from).as_secs() > MAX_FREEBUSY_DAYS * 86_400 {
+        return reply(StatusCode::BAD_REQUEST, "ask for at most 31 days");
+    }
+    let mut attendees: Vec<String> = Vec::new();
+    for address in query
+        .attendees
+        .split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
+        let address = address.to_ascii_lowercase();
+        if address.len() > 320 {
+            return reply(StatusCode::BAD_REQUEST, "check the attendees");
+        }
+        if !attendees.contains(&address) {
+            attendees.push(address);
+        }
+    }
+    if attendees.len() > MAX_INVITEES {
+        return reply(StatusCode::BAD_REQUEST, "ask for at most 20 attendees");
+    }
+    if !crate::freebusy::rate_ok(&user, std::time::Instant::now()) {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many free/busy queries, wait a minute",
+        );
+    }
+    // Mailboxes (not aliases) among them; no database: all unknown.
+    let mailboxes: Vec<String> = match &state.pool {
+        Some(pool) => match sqlx::query_scalar(
+            "SELECT lower(address) FROM rmail.identity_recipient_users \
+             WHERE lower(address) = ANY($1) AND NOT coalesce(redirect_only, false) \
+             AND NOT coalesce(disabled, false)",
+        )
+        .bind(&attendees)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "free/busy unavailable"),
+        },
+        None => Vec::new(),
+    };
+    let root = state.root.clone();
+    let answers = tokio::task::spawn_blocking(move || {
+        attendees
+            .iter()
+            .map(|address| {
+                let mailbox = |a: &str| mailboxes.iter().find(|m| *m == a).cloned();
+                match crate::freebusy::lookup(&root, &user, address, mailbox, from, to) {
+                    Some(busy) => json!({
+                        "address": address,
+                        "known": true,
+                        "busy": busy.iter().map(|b| json!({
+                            "start": b.start.to_string(),
+                            "end": b.end.to_string(),
+                            "tentative": b.tentative,
+                        })).collect::<Vec<_>>(),
+                    }),
+                    None => json!({ "address": address, "known": false }),
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    match answers {
+        Ok(answers) => Json(json!({ "attendees": answers })).into_response(),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "free/busy unavailable"),
+    }
+}
+
+/// Rooms and equipment of the user's domain, for the invite dialog.
+async fn list_resources(State(state): State<Arc<PimState>>, headers: HeaderMap) -> Response {
+    let Some(user) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    let Some(pool) = &state.pool else {
+        return Json(json!({ "resources": [] })).into_response();
+    };
+    let domain = user.rsplit_once('@').map_or("", |(_, d)| d).to_owned();
+    type Row = (String, Option<String>, String, Option<i32>);
+    let rows: Result<Vec<Row>, _> = sqlx::query_as(
+        "SELECT r.address, m.name, r.kind, r.capacity FROM rmail.mailbox_resources r \
+         JOIN rmail.admin_mailbox_list($1) m ON lower(m.address) = r.address \
+         WHERE NOT m.disabled ORDER BY r.kind DESC, r.address",
+    )
+    .bind(&domain)
+    .fetch_all(pool)
+    .await;
+    match rows {
+        Ok(rows) => Json(json!({
+            "resources": rows
+                .into_iter()
+                .map(|(address, name, kind, capacity)| json!({
+                    "address": address,
+                    "name": name.unwrap_or_default(),
+                    "kind": kind,
+                    "capacity": capacity,
+                }))
+                .collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "resources unavailable"),
+    }
+}
+
+async fn get_sharing(State(state): State<Arc<PimState>>, headers: HeaderMap) -> Response {
+    let Some(user) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    Json(json!({ "other_domains": crate::freebusy::opted_in(&state.root, &user) })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SharingRequest {
+    other_domains: bool,
+}
+
+async fn put_sharing(
+    State(state): State<Arc<PimState>>,
+    headers: HeaderMap,
+    Json(request): Json<SharingRequest>,
+) -> Response {
+    let Some(user) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    match crate::freebusy::set_opt_in(&state.root, &user, request.other_domains) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
     }
@@ -3547,6 +3850,99 @@ SUMMARY:Moved once\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
                 .expect("refused without reading the body")
                 .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn free_busy_api_checks_and_sharing() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(
+            crate::alias_forward::QueueForwarder::new(
+                crate::queue_spool::QueueSpool::create(dir.path().join("queue")).unwrap(),
+                crate::queue_spool::QueuePolicy::default(),
+            )
+            .unwrap(),
+        );
+        let users = Arc::new(UserQuarantineState::new(
+            Arc::new(
+                crate::quarantine_store::QuarantineStore::open(&dir.path().join("q"), queue)
+                    .unwrap(),
+            ),
+            crate::smtp_auth::SmtpAuthenticator::new(
+                "postgres://u:p@127.0.0.1:1/x",
+                crate::smtp_auth::SmtpAuthPolicy::default(),
+            )
+            .unwrap(),
+            crate::submit::default_throttle(),
+        ));
+        let session = users.session_for_test("fb@x.test");
+        let router = Arc::new(PimState::new(users, dir.path().join("dav"))).router();
+        let call = |method: &str, uri: String, body: &str| {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {session}"),
+                )
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_owned()))
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+        let fb = |range: &str, who: &str| {
+            format!("/api/v1/user/calendar/freebusy?{range}&attendees={who}")
+        };
+        let day = "from=2026-11-02T00:00:00Z&to=2026-11-03T00:00:00Z";
+        // Without a mailbox directory nobody is known, the user included.
+        let (status, body) = call("GET", fb(day, "fb@x.test,nobody@y.test"), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["attendees"],
+            json!([
+                {"address": "fb@x.test", "known": false},
+                {"address": "nobody@y.test", "known": false},
+            ])
+        );
+        let long = "from=2026-11-01T00:00:00Z&to=2026-12-03T00:00:00Z";
+        assert_eq!(
+            call("GET", fb(long, "a@x.test"), "").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let reversed = "from=2026-11-03T00:00:00Z&to=2026-11-02T00:00:00Z";
+        assert_eq!(
+            call("GET", fb(reversed, "a@x.test"), "").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let many: Vec<String> = (0..21).map(|i| format!("p{i}@x.test")).collect();
+        assert_eq!(
+            call("GET", fb(day, &many.join(",")), "").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        // Opt-in to other domains round-trips.
+        let sharing = || "/api/v1/user/calendar/freebusy-sharing".to_owned();
+        assert_eq!(call("GET", sharing(), "").await.1["other_domains"], false);
+        let on = call("PUT", sharing(), r#"{"other_domains":true}"#).await;
+        assert_eq!(on.0, StatusCode::NO_CONTENT);
+        assert_eq!(call("GET", sharing(), "").await.1["other_domains"], true);
+        // Inviting needs the sending services (and a session grant).
+        let invite = r#"{"summary":"Plan","start":"2026-11-02T09:00:00Z","end":"2026-11-02T10:00:00Z","attendees":["room@x.test"]}"#;
+        let refused = call("POST", "/api/v1/user/calendar/events".into(), invite).await;
+        assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
+        let bad = r#"{"summary":"Plan","start":"2026-11-02T09:00:00Z","attendees":["x@y@z.test"]}"#;
+        let bad = call("POST", "/api/v1/user/calendar/events".into(), bad).await;
+        assert_eq!(bad.0, StatusCode::BAD_REQUEST);
     }
 
     #[test]

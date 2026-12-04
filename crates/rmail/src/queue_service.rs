@@ -117,6 +117,39 @@ impl LocalRoute {
         if let Some(sink) = sink.as_mut() {
             sink.set_sender(Some(job.sender.as_str()).filter(|sender| *sender != "<>"));
         }
+        // A scheduled send (owned by the mailbox that submitted it) books its
+        // resources now, not at submission: cancelled before its time, it
+        // booked nothing (see `crate::resources`).
+        if let (Some(owner), Some(root), Some(sink)) =
+            (&job.owner, self.delivery.dav_root(), sink.as_mut())
+        {
+            let local: Vec<String> = pending
+                .iter()
+                .map(|&i| job.recipients[i].address.clone())
+                .collect();
+            let directory = &self.directory;
+            let bookings = crate::resources::book_submitted(
+                root,
+                owner,
+                |a| matches!(directory.may_send_as(a, owner), Ok(true)),
+                &local,
+                |a| matches!(directory.is_resource(a), Ok(true)),
+                &job.payload,
+                crate::util::unix_now(),
+            );
+            // The organiser is a mailbox of the resource's domain, so local.
+            for booking in bookings {
+                if !matches!(
+                    sink.deliver(&booking.organizer, &booking.reply),
+                    DeliveryResult::Delivered
+                ) {
+                    eprintln!(
+                        "queue: reply of resource {} not delivered",
+                        booking.resource
+                    );
+                }
+            }
+        }
         for &index in pending {
             let address = &job.recipients[index].address;
             let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
@@ -998,6 +1031,67 @@ body
         assert_eq!(summary.failed, 1);
         assert!(!mail.join("local.test").join("gone").exists());
         assert_eq!(delivered_files(&mail), 2);
+    }
+
+    #[tokio::test]
+    async fn a_released_scheduled_send_books_the_resource_as_its_owner() {
+        struct Rooms;
+        impl RecipientDirectory for Rooms {
+            fn route(&self, address: &str) -> Result<crate::mx::Route, crate::mx::LookupError> {
+                Ok(crate::mx::Route::Deliver(vec![address.to_owned()]))
+            }
+            fn is_local_domain(&self, domain: &str) -> Result<bool, crate::mx::LookupError> {
+                Ok(domain == "local.test")
+            }
+            fn is_resource(&self, address: &str) -> Result<bool, crate::mx::LookupError> {
+                Ok(address == "room@local.test")
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (mail, dav) = (root.path().join("mail"), root.path().join("dav"));
+        std::fs::create_dir(&mail).unwrap();
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:q1\r\n\
+DTSTAMP:20261020T000000Z\r\nDTSTART:20991102T090000Z\r\nDTEND:20991102T100000Z\r\n\
+ORGANIZER:mailto:ann@local.test\r\nATTENDEE:mailto:room@local.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let to = ["room@local.test".to_owned()];
+        let payload =
+            crate::itip::compose("ann@local.test", &to, crate::itip::Method::Request, ics, 0);
+        let local = LocalRoute {
+            directory: Arc::new(Rooms),
+            delivery: Arc::new(
+                LocalDelivery::open(mail.clone(), None, None, None, None, None)
+                    .unwrap()
+                    .with_dav_root(dav.clone()),
+            ),
+        };
+        let booked = || {
+            crate::pim::files(&dav.join("room@local.test/calendars/default"), ".ics")
+                .unwrap_or_default()
+                .len()
+        };
+        for (id, owner, books) in [
+            ("plain", None, false),
+            ("held", Some("ann@local.test"), true),
+        ] {
+            let spool = QueueSpool::create(root.path().join(id)).unwrap();
+            let mut job = QueueJob::new(
+                id,
+                "ann@local.test",
+                vec![RecipientState::new("room@local.test").unwrap()],
+                payload.clone(),
+                0,
+                QueuePolicy::default(),
+            )
+            .unwrap();
+            job.owner = owner.map(str::to_owned);
+            spool.publish(&job).unwrap();
+            let service = QueueService::local_only(spool, config(), local.clone()).unwrap();
+            assert_eq!(service.run_once(0).await.unwrap().delivered, 1);
+            // A job without owner was submitted directly: it booked there.
+            assert_eq!(booked() == 1, books, "{id}");
+        }
+        // The REPLY reached the organiser's inbox.
+        assert_eq!(delivered_files(&mail.join("local.test/ann")), 1);
     }
 
     #[tokio::test]

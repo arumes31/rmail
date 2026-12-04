@@ -560,7 +560,59 @@
   is not advertised): clients that mail invitations themselves are skipped by
   User-Agent (`ITIP_CLIENT_AGENTS`, default Thunderbird, Evolution and eM
   Client) or per `SCHEDULE-AGENT=CLIENT`; Apple Calendar/iOS and DAVx5 rely
-  on the server to send them.
+  on the server to send them. The web calendar invites too: a new event takes
+  attendees and a room or equipment, and its later changes and deletion send
+  updates and cancellations the same way.
+- **Free/busy**: users see when mailboxes of their own domain (and its
+  resources) are busy, as time ranges with BUSY or BUSY-TENTATIVE only, never
+  titles or details. Transparent and cancelled events do not count; recurring
+  events are expanded within the asked range (the rules the web calendar
+  expands; a series using other rule parts, such as BYMONTHDAY, BYSETPOS,
+  monthly or yearly BYDAY or RDATE, counts as busy from its first instance to
+  the end of the asked range, so it may over-report but never misses one).
+  Mailboxes of other domains
+  on the same server show their free/busy only when their owner ticked "Share
+  my free/busy with users of other domains on this server" in the web
+  calendar settings (off by default). Everything else (no such address, an
+  alias, an external address, an other-domain mailbox that did not opt in)
+  answers the same "unknown", so free/busy never tells whether an address
+  exists. The web invite dialog shows it for the attendees and the domain's
+  rooms ("Check availability"; `GET /api/v1/user/calendar/freebusy`, at most
+  31 days and 20 addresses, 30 queries a minute per user). CalDAV clients
+  get it for their own (or shared) calendars with the `free-busy-query`
+  REPORT (RFC 4791 7.10, at most 366 days). RFC 6638 scheduling (schedule
+  outbox POST of a VFREEBUSY for other users) is not implemented and not
+  advertised.
+- **Resources (rooms, equipment)**: the admin center marks a mailbox as a
+  room or equipment (optional capacity). A new resource gets a random password
+  nobody knows, so it cannot sign in (an admin who sets a password can sign in
+  as it, e.g. to read its mail). When a user of the resource's domain invites
+  it (web calendar, CalDAV, ActiveSync or a client that mails invitations
+  itself through submission), the resource answers: a free slot is filed in
+  its calendar and accepted, a taken one is declined with a comment naming
+  only the time of the booking in the way. Every instance of the request is
+  checked against every booking over the request's whole span, and a booking
+  always occupies the resource, even one marked "show as free". Updates move
+  the booking (or give it up when the new time is taken), cancellations
+  remove it. Requests the check cannot cover completely are declined with a
+  comment instead of guessed: no end or nothing ahead, an open-ended series
+  (no COUNT or UNTIL), a series reaching more than five years past its start
+  or over 500 instances, recurrence the expander cannot handle (BYMONTHDAY,
+  BYSETPOS, monthly or yearly BYDAY, RDATE: "Recurrence rule not supported by
+  automatic booking; please book single occurrences or contact the resource
+  manager"), or a resource calendar too full to read for that span. Such a
+  series already in a resource calendar blocks every slot from its first
+  instance on, so a resource is never double-booked. Check and write hold a
+  file lock in the resource's calendar folder, also across instances sharing
+  the data directory. Only mail sent by the signed-in organiser (or one of
+  its send-as aliases) of the same domain books, decided by the submission
+  login, never by a header. Immediate sends book in submission; scheduled
+  sends ("Send later", and the undo-send hold) book when the queue releases
+  them, as the mailbox that scheduled them, so a send cancelled in time books
+  nothing. Invitations from other domains or from outside, and any delivered
+  mail, are just filed in the resource's mailbox and change nothing. Anyone
+  in the domain can book. A REQUEST for single instances only is left as
+  mail.
 - **Version**: `0.1.<commits on main>+<short sha>`, computed by CI
   (`scripts/version.sh`) and built in as `RMAIL_VERSION`; shown by
   `rmail --version`, `/version`, the admin center footer and system page,

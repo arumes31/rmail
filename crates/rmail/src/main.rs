@@ -653,10 +653,10 @@ async fn serve() -> Result<(), String> {
             dav.clone().router().merge(activesync.clone().router()),
             dav_guard,
         ));
-        let pim = std::sync::Arc::new(rmail::pim::PimState::new(
-            users.clone(),
-            layout.root.join("dav"),
-        ));
+        let pim = std::sync::Arc::new(
+            rmail::pim::PimState::new(users.clone(), layout.root.join("dav"))
+                .with_pool(pool.clone()),
+        );
         // Last activity per mailbox: collected in memory, written once a minute.
         tokio::spawn(rmail::last_seen::flush_loop(pool.clone(), stop.subscribe()));
         // To Do reminders arrive as mail from todo@<domain>, also with no browser open.
@@ -694,7 +694,7 @@ async fn serve() -> Result<(), String> {
             .clone()
             .router()
             .merge(webmail.clone().router())
-            .merge(pim.router())
+            .merge(pim.clone().router())
             .merge(device_setup.clone().router());
         if let Some(service) = &passkeys {
             user_router = user_router.merge(
@@ -1674,11 +1674,13 @@ async fn serve() -> Result<(), String> {
                     })?
                     .authserv_id()
                     .unwrap_or_default(),
+                    dav_root: Some(layout.root.join("dav")),
                 };
                 // Webmail sends through the same submission checks.
                 webmail.enable_sending(submit.clone());
                 activesync.enable_sending(submit.clone());
                 dav.enable_sending(submit.clone());
+                pim.enable_sending(submit.clone());
                 setup_test.enable_sending(submit.clone());
                 for (listener, mode) in mail_listeners {
                     let mut session = rmail::lmtp::Config::smtp(config.mail_hostname.clone(), true);

@@ -16,6 +16,8 @@
 //!   from file contents, so clients see these writes on their next sync.
 //! - New invitations (METHOD:REQUEST) stay normal mail; the web client
 //!   answers them with [`reply_for`] and files the event with [`file_invite`].
+//! - Resource mailboxes answer at submission ([`crate::resources`]); local
+//!   delivery never applies iTIP to their calendars.
 //!
 //! shortcut: iMIP only, not RFC 6638 implicit scheduling: there is no
 //! schedule inbox/outbox and `calendar-auto-schedule` is not advertised.
@@ -217,7 +219,7 @@ fn master_lines(lines: &[String]) -> Vec<&str> {
 }
 
 /// A value of the master VEVENT (see [`master_lines`]).
-fn event_value(lines: &[String], key: &str) -> Option<String> {
+pub(crate) fn event_value(lines: &[String], key: &str) -> Option<String> {
     master_lines(lines).into_iter().find_map(|line| {
         let (name, _, value) = split_line(line);
         (name == key).then(|| value.trim().to_owned())
@@ -255,7 +257,7 @@ fn organizer(lines: &[String]) -> Option<String> {
 }
 
 /// The ORGANIZER address, whoever schedules the event.
-fn organizer_address(lines: &[String]) -> Option<String> {
+pub(crate) fn organizer_address(lines: &[String]) -> Option<String> {
     event_lines(lines).into_iter().find_map(|line| {
         let (name, _, value) = split_line(line);
         (name == "ORGANIZER").then(|| mailto(value)).flatten()
@@ -263,7 +265,7 @@ fn organizer_address(lines: &[String]) -> Option<String> {
 }
 
 /// Attendees the server schedules, without duplicates.
-fn attendees(lines: &[String]) -> Vec<String> {
+pub(crate) fn attendees(lines: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in event_lines(lines) {
         let (name, params, value) = split_line(line);
@@ -2352,6 +2354,23 @@ pub fn file_invite(path: &Path, ics: &str, attendee: &str, partstat: &str) -> st
     let answer = [(attendee.to_ascii_lowercase(), partstat.to_owned())];
     let copy = set_partstat(ics, &answer, |_| true, true).unwrap_or_else(|| ics.to_owned());
     write_atomic(path, &copy)
+}
+
+/// Apply the organiser's CANCEL `ics` to the copy at `path` (from
+/// [`invite_path`]): the whole event removes the copy, an instance
+/// (RECURRENCE-ID) is marked cancelled in it.
+pub fn cancel_at(path: &Path, ics: &str) -> std::io::Result<()> {
+    let mail = unfold(ics);
+    if rid_line(&mail).is_none() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let Some(stored) = read_capped(path) else {
+        return Ok(());
+    };
+    write_atomic(path, &fold_join(&cancel_copy(unfold(&stored), &mail)))
 }
 
 /// What the web client shows for an invitation.
