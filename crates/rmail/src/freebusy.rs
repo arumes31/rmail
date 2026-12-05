@@ -75,6 +75,9 @@ fn duration_secs(value: &str) -> Option<i64> {
     number.is_empty().then_some(sign * total)
 }
 
+/// Longest event that counts as busy time (a century; longer is not a booking).
+const MAX_EVENT_DAYS: i64 = 36_525;
+
 /// Busy periods of calendar texts and what limited them.
 #[derive(Debug, Default)]
 pub struct Scan {
@@ -159,7 +162,9 @@ fn scan_file(
             (None, None) if start.1.is_none() => Some(time::Duration::days(1)),
             (None, None) => None,
         };
-        let Some(length) = length.filter(|l| l.is_positive()) else {
+        // Bounded: the slack days below are computed from it.
+        let Some(length) = length.filter(|l| l.is_positive() && l.whole_days() <= MAX_EVENT_DAYS)
+        else {
             continue;
         };
         let master = event.get("RECURRENCE-ID").is_none();
@@ -668,6 +673,20 @@ BEGIN:VEVENT\r\nUID:v\r\nDTSTART:20200101T000800Z\r\nDTEND:20200101T000900Z\r\nR
         );
         assert!(busy.len() <= MAX_PERIODS);
         assert!(!busy.is_empty());
+    }
+
+    #[test]
+    fn absurd_durations_are_skipped() {
+        let text = cal(
+            "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:20260101T000000Z\r\nDURATION:P106751991167300D\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT\r\n",
+        );
+        let busy = texts_busy(
+            [text.as_str()],
+            at("20260101T000000Z"),
+            at("20260201T000000Z"),
+            None,
+        );
+        assert!(busy.is_empty());
     }
 
     #[test]

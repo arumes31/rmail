@@ -45,6 +45,9 @@ const MAX_COLLECTIONS: usize = 100;
 /// copies, joined body), well under the 2 GiB process limit. Real calendars
 /// stay far below (20,000 events at ~6 KiB each).
 pub const MAX_COLLECTION_BYTES: u64 = 128 * 1024 * 1024;
+/// Bytes all of one owner's collections may hold together: the per-collection
+/// caps alone would allow 100 collections of each kind.
+pub const MAX_USER_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -284,6 +287,8 @@ pub struct Usage {
     items: usize,
     bytes: u64,
     largest: u64,
+    /// Bytes in the owner's other collections.
+    rest: u64,
 }
 
 /// `name` ends in `.<extension>` (given with or without the dot), the rule
@@ -315,6 +320,7 @@ impl Usage {
                 usage.largest = usage.largest.max(len);
             }
         }
+        usage.rest = owner_bytes(dir).saturating_sub(usage.bytes);
         usage
     }
 
@@ -337,11 +343,14 @@ impl Usage {
             items: self.items + usize::from(old.is_none()),
             bytes: self.bytes.saturating_sub(old.unwrap_or(0)) + len,
             largest: self.largest.max(len),
+            rest: self.rest,
         };
+        let bytes_fit = next.bytes <= MAX_COLLECTION_BYTES
+            && self.rest.saturating_add(next.bytes) <= MAX_USER_BYTES;
         let fits = match old {
             // An over-cap collection (e.g. a legacy import) may still shrink.
-            Some(old) => next.bytes <= MAX_COLLECTION_BYTES || len <= old,
-            None => next.items <= MAX_ITEMS && next.bytes <= MAX_COLLECTION_BYTES,
+            Some(old) => bytes_fit || len <= old,
+            None => next.items <= MAX_ITEMS && bytes_fit,
         };
         if fits {
             *self = next;
@@ -362,6 +371,33 @@ pub fn fits(path: &Path, len: usize) -> bool {
         .filter(|m| m.is_file())
         .map(|m| m.len());
     Usage::of(dir, extension).admit(old, len)
+}
+
+/// Bytes in all of an owner's collections, `dir` being one of them
+/// (`<owner>/<kind>/<collection>`; 0 for any other layout).
+fn owner_bytes(dir: &Path) -> u64 {
+    let kinds = [Kind::Calendar.dir(), Kind::Contacts.dir()];
+    let kind = dir.parent().filter(|k| {
+        k.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| kinds.contains(&n))
+    });
+    let Some(owner) = kind.and_then(Path::parent) else {
+        return 0;
+    };
+    let list = |dir: PathBuf, most: usize| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .take(most)
+    };
+    kinds
+        .iter()
+        .flat_map(|kind| list(owner.join(kind), MAX_COLLECTIONS))
+        .flat_map(|collection| list(collection.path(), MAX_ITEMS + 1))
+        .map(|item| item.metadata().map_or(0, |m| m.len()))
+        .sum()
 }
 
 /// Safe path segment (address, collection or item name).
@@ -1299,6 +1335,11 @@ fn dispatch(
             }
             if let crate::dav::DavReportQuery::FreeBusyQuery(range) = &query {
                 return match kind {
+                    Kind::Calendar
+                        if !crate::freebusy::rate_ok(user, std::time::Instant::now()) =>
+                    {
+                        StatusCode::TOO_MANY_REQUESTS.into_response()
+                    }
                     Kind::Calendar => free_busy_report(&dir, range),
                     Kind::Contacts => StatusCode::FORBIDDEN.into_response(),
                 };
@@ -1724,6 +1765,25 @@ mod tests {
             "an over-cap collection may shrink"
         );
         assert!(!over.admit(Some(50), 60), "but not grow");
+        let mut shared = Usage {
+            rest: MAX_USER_BYTES - 10,
+            ..Default::default()
+        };
+        assert!(!shared.admit(None, 11), "the owner's total would overflow");
+        assert!(shared.admit(None, 10));
+
+        // The owner's other collections of both kinds count.
+        let owner = tempfile::tempdir().unwrap();
+        for (dir, file) in [
+            ("calendars/a", "1.ics"),
+            ("calendars/b", "2.ics"),
+            ("addressbooks/c", "3.vcf"),
+        ] {
+            std::fs::create_dir_all(owner.path().join(dir)).unwrap();
+            std::fs::write(owner.path().join(dir).join(file), "12345").unwrap();
+        }
+        let usage = Usage::of(&owner.path().join("calendars/a"), "ics");
+        assert_eq!((usage.bytes, usage.rest), (5, 10));
 
         // Reads list everything or refuse: never a partial listing.
         let dir = tempfile::tempdir().unwrap();
