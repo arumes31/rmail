@@ -996,6 +996,10 @@ fn store_error(error: QuarantineError) -> Response {
     match error {
         QuarantineError::NotFound => reply(StatusCode::NOT_FOUND, "no such held message"),
         QuarantineError::Invalid => reply(StatusCode::BAD_REQUEST, "invalid request"),
+        QuarantineError::Forbidden => reply(
+            StatusCode::FORBIDDEN,
+            "an administrator must release this message",
+        ),
         QuarantineError::Unavailable => {
             reply(StatusCode::SERVICE_UNAVAILABLE, "quarantine unavailable")
         }
@@ -1013,11 +1017,18 @@ async fn list(State(state): State<Arc<UserQuarantineState>>, headers: HeaderMap)
     let store = state.store.clone();
     let wanted = address.clone();
     match tokio::task::spawn_blocking(move || store.list(Some(&wanted))).await {
-        Ok(Ok(mut held)) => {
-            // Never show who else a message was held for.
-            for message in &mut held {
-                message.recipients = vec![address.clone()];
-            }
+        Ok(Ok(held)) => {
+            let held: Vec<_> = held
+                .into_iter()
+                .map(|mut message| {
+                    let releasable = link_releasable(&message, &address);
+                    // Never show who else a message was held for.
+                    message.recipients = vec![address.clone()];
+                    let mut shown = json!(message);
+                    shown["releasable"] = json!(releasable);
+                    shown
+                })
+                .collect();
             Json(json!({ "address": address, "messages": held })).into_response()
         }
         Ok(Err(error)) => store_error(error),
@@ -1053,6 +1064,14 @@ async fn act(
     let store = state.store.clone();
     let result = tokio::task::spawn_blocking(move || {
         if deliver {
+            // Policy and phishing holds are an administrator's to release,
+            // as from a digest link.
+            if store
+                .get(&id)
+                .is_ok_and(|held| !link_releasable(&held, &address))
+            {
+                return Err(QuarantineError::Forbidden);
+            }
             store.release(&id, Some(&address))
         } else {
             store.delete(&id, Some(&address))
@@ -1315,7 +1334,9 @@ async fn link_release(
             "<p>The message is on its way to your inbox. It also teaches the spam filter that mail like this is wanted.</p>",
             None,
         ),
-        Ok(Err(QuarantineError::NotFound | QuarantineError::Invalid)) => link_gone(),
+        Ok(Err(
+            QuarantineError::NotFound | QuarantineError::Invalid | QuarantineError::Forbidden,
+        )) => link_gone(),
         // Queued, only the held copy is left over: the link stays used.
         Ok(Err(QuarantineError::Published)) => link_page_response(
             StatusCode::OK,
@@ -2126,5 +2147,74 @@ mod tests {
         let expired = release_token(&key, &spam, "bob@example.test", 1);
         assert_eq!(call(post(&expired, origin)).await.0, StatusCode::FORBIDDEN);
         assert_eq!(queue.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_user_releases_spam_holds_but_not_policy_holds() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Queue::default());
+        let store = Arc::new(QuarantineStore::open(dir.path(), queue.clone()).unwrap());
+        let scored = [
+            crate::quarantine_store::SPAM_HOLD.as_bytes(),
+            b"X-Spam-Score: 9.0 / 15\r\nSubject: x\r\n\r\nx\r\n",
+        ]
+        .concat();
+        let recipients = ["ann@example.test".to_owned()];
+        let spam = store
+            .hold(Some("s@bad.example"), &recipients, &scored)
+            .unwrap();
+        let policy = store
+            .hold(
+                Some("s@bad.example"),
+                &recipients,
+                &[crate::quarantine_store::POLICY_HOLD.as_bytes(), &scored].concat(),
+            )
+            .unwrap();
+        let state = Arc::new(UserQuarantineState::new(
+            store.clone(),
+            SmtpAuthenticator::new(
+                "postgres://u:p@127.0.0.1:1/x",
+                crate::smtp_auth::SmtpAuthPolicy::default(),
+            )
+            .unwrap(),
+            crate::submit::default_throttle(),
+        ));
+        let token = state.session_for_test("ann@example.test");
+        let call = |request: axum::http::request::Builder| {
+            let router = state.clone().router();
+            let request = request
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        let release = |id: &str| Request::post(format!("/api/v1/user/quarantine/{id}/release"));
+
+        // The list says which holds the user may release.
+        let (status, body) = call(Request::get("/api/v1/user/quarantine")).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        for message in listed["messages"].as_array().unwrap() {
+            assert_eq!(message["releasable"], json!(message["id"] == json!(spam)));
+        }
+
+        assert_eq!(call(release(&policy)).await.0, StatusCode::FORBIDDEN);
+        assert!(queue.0.lock().unwrap().is_empty());
+        assert!(store.get(&policy).is_ok(), "still held, and deletable");
+        assert_eq!(call(release(&spam)).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(queue.0.lock().unwrap().len(), 1);
+        let remove = Request::delete(format!("/api/v1/user/quarantine/{policy}"));
+        assert_eq!(call(remove).await.0, StatusCode::NO_CONTENT);
     }
 }

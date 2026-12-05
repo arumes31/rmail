@@ -647,10 +647,16 @@ mod tests {
         );
         assert_eq!(
             strip_navigation_tags(
-                "<META HTTP-EQUIV=\"refresh\" content=\"0;url=https://t.example\"><BASE href=\"https://x\"><meta charset=utf-8><p>hi</p>"
+                "<META HTTP-EQUIV=\"refresh\" content=\"0;url=https://t.example\"><BASE href=\"https://x\"><meta charset=utf-8><link rel=dns-prefetch href=//t.example><p>hi</p>"
             ),
-            "<meta charset=utf-8><p>hi</p>"
+            "<p>hi</p>"
         );
+        // A `>` inside an attribute hides nothing: what is left is no tag.
+        let left = strip_navigation_tags(
+            "<meta content=\"0;url=https://t.example/?x=>\" http-equiv=\"refresh\"><p>hi</p>",
+        );
+        assert!(!left.contains('<') || left.ends_with("<p>hi</p>"), "{left}");
+        assert!(!left.to_ascii_lowercase().contains("<meta"), "{left}");
     }
 
     #[test]
@@ -662,7 +668,7 @@ mod tests {
         assert!(!has_remote_images(
             r#"<img src="data:image/png;base64,AA=="><a href="https://x.example">"#
         ));
-        let link = view_link("ann@example.com", "INBOX.IT", 7).unwrap();
+        let link = view_link("5e55", "ann@example.com", "INBOX.IT", 7).unwrap();
         let query: std::collections::HashMap<String, String> =
             url::form_urlencoded::parse(link.split_once('?').unwrap().1.as_bytes())
                 .into_owned()
@@ -672,10 +678,14 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&query["s"][i..i + 2], 16).unwrap())
             .collect();
-        let signed = |folder: &str, uid| view_signed("ann@example.com", folder, uid, expires);
-        assert!(ring::hmac::verify(view_key(), signed("INBOX.IT", 7).as_bytes(), &tag).is_ok());
-        assert!(ring::hmac::verify(view_key(), signed("INBOX.IT", 8).as_bytes(), &tag).is_err());
-        assert!(ring::hmac::verify(view_key(), signed("INBOX", 7).as_bytes(), &tag).is_err());
+        let signed = |session: &str, folder: &str, uid| {
+            view_signed(session, "ann@example.com", folder, uid, expires)
+        };
+        let verifies = |text: String| ring::hmac::verify(view_key(), text.as_bytes(), &tag).is_ok();
+        assert!(verifies(signed("5e55", "INBOX.IT", 7)));
+        assert!(!verifies(signed("5e55", "INBOX.IT", 8)));
+        assert!(!verifies(signed("5e55", "INBOX", 7)));
+        assert!(!verifies(signed("0ther", "INBOX.IT", 7)));
     }
 
     #[test]
@@ -1456,6 +1466,20 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
 
         let bad: SendRequest = serde_json::from_str(r#"{"to":["not an address"]}"#).unwrap();
         assert!(compose("alice@example.test", &bad, 0).is_err());
+
+        // A long list is folded, not cut: every recipient shows in the header.
+        let many: Vec<String> = (0..40)
+            .map(|i| format!("recipient-number-{i}@example.org"))
+            .collect();
+        let long: SendRequest =
+            serde_json::from_value(json!({ "to": many, "cc": many, "text": "x" })).unwrap();
+        let (message, _) = compose("alice@example.test", &long, 0).unwrap();
+        let fields = crate::mime::header_fields(crate::mime::split(&message).0);
+        for name in ["to", "cc"] {
+            let value = crate::mime::header(&fields, name).unwrap();
+            assert!(many.iter().all(|a| value.contains(a.as_str())), "{name}");
+        }
+        assert!(message.split(|b| *b == b'\n').all(|line| line.len() < 998));
     }
 
     #[test]
@@ -2075,6 +2099,18 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
             call(&router, "GET", &tampered, None, None).await.0,
             StatusCode::FORBIDDEN
         );
+        // So is a validly signed link of a session that is gone (signed out).
+        let ended = view_link(
+            "0123456789abcdef",
+            "alice@example.test",
+            "INBOX",
+            uid as u32,
+        );
+        assert_eq!(
+            call(&router, "GET", &ended.unwrap(), None, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(headers["x-dns-prefetch-control"], "off");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3290,6 +3326,7 @@ From: Bob <bob@example.org>\r\nSubject: Checked\r\n\r\nhi\r\n",
             json!({"spf": "fail", "dkim": "pass", "dmarc": "fail"}),
             "{data}"
         );
+        assert_eq!(data["auto_images"], json!(false));
         assert_eq!(
             data["unsubscribe"],
             json!({

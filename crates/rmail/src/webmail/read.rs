@@ -87,6 +87,7 @@ pub(super) async fn message(
     };
     // Reading a shared mailbox leaves its owner's unread mail unread.
     let delegated = own != address;
+    let session = state.users.session_id(&headers).map(|(id, _)| id);
     let authserv = state.authserv.clone();
     blocking(move || {
         let message = load(&mailbox, &query.folder, query.uid)?;
@@ -95,8 +96,13 @@ pub(super) async fn message(
         // Only our own results count: the MX strips inbound copies of our id.
         let auth = authserv
             .as_deref()
-            .and_then(|id| crate::itip::own_auth(&message.raw, id))
-            .map(|[spf, dkim, dmarc]| json!({"spf": spf, "dkim": dkim, "dmarc": dmarc}));
+            .and_then(|id| crate::itip::own_auth(&message.raw, id));
+        // `From` alone can be forged: images load unasked only for a trusted
+        // sender this server authenticated.
+        let authenticated = auth
+            .as_ref()
+            .is_some_and(|[_, _, dmarc]| dmarc.as_deref() == Some("pass"));
+        let auth = auth.map(|[spf, dkim, dmarc]| json!({"spf": spf, "dkim": dkim, "dmarc": dmarc}));
         let field = |name: &str| {
             crate::mime::header(&fields, name)
                 .map(crate::mime::decode_words)
@@ -118,7 +124,8 @@ pub(super) async fn message(
         };
         let html_view = html
             .as_ref()
-            .and_then(|_| view_link(&address, &query.folder, message.uid));
+            .zip(session.as_deref())
+            .and_then(|(_, session)| view_link(session, &address, &query.folder, message.uid));
         let remote_images = html.as_deref().is_some_and(has_remote_images);
         let attachments: Vec<Value> = parts
             .iter()
@@ -143,6 +150,7 @@ pub(super) async fn message(
                 },
             );
         }
+        let trusted = is_trusted(&trusted_senders, &sender_address(&field("from")));
         Ok(Json(json!({
             "uid": message.uid,
             "folder": query.folder,
@@ -165,7 +173,8 @@ pub(super) async fn message(
             "html_view": html_view,
             "remote_images": remote_images,
             "from_address": sender_address(&field("from")),
-            "trusted": is_trusted(&trusted_senders, &sender_address(&field("from"))),
+            "trusted": trusted,
+            "auto_images": trusted && authenticated,
             "inline_images": inline_images,
             "attachments": attachments,
             "security": security_of(&message.raw),
@@ -193,23 +202,31 @@ pub(super) fn view_key() -> &'static ring::hmac::Key {
     &KEY
 }
 
-pub(super) fn view_signed(address: &str, folder: &str, uid: u32, expires: u64) -> String {
-    format!("{address}\n{folder}\n{uid}\n{expires}")
+pub(super) fn view_signed(
+    session: &str,
+    address: &str,
+    folder: &str,
+    uid: u32,
+    expires: u64,
+) -> String {
+    format!("{session}\n{address}\n{folder}\n{uid}\n{expires}")
 }
 
 /// A link that shows one message's HTML in the reading pane's frame. The
 /// sandboxed frame cannot send the session token, so the link carries an
-/// HMAC (per-process key) over who, which message and until when.
-pub(super) fn view_link(address: &str, folder: &str, uid: u32) -> Option<String> {
+/// HMAC (per-process key) over the session's id, who, which message and
+/// until when; it stops working when that session ends.
+pub(super) fn view_link(session: &str, address: &str, folder: &str, uid: u32) -> Option<String> {
     let expires = crate::util::unix_now().checked_add(VIEW_LINK_SECS)?;
     let tag = ring::hmac::sign(
         view_key(),
-        view_signed(address, folder, uid, expires).as_bytes(),
+        view_signed(session, address, folder, uid, expires).as_bytes(),
     );
     let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     Some(format!(
         "/api/v1/user/mail/view?{}",
         url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("k", session)
             .append_pair("a", address)
             .append_pair("f", folder)
             .append_pair("u", &uid.to_string())
@@ -238,6 +255,7 @@ pub(super) fn has_remote_images(html: &str) -> bool {
 
 #[derive(Deserialize)]
 pub(super) struct ViewQuery {
+    pub(super) k: String,
     pub(super) a: String,
     pub(super) f: String,
     pub(super) u: u32,
@@ -267,11 +285,13 @@ pub(super) async fn view(
         && signature.is_some_and(|signature| {
             ring::hmac::verify(
                 view_key(),
-                view_signed(&query.a, &query.f, query.u, query.e).as_bytes(),
+                view_signed(&query.k, &query.a, &query.f, query.u, query.e).as_bytes(),
                 &signature,
             )
             .is_ok()
-        });
+        })
+        // Signed out (or expired) since: a copied link opens nothing.
+        && state.users.session_alive(&query.k);
     if !valid {
         return reply(
             StatusCode::FORBIDDEN,
@@ -323,6 +343,12 @@ pub(super) async fn view(
         headers.insert(
             header::X_FRAME_OPTIONS,
             HeaderValue::from_static("SAMEORIGIN"),
+        );
+        // No DNS lookups for hosts the mail names: they would tell its
+        // sender it was opened.
+        headers.insert(
+            header::X_DNS_PREFETCH_CONTROL,
+            HeaderValue::from_static("off"),
         );
         if let Ok(policy) = HeaderValue::from_str(&policy) {
             headers.insert(header::CONTENT_SECURITY_POLICY, policy);

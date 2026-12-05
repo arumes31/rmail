@@ -563,11 +563,15 @@ function saveImpersonation(admin) {
 // `impersonatedBy`: the admin from the sign-in answer, so the banner never
 // waits for (or depends on) /mail/prefs.
 export function startSession(token, address, impersonatedBy) {
+  const previous = state.address;
   state.token = token;
   state.address = address || "";
   state.impersonatedBy = impersonatedBy || null;
   storage("set", token);
   saveImpersonation(state.impersonatedBy);
+  // Someone else after an expired session: a fresh page (the saved token
+  // signs them in), so no view or draft of the last user stays behind.
+  if (previous && address && previous.toLowerCase() !== address.toLowerCase()) return window.location.reload();
   const overlay = el("web-signin");
   if (overlay) overlay.remove();
   document.body.classList.add("web--in");
@@ -706,6 +710,10 @@ export async function signOut(revoke) {
   shared.knownSenders = null;
   shared.contactsCache = [];
   storage("clear");
+  // Signing out: a fresh page, so no view (calendar, people, tasks), draft
+  // or settings pane of this user stays in the tab. An expired session
+  // keeps the page: the same user signs back in to an open draft.
+  if (revoke) return window.location.reload();
   document.body.classList.remove("web--in");
   el("web-me-name").textContent = t("Not signed in");
   el("web-nav").textContent = "";

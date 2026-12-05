@@ -1,5 +1,5 @@
 // Rmail web client: todo. An ES module; web.js loads every module, then starts them.
-import { LOCALE, api, el, i18n, icon, localSetting, node, t, toast } from "/assets/web-core.js";
+import { LOCALE, api, el, i18n, icon, localSetting, node, t, toast, userSetting } from "/assets/web-core.js";
 import { TASK_MAIL, openLinkedMessage } from "/assets/web-reader.js";
 import { openCompose } from "/assets/web-compose.js";
 import { dialog } from "/assets/web-folderadmin.js";
@@ -26,7 +26,7 @@ const tdDueText = (day) => {
 };
 // Inside a sentence: "today", but a date keeps its capitals ("3. Dez.").
 export const tdDueInline = (day) => (Math.abs(tdDays(day)) <= 1 ? tdDueText(day).toLowerCase() : tdDueText(day));
-const tdExtraLists = () => { try { return JSON.parse(localSetting("rmail.todo.lists") || "[]"); } catch (_) { return []; } };
+const tdExtraLists = () => { try { return JSON.parse(userSetting("rmail.todo.lists") || "[]"); } catch (_) { return []; } };
 const tdLists = () => [...new Set([...tdState.tasks.map((t) => t.list).filter(Boolean), ...tdExtraLists()])].sort((a, b) => a.localeCompare(b));
 const tdColor = (list) => { if (!list) return TD_COLORS[0]; let h = 0; for (const ch of list) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return TD_COLORS[1 + (h % (TD_COLORS.length - 1))]; };
 const tdListName = (list) => list || i18n.t("Tasks");
@@ -475,7 +475,7 @@ function tdNewList() {
     const name = field.value.trim().replace(/,/g, " ");
     if (!name) return false;
     if (["tasks", ...TD_SMART.flatMap(([id, n]) => [id, n.toLowerCase()])].includes(name.toLowerCase())) { toast(i18n.t("That name is taken by a built-in list."), "error"); return false; }
-    if (!tdLists().some((l) => l.toLowerCase() === name.toLowerCase())) localSetting("rmail.todo.lists", JSON.stringify([...tdExtraLists(), name]));
+    if (!tdLists().some((l) => l.toLowerCase() === name.toLowerCase())) userSetting("rmail.todo.lists", JSON.stringify([...tdExtraLists(), name]));
     tdState.list = tdLists().find((l) => l.toLowerCase() === name.toLowerCase()) || name;
     tdRender();
     return true;
@@ -501,7 +501,7 @@ function tdEditList(list) {
   const remove = tdButton(i18n.t("Delete list"), "mt-btn", async () => {
     if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = count ? i18n.t("Delete the list and {count} tasks?", { count }) : i18n.t("Delete this list?"); remove.classList.add("mt-btn--danger"); return; }
     await Promise.all(tdState.tasks.filter((t) => t.list === list).map((t) => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "DELETE" }).catch((error) => toast(error.message, "error"))));
-    localSetting("rmail.todo.lists", JSON.stringify(tdExtraLists().filter((l) => l !== list)));
+    userSetting("rmail.todo.lists", JSON.stringify(tdExtraLists().filter((l) => l !== list)));
     tdState.list = "tasks";
     close();
     toast(i18n.t("List “{list}” deleted.", { list }));
@@ -511,7 +511,7 @@ function tdEditList(list) {
     const name = field.value.trim().replace(/,/g, " ");
     if (!name || name === list) return close();
     await Promise.all(tdState.tasks.filter((t) => t.list === list).map((t) => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { list: name } }).catch((error) => toast(error.message, "error"))));
-    localSetting("rmail.todo.lists", JSON.stringify([...tdExtraLists().filter((l) => l !== list), name]));
+    userSetting("rmail.todo.lists", JSON.stringify([...tdExtraLists().filter((l) => l !== list), name]));
     tdState.list = name;
     close();
     tdReload();

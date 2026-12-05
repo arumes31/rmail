@@ -82,6 +82,13 @@ export function localSetting(key, value) {
   }
 }
 
+// A setting that holds the user's own words (group and list names): kept
+// per address, so the next person at this browser never sees them. Nothing
+// is read or kept until the address is known.
+export function userSetting(key, value) {
+  return state.address ? localSetting(`${key}:${state.address.toLowerCase()}`, value) : null;
+}
+
 export function storage(action, value) {
   try {
     if (action === "get") return window.sessionStorage.getItem(TOKEN_KEY);

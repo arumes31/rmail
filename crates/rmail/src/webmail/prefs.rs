@@ -155,8 +155,10 @@ pub(super) fn sender_address(from: &str) -> String {
     inner.trim().to_ascii_lowercase()
 }
 
-/// `<meta http-equiv=...>` (refresh would navigate the frame to a remote
-/// page, a tracker past the image block) and `<base>` removed from mail HTML.
+/// `<meta>` (a refresh would navigate the frame to a remote page, a tracker
+/// past the image block), `<link>` (prefetch hints reach remote hosts too)
+/// and `<base>` removed from mail HTML. Every such tag goes, whatever its
+/// attributes: none is needed to show mail, and no attribute is parsed.
 pub(super) fn strip_navigation_tags(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len());
@@ -172,7 +174,7 @@ pub(super) fn strip_navigation_tags(html: &str) -> String {
         let Some(end) = lower[found..].find('>').map(|i| found + i + 1) else {
             break;
         };
-        if named("base") || (named("meta") && lower[found..end].contains("http-equiv")) {
+        if named("base") || named("meta") || named("link") {
             out.push_str(&html[rest..found]);
             rest = end;
         }

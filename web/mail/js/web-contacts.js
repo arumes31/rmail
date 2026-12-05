@@ -1,5 +1,5 @@
 // Rmail web client: contacts. An ES module; web.js loads every module, then starts them.
-import { LOCALE, api, el, icon, localSetting, node, t, toast } from "/assets/web-core.js";
+import { LOCALE, api, el, icon, localSetting, node, t, toast, userSetting } from "/assets/web-core.js";
 import { download } from "/assets/web-reader.js";
 import { dialog } from "/assets/web-folderadmin.js";
 import { addOptions, labelled, loadContacts, showView } from "/assets/web-calendar.js";
@@ -7,7 +7,7 @@ import { writeTo } from "/assets/web-todo.js";
 // ---- contacts (design #78: groups as tabs, list beside the details) ---------------
 
 export const ctState = { group: "all", q: "", sort: localSetting("rmail.contacts.sort") || "first", selected: null, checked: new Set(), contacts: [] };
-const ctExtraGroups = () => { try { return JSON.parse(localSetting("rmail.contacts.groups") || "[]"); } catch (_) { return []; } };
+const ctExtraGroups = () => { try { return JSON.parse(userSetting("rmail.contacts.groups") || "[]"); } catch (_) { return []; } };
 export const ctName = (c) => c.name || [c.first, c.last].filter(Boolean).join(" ") || c.org || c.email || t("(no name)");
 const ctInitials = (c) => {
   const parts = [c.first, c.last].filter(Boolean);
@@ -388,7 +388,7 @@ function ctNewGroup() {
       ctState.group = ctGroups().find((g) => g.toLowerCase() === name.toLowerCase());
     } else {
       // A group exists on the server once a contact is in it; until then this browser keeps it.
-      localSetting("rmail.contacts.groups", JSON.stringify([...ctExtraGroups(), name]));
+      userSetting("rmail.contacts.groups", JSON.stringify([...ctExtraGroups(), name]));
       ctState.group = name;
       toast(t("Group “{name}” created. Drag contacts onto its tab or tick them and use Add to group.", { name }));
     }

@@ -37,6 +37,11 @@
   function show(signedIn) {
     el("q-login").hidden = signedIn;
     el("q-list").hidden = !signedIn;
+    if (!signedIn) {
+      // Nothing of the last user stays in the page.
+      el("q-rows").textContent = "";
+      el("q-who").textContent = "";
+    }
   }
 
   function cell(text) {
@@ -68,6 +73,11 @@
         button.type = "button";
         button.className = "mt-btn";
         button.textContent = label;
+        // Policy and phishing holds are an administrator's to release.
+        if (method === "POST" && !message.releasable) {
+          button.disabled = true;
+          button.title = "An administrator must release this message.";
+        }
         button.addEventListener("click", async () => {
           try {
             await api(path, method);

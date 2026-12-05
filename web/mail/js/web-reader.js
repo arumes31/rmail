@@ -301,7 +301,8 @@ function renderMessage(data) {
   // email policy: inline styles and embedded images, never scripts).
   // Remote images and other external content load only for trusted
   // senders or when the reader asks, as in Outlook.
-  let remote = Boolean(data.trusted);
+  // (`auto_images`: trusted, and the server authenticated the sender).
+  let remote = Boolean(data.auto_images);
   const showBody = (html) => {
     content.textContent = "";
     if (html && data.html_view) {
@@ -315,7 +316,7 @@ function renderMessage(data) {
           showBody(true);
         });
         bar.appendChild(load);
-        if (data.from_address) {
+        if (data.from_address && !data.trusted) {
           const trust = node("button", "mt-btn mt-btn--link", t("Always trust {address}", { address: data.from_address }));
           trust.type = "button";
           trust.addEventListener("click", async () => {
