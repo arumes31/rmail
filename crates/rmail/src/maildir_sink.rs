@@ -621,6 +621,11 @@ impl MaildirSink {
             .validate()
             .map_err(|_| MaildirSinkError::InvalidQuotaConfig)?;
         for (address, limit) in &config.users {
+            // One entry no mailbox can match must not stop the server.
+            if !crate::quota_store::deliverable(address) {
+                eprintln!("rmail: quota for {address:?} skipped: not a mailbox address");
+                continue;
+            }
             self = self
                 .with_quota(address, *limit)
                 .map_err(|_| MaildirSinkError::InvalidQuotaConfig)?;
@@ -896,9 +901,9 @@ impl MaildirSink {
         let Some(script) = scripts.get(&address) else {
             return self.keep(&address, junk || spam_tagged(message), message);
         };
-        // Headers beyond the filter's bounds: implicit keep, as for the work budget.
+        // The script cannot run: the default delivery, spam tag included.
         let Ok(view) = MessageView::new(message, self.sender.as_deref(), &address) else {
-            return self.keep(&address, junk, message);
+            return self.keep(&address, junk || spam_tagged(message), message);
         };
         let outcome = match sieve_exec::execute(script, &view) {
             Ok(outcome) => outcome,
@@ -1074,6 +1079,8 @@ impl MaildirSink {
         }
         if (outcome.implicit_keep || forward_refused) && !filed.iter().any(|known| known == "INBOX")
         {
+            // A script that ran out of budget decided nothing about spam.
+            let junk = junk || (outcome.unfinished && spam_tagged(message));
             return self.keep(&address, junk, message);
         }
         DeliveryResult::Delivered
@@ -1201,7 +1208,15 @@ impl MaildirSink {
                     .map(|s| s.to_ascii_lowercase())
                     .chain(crate::dkim::from_address(message))
                     .collect();
+                // The From header is the sender's claim: a safe sender whose
+                // mail our own MX found forged (dmarc=fail) is not exempt.
+                let forged = self.reply_authserv.as_deref().is_some_and(|authserv| {
+                    crate::itip::own_results(message, authserv, |part| {
+                        part.starts_with("dmarc=fail")
+                    })
+                });
                 match lists.for_mailbox(address, &senders) {
+                    Some(crate::sender_lists::ListKind::Allow) if forged => junk,
                     Some(crate::sender_lists::ListKind::Allow) => false,
                     Some(crate::sender_lists::ListKind::Block) => true,
                     None => junk,
@@ -1237,6 +1252,15 @@ impl MaildirSink {
             eprintln!("sieve: fileinto folder {mailbox:?} is not usable; kept in INBOX");
             return self.deliver_checked(address, maildir_path, Some(maildir_path), message);
         };
+        // A new folder beyond the mailbox's folder limit: INBOX as well, so
+        // a script cannot create folders without bound.
+        if !folder.is_dir()
+            && crate::maildir_mailbox::folder_count(maildir_path)
+                >= crate::maildir_mailbox::MaildirMailboxLimits::default().max_mailboxes
+        {
+            eprintln!("sieve: fileinto folder {mailbox:?} exceeds the folder limit; kept in INBOX");
+            return self.deliver_checked(address, maildir_path, Some(maildir_path), message);
+        }
         self.deliver_checked(address, &folder, Some(maildir_path), message)
     }
 
@@ -1369,23 +1393,30 @@ impl RecipientSink for MaildirSink {
 }
 
 impl MaildirSink {
+    /// Deliver to every local member of an alias. One member that cannot take
+    /// the mail (over quota, a broken filter) must not keep it from the
+    /// others: all are tried, and the first failure is reported at the end.
+    /// The retry skips the members that already have it (delivery markers).
+    fn deliver_members(&mut self, targets: &[String], message: &[u8]) -> DeliveryResult {
+        let mut outcome = DeliveryResult::Delivered;
+        for target in targets {
+            let result = self.deliver_recipient(target, message);
+            if matches!(outcome, DeliveryResult::Delivered) {
+                outcome = result;
+            }
+        }
+        outcome
+    }
+
     fn deliver_planned(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
         match self.alias_plan(address) {
             Some(Ok(DeliveryPlan::Local(targets))) => {
-                for target in targets {
-                    let result = self.deliver_recipient(&target, message);
-                    if !matches!(result, DeliveryResult::Delivered) {
-                        return result;
-                    }
-                }
-                return DeliveryResult::Delivered;
+                return self.deliver_members(&targets, message);
             }
             Some(Ok(DeliveryPlan::Forward { local, forward })) => {
-                for target in local {
-                    let result = self.deliver_recipient(&target, message);
-                    if !matches!(result, DeliveryResult::Delivered) {
-                        return result;
-                    }
+                let result = self.deliver_members(&local, message);
+                if !matches!(result, DeliveryResult::Delivered) {
+                    return result;
                 }
                 let Some(forwarder) = &self.alias_forwarder else {
                     return DeliveryResult::Failed(Failure::permanent(
@@ -2301,7 +2332,7 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
         let inbox = mail_root.join("example.test").join("alice").join("Maildir");
         assert_eq!(files(&inbox.join(".Invoices")), 1);
 
-        // Headers past the filter's bounds: implicit keep, not a 4.3.0 defer.
+        // Headers past the filter's bounds are cut: the script still decides.
         let mut giant = b"Subject: Invoice\r\nX: ".to_vec();
         giant.resize(crate::sieve_exec::MAX_HEADER_BYTES + 64, b'x');
         giant.extend_from_slice(b"\r\n\r\nbody\r\n");
@@ -2309,7 +2340,7 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
             sink.deliver("alice@example.test", &giant),
             DeliveryResult::Delivered
         );
-        assert_eq!(files(&inbox), 1);
+        assert_eq!(files(&inbox.join(".Invoices")), 2);
     }
 
     #[test]
@@ -2653,5 +2684,80 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
             "{external}"
         );
         assert_eq!(sender_of("bob@local.test"), "sender@example.net");
+    }
+
+    #[test]
+    fn one_alias_member_that_cannot_take_mail_does_not_block_the_others() {
+        let (_root, mail_root) = root();
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_alias_resolver(aliases());
+        let alice = mail_root.join("example.test").join("alice").join("Maildir");
+        let bob = mail_root.join("example.test").join("bob").join("Maildir");
+        // alice is the first member: a file where her Maildir belongs fails her copy.
+        std::fs::create_dir_all(alice.parent().unwrap()).unwrap();
+        std::fs::write(&alice, b"").unwrap();
+        assert!(matches!(
+            sink.deliver("team@example.test", b"Subject: team\r\n\r\nbody\r\n"),
+            DeliveryResult::Failed(failure) if failure.code / 100 == 4
+        ));
+        assert_eq!(files(&bob), 1);
+    }
+
+    #[test]
+    fn a_quota_entry_no_mailbox_can_match_is_skipped_not_fatal() {
+        let (_root, mail_root) = root();
+        for address in ["..@example.test", "a!b@example.test", "no-at"] {
+            assert!(!crate::quota_store::deliverable(address), "{address}");
+        }
+        assert!(crate::quota_store::deliverable("Alice.B+x@example.test"));
+        let config = crate::quota_report::QuotaConfig {
+            users: vec![
+                ("..@example.test".into(), 1),
+                ("alice@example.test".into(), 20),
+            ],
+            ..crate::quota_report::QuotaConfig::default()
+        };
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_quota_config(&config)
+            .unwrap();
+        assert_eq!(
+            sink.deliver("alice@example.test", &[b'x'; 64]),
+            DeliveryResult::Failed(Failure::new(452, "4.2.2", "Mailbox full"))
+        );
+    }
+
+    #[test]
+    fn sieve_runs_on_oversized_headers_and_fileinto_respects_the_folder_limit() {
+        let (root, mail_root) = root();
+        let sieve = scripts(
+            &root.path().join("sieve"),
+            "alice@example.test",
+            "require [\"fileinto\"];\nif header :contains \"subject\" \"spam\" { discard; } else { fileinto \"New\"; }\n",
+        );
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_sieve(sieve);
+        let inbox = mail_root.join("example.test").join("alice").join("Maildir");
+        let mut long = b"Subject: spam\r\n".to_vec();
+        long.extend(b"X-A: b\r\n".repeat(sieve_exec::MAX_HEADERS + 1));
+        long.extend_from_slice(b"\r\nbody\r\n");
+        assert_eq!(
+            sink.deliver("alice@example.test", &long),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(files(&inbox), 0, "the discard rule still applied");
+
+        let limit = crate::maildir_mailbox::MaildirMailboxLimits::default().max_mailboxes;
+        for index in 0..limit {
+            std::fs::create_dir_all(inbox.join(format!(".f{index}")).join("cur")).unwrap();
+        }
+        assert_eq!(
+            sink.deliver("alice@example.test", b"Subject: hello\r\n\r\nbody\r\n"),
+            DeliveryResult::Delivered
+        );
+        assert!(!inbox.join(".New").exists());
+        assert_eq!(files(&inbox), 1);
     }
 }

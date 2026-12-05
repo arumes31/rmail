@@ -46,7 +46,8 @@ impl fmt::Display for SieveStoreError {
 impl std::error::Error for SieveStoreError {}
 
 pub struct SieveScripts {
-    scripts: BTreeMap<String, Script>,
+    /// Shared, so a one-script change copies pointers, not every script.
+    scripts: BTreeMap<String, std::sync::Arc<Script>>,
 }
 
 impl fmt::Debug for SieveScripts {
@@ -66,7 +67,7 @@ impl SieveScripts {
     }
 
     pub fn get(&self, address: &str) -> Option<&Script> {
-        self.scripts.get(&normalize(address).ok()?)
+        self.scripts.get(&normalize(address).ok()?).map(|s| &**s)
     }
 
     pub fn len(&self) -> usize {
@@ -141,7 +142,7 @@ impl SieveScripts {
                 skip(&name, SieveStoreError::Unsupported);
                 continue;
             }
-            scripts.insert(address, script);
+            scripts.insert(address, std::sync::Arc::new(script));
             if scripts.len() > MAX_SCRIPTS {
                 return Err(SieveStoreError::TooMany);
             }
@@ -295,7 +296,25 @@ impl SieveLibrary {
         check_supported(&script).map_err(|_| SieveStoreError::Unsupported)?;
         crate::util::write_atomic(&path, text.as_bytes(), 0o600)
             .map_err(|_| SieveStoreError::Io)?;
-        self.reload()
+        self.change(address, Some(script))
+    }
+
+    /// Put (or drop) one address's script in the loaded set. Re-reading the
+    /// whole directory per write let one user make the server parse every
+    /// script over and over; [`reload_loop`] still picks up outside changes.
+    fn change(&self, address: &str, script: Option<Script>) -> Result<(), SieveStoreError> {
+        let address = normalize(address)?;
+        let mut current = self.current.write().map_err(|_| SieveStoreError::Io)?;
+        let mut scripts = current.scripts.clone();
+        match script {
+            Some(script) => scripts.insert(address, std::sync::Arc::new(script)),
+            None => scripts.remove(&address),
+        };
+        if scripts.len() > MAX_SCRIPTS {
+            return Err(SieveStoreError::TooMany);
+        }
+        *current = std::sync::Arc::new(SieveScripts { scripts });
+        Ok(())
     }
 
     fn state_file(&self, address: &str) -> Result<std::path::PathBuf, SieveStoreError> {
@@ -356,7 +375,7 @@ impl SieveLibrary {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(SieveStoreError::Io),
         }
-        self.reload()
+        self.change(address, None)
     }
 }
 

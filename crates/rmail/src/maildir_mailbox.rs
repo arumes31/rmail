@@ -100,7 +100,9 @@ impl MaildirMailbox {
             return Ok(None);
         };
         let path = self.root.join(directory);
-        if !path.exists() {
+        // Only a Maildir is a mailbox: server state kept in a dot directory
+        // (the vacation markers) must not be deletable or renamable as one.
+        if !path.join("cur").is_dir() {
             return Ok(None);
         }
         Ok(Some(path))
@@ -718,6 +720,14 @@ impl Mailbox for MaildirMailbox {
             return Err(MailboxError::Exists);
         }
         let directory = folder_dir_name(name).ok_or(MailboxError::InvalidName)?;
+        if self.root.join(&directory).exists() {
+            return Err(MailboxError::Exists);
+        }
+        // Checked before the directory exists: empty folders cost no quota,
+        // so an unchecked CREATE loop could exhaust the volume's inodes.
+        if folder_count(&self.root) >= self.limits.max_mailboxes {
+            return Err(MailboxError::Limit);
+        }
         Maildir::create(self.root.join(directory)).map_err(|_| MailboxError::Unavailable)?;
         self.set_subscribed(name, true)
     }
@@ -1113,6 +1123,21 @@ pub(crate) fn folder_dir_name(name: &str) -> Option<String> {
     (directory.len() <= 255).then_some(directory)
 }
 
+/// How many folders a Maildir root holds besides INBOX (0 when unreadable).
+pub(crate) fn folder_count(root: &Path) -> usize {
+    fs::read_dir(root).map_or(0, |scan| {
+        scan.flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| folder_name_from_dir(name).is_some())
+                    && entry.path().join("cur").is_dir()
+            })
+            .count()
+    })
+}
+
 /// Folder name of a Maildir++ directory: the reverse of [`folder_dir_name`].
 /// Only the exact `~2f` and `~5c` are escapes; any other `~` is kept.
 pub(crate) fn folder_name_from_dir(directory: &str) -> Option<String> {
@@ -1343,6 +1368,41 @@ mod tests {
         let maildir = Maildir::create(&path).unwrap();
         let mailbox = MaildirMailbox::open(&path, MaildirMailboxLimits::default()).unwrap();
         (root, mailbox, maildir)
+    }
+
+    #[test]
+    fn folder_limit_is_checked_before_creating_and_state_directories_are_not_mailboxes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Maildir");
+        Maildir::create(&path).unwrap();
+        let limits = MaildirMailboxLimits {
+            max_mailboxes: 2,
+            ..MaildirMailboxLimits::default()
+        };
+        let mut mailbox = MaildirMailbox::open(&path, limits).unwrap();
+        // Server state in a dot directory: not a mailbox, and not counted.
+        let state = path.join(".rmail-vacation");
+        fs::create_dir(&state).unwrap();
+        fs::write(state.join("marker"), b"").unwrap();
+        assert_eq!(
+            mailbox.delete_mailbox("rmail-vacation"),
+            Err(MailboxError::NotFound)
+        );
+        assert_eq!(
+            mailbox.rename_mailbox("rmail-vacation", "Mine"),
+            Err(MailboxError::NotFound)
+        );
+        assert_eq!(
+            mailbox.create_mailbox("rmail-vacation"),
+            Err(MailboxError::Exists)
+        );
+        assert!(state.join("marker").exists());
+
+        mailbox.create_mailbox("One").unwrap();
+        mailbox.create_mailbox("Two").unwrap();
+        assert_eq!(mailbox.create_mailbox("Three"), Err(MailboxError::Limit));
+        assert!(!path.join(".Three").exists());
+        assert_eq!(folder_count(&path), 2);
     }
 
     #[test]

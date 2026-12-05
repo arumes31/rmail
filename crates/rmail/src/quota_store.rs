@@ -450,6 +450,15 @@ fn validate_address(address: &str) -> Result<(), QuotaStoreError> {
     Ok(())
 }
 
+/// Whether delivery can resolve `address` to a mailbox: the check for new
+/// entries. (Loading stays lenient, so an old entry cannot block the store.)
+pub fn deliverable(address: &str) -> bool {
+    address.split_once('@').is_some_and(|(user, domain)| {
+        crate::user_mailbox::valid_user(&user.to_ascii_lowercase())
+            && crate::user_mailbox::valid_domain(domain)
+    })
+}
+
 fn validate_domain(domain: &str) -> Result<(), QuotaStoreError> {
     if !valid_token(domain) {
         return Err(QuotaStoreError::InvalidConfig);
