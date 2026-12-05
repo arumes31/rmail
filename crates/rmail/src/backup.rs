@@ -29,7 +29,7 @@ use crate::util::sync_dir;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -438,12 +438,25 @@ fn walk(
     if depth > limits.max_depth {
         return Err(BackupError::TooLarge);
     }
-    let metadata = fs::symlink_metadata(path).map_err(|_| BackupError::Io)?;
+    // Mail keeps moving under a running backup (delivery, flag renames,
+    // expunge): a listed child that is gone when reached is skipped, and is
+    // picked up under its new name by the next run. The roots must exist.
+    let vanished = |error: &io::Error| depth > 0 && error.kind() == io::ErrorKind::NotFound;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if vanished(&error) => return Ok(()),
+        Err(_) => return Err(BackupError::Io),
+    };
     if metadata.file_type().is_symlink() {
         return Err(BackupError::Symlink);
     }
     if metadata.is_dir() {
         validate_relative(relative, limits)?;
+        let listing = match fs::read_dir(path) {
+            Ok(listing) => listing,
+            Err(error) if vanished(&error) => return Ok(()),
+            Err(_) => return Err(BackupError::Io),
+        };
         entries.push(Entry {
             path: relative.to_owned(),
             directory: true,
@@ -455,8 +468,17 @@ fn walk(
             inode: 0,
         });
         summary.directories += 1;
+        // A Maildir's tmp/ holds only deliveries in flight: the directory is
+        // kept (a restored Maildir needs it), its short-lived files are not.
+        if path.file_name().is_some_and(|name| name == "tmp")
+            && ["cur", "new"]
+                .iter()
+                .all(|sibling| path.with_file_name(sibling).is_dir())
+        {
+            return Ok(());
+        }
         let mut children: Vec<(String, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(path).map_err(|_| BackupError::Io)? {
+        for entry in listing {
             let entry = entry.map_err(|_| BackupError::Io)?;
             let name = entry.file_name();
             let name = name.to_str().ok_or(BackupError::InvalidPath)?;
@@ -494,7 +516,14 @@ fn walk(
     let (bytes, hash) = match writer.reuse(relative, (dev, inode), metadata.len(), mtime) {
         Some(hash) if metadata.len() <= remaining => (metadata.len(), hash),
         Some(_) => return Err(BackupError::TooLarge),
-        None => writer.store(path, remaining)?,
+        None => match writer.store(path, remaining) {
+            // Gone between the stat above and the copy: skipped like one
+            // gone before it.
+            Err(BackupError::Io) if depth > 0 && fs::symlink_metadata(path).is_err() => {
+                return Ok(());
+            }
+            stored => stored?,
+        },
     };
     summary.bytes = summary.bytes.saturating_add(bytes);
     summary.files += 1;
@@ -1211,6 +1240,53 @@ mod tests {
                 }
             ),
             Err(BackupError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn files_that_vanish_and_maildir_tmp_contents_are_skipped() {
+        let (root, source) = source();
+        let maildir = source.join("mail/example.test/alice/Maildir");
+        fs::create_dir_all(maildir.join("cur")).unwrap();
+        fs::create_dir_all(maildir.join("tmp")).unwrap();
+        fs::write(maildir.join("tmp/in-flight"), b"partial").unwrap();
+        let backup = root.path().join("backup");
+        create(&source, &backup, &["mail"], BackupLimits::default()).unwrap();
+        let manifest = Manifest::read(&backup, BackupLimits::default()).unwrap();
+        let has = |path: &str| manifest.entries.iter().any(|entry| entry.path == path);
+        assert!(has("mail/example.test/alice/Maildir/tmp"));
+        assert!(!has("mail/example.test/alice/Maildir/tmp/in-flight"));
+        assert!(has("mail/example.test/alice/Maildir/new/message"));
+
+        // A child listed and then renamed away (a flag change) is skipped;
+        // a missing root still fails in `create`.
+        let store = root.path().join("store");
+        fs::create_dir(&store).unwrap();
+        let mut writer = Writer {
+            store: &store,
+            previous: Previous::new(),
+            dirty: BTreeSet::new(),
+        };
+        let (mut entries, mut summary) = (Vec::new(), BackupSummary::default());
+        walk(
+            &maildir.join("cur/gone:2,"),
+            "mail/example.test/alice/Maildir/cur/gone:2,",
+            5,
+            BackupLimits::default(),
+            &mut writer,
+            &mut entries,
+            &mut summary,
+        )
+        .unwrap();
+        assert!(entries.is_empty());
+        assert_eq!(
+            create(
+                &source,
+                &root.path().join("other"),
+                &["absent"],
+                BackupLimits::default()
+            ),
+            Err(BackupError::Missing)
         );
     }
 

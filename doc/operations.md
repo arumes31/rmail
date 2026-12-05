@@ -302,6 +302,12 @@ runs the migrations, starts rmail and waits up to 5 minutes until it is healthy
 retry while rmail is stopped, so no mail is lost. Run it under `tmux` or
 `screen` so a dropped SSH session does not kill it halfway.
 
+With the registry images (`compose.ghcr.yaml`), set `RMAIL_VERSION=<short SHA>`
+in the env file instead of leaving it at `latest`: the update then installs
+exactly the commit you chose, and a later `latest` cannot change what runs.
+The published images carry build provenance (the commit and workflow that
+built them): `docker buildx imagetools inspect ghcr.io/arumes31/rmail:<short SHA> --format '{{ json .Provenance }}'`.
+
 Any failure or interruption after the stop rolls back automatically: the
 previous image is re-tagged, the `rmail` schema is dropped and restored from the
 dump (`pg_restore --exit-on-error`), and rmail is started again. If the

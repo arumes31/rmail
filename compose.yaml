@@ -296,7 +296,16 @@ services:
     image: redis:8-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
     # noeviction: Bayes tokens are never silently dropped; at the memory cap
     # writes fail (and rspamd logs it) instead. Watch used_memory.
-    entrypoint: ["sh", "-c", "exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction --requirepass \"$$REDIS_PASSWORD\""]
+    # The password reaches redis-server as configuration on stdin, never as an
+    # argument, so it is in no process list (not even while /data is chowned).
+    entrypoint:
+      - sh
+      - -c
+      - |
+        pw=$$(printf %s "$$REDIS_PASSWORD" | sed 's/[\\"]/\\&/g')
+        exec docker-entrypoint.sh redis-server - --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction <<EOF
+        requirepass "$$pw"
+        EOF
     environment:
       REDIS_PASSWORD: "${REDIS_PASSWORD:?}"
     # REDISCLI_AUTH keeps the password off the command line.

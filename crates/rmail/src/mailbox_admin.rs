@@ -1867,7 +1867,9 @@ fn archive_maildir(root: &std::path::Path, address: &str) -> std::io::Result<()>
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let source = root.join(domain).join(user);
-    if !source.exists() {
+    // Only a real directory is a mailbox: DKIM keeps its key files beside the
+    // mailboxes (`<domain>/private`, `selector`), and those must stay.
+    if !std::fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_dir()) {
         return Ok(());
     }
     let archive = root
@@ -2592,6 +2594,10 @@ mod tests {
         // Missing folders are fine; path tricks are refused.
         super::archive_maildir(&root, "nobody@example.test").unwrap();
         assert!(super::archive_maildir(&root, "../x@example.test").is_err());
+        // A file of that name (the domain's DKIM key) is not a mailbox.
+        std::fs::write(root.join("example.test/private"), b"key").unwrap();
+        super::archive_maildir(&root, "private@example.test").unwrap();
+        assert!(root.join("example.test/private").is_file());
     }
 
     #[test]

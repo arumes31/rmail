@@ -4,13 +4,21 @@
 //! A reverse proxy in front must forward this path on port 80 to rmail.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use tokio::io::{self, AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Sleep;
 
 pub const CHALLENGE_PATH: &str = "/.well-known/acme-challenge/{token}";
 
@@ -50,6 +58,95 @@ impl ChallengeTokens {
         Router::new()
             .route(CHALLENGE_PATH, get(respond))
             .with_state(self.clone())
+    }
+}
+
+/// Connections the dedicated http-01 listener serves at once, and how long
+/// one may live: a validation is one small request, answered from memory.
+pub const MAX_CONNECTIONS: usize = 64;
+pub const CONNECTION_LIFETIME: Duration = Duration::from_secs(15);
+
+/// A public port-80 listener for `axum::serve` that idle or slow clients
+/// cannot pile up on: at most `max` connections, each closed after `lifetime`.
+pub struct Bounded {
+    listener: TcpListener,
+    permits: Arc<Semaphore>,
+    lifetime: Duration,
+}
+
+pub fn bounded(listener: TcpListener, max: usize, lifetime: Duration) -> Bounded {
+    Bounded {
+        listener,
+        permits: Arc::new(Semaphore::new(max)),
+        lifetime,
+    }
+}
+
+impl axum::serve::Listener for Bounded {
+    type Io = Conn;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Conn, Self::Addr) {
+        // Further clients wait in the kernel backlog until a slot frees.
+        let permit = self.permits.clone().acquire_owned().await;
+        let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
+        let conn = Conn {
+            stream,
+            deadline: Box::pin(tokio::time::sleep(self.lifetime)),
+            _permit: permit.ok(),
+        };
+        (conn, addr)
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+pub struct Conn {
+    stream: TcpStream,
+    deadline: Pin<Box<Sleep>>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Conn {
+    /// Polling the deadline also wakes an idle connection when it passes.
+    fn expired(&mut self, cx: &mut Context<'_>) -> bool {
+        self.deadline.as_mut().poll(cx).is_ready()
+    }
+}
+
+impl AsyncRead for Conn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.expired(cx) {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Conn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.expired(cx) {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -120,5 +217,35 @@ mod tests {
                 .0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn the_dedicated_listener_drops_idle_connections_and_frees_their_slot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let listener = bounded(listener, 1, Duration::from_millis(200));
+            axum::serve(listener, ChallengeTokens::default().router()).await
+        });
+        // The idle client holds the only slot until its lifetime ends.
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        let mut waiting = TcpStream::connect(addr).await.unwrap();
+        waiting
+            .write_all(b"GET /.well-known/acme-challenge/x HTTP/1.1\r\nHost: a\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(10), waiting.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 404");
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(10), idle.read_to_end(&mut rest))
+            .await
+            .unwrap();
+        assert!(closed.is_err() || rest.is_empty());
+        server.abort();
     }
 }

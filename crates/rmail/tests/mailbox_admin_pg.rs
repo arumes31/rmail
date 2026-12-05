@@ -1269,6 +1269,13 @@ async fn mailbox_admin_postgres_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
+    // The names of a domain's DKIM key files are not mailboxes (migration 61).
+    for local in ["private", "selector", "private.next", "selector.next"] {
+        let body =
+            format!(r#"{{"address":"{local}@native.test","password":"correct horse battery"}}"#);
+        let (status, _) = call(&router, "POST", "/api/v1/admin/mailboxes", Some(&body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{local}");
+    }
     let (status, _) = call(
         &router,
         "POST",
