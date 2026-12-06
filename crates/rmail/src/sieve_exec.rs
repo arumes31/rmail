@@ -74,6 +74,9 @@ pub struct Outcome {
     pub actions: Vec<Action>,
     /// RFC 5228 §2.10.2: deliver to INBOX when no action suppressed it.
     pub implicit_keep: bool,
+    /// The script did not finish ([`MAX_WORK`]): the keep is the default
+    /// delivery, not the script's decision.
+    pub unfinished: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,10 +121,10 @@ impl<'a> MessageView<'a> {
         envelope_from: Option<&'a str>,
         envelope_to: &'a str,
     ) -> Result<Self, EvalError> {
+        // Headers beyond the bounds are cut, not fatal: an error here would
+        // let a sender switch the recipient's script off with a long header.
         let head = crate::mime::split(raw).0;
-        if head.len() > MAX_HEADER_BYTES {
-            return Err(EvalError::TooLarge);
-        }
+        let head = &head[..head.len().min(MAX_HEADER_BYTES)];
         // Malformed bytes or lines are skipped, not fatal: a defer would only retry until bounce.
         let text = String::from_utf8_lossy(head);
         let mut headers: Vec<(String, String)> = Vec::new();
@@ -131,9 +134,13 @@ impl<'a> MessageView<'a> {
                 break; // An LF blank line before a later CRLF one still ends the head.
             }
             if line.starts_with([' ', '\t']) {
-                if let Some((_, value)) = headers.last_mut() {
+                // Folded lines count toward the same per-field cap.
+                if let Some((_, value)) = headers.last_mut()
+                    && value.len() < MAX_HEADER_VALUE_BYTES
+                {
                     value.push(' ');
                     value.push_str(line.trim());
+                    *value = truncate_to(std::mem::take(value), MAX_HEADER_VALUE_BYTES);
                 }
                 continue;
             }
@@ -145,13 +152,10 @@ impl<'a> MessageView<'a> {
                 continue;
             }
             if headers.len() >= MAX_HEADERS {
-                return Err(EvalError::TooLarge);
+                break;
             }
-            let value = value.trim();
-            if value.len() > MAX_HEADER_VALUE_BYTES {
-                return Err(EvalError::TooLarge);
-            }
-            headers.push((name.to_ascii_lowercase(), value.to_owned()));
+            let value = truncate_to(value.trim().to_owned(), MAX_HEADER_VALUE_BYTES);
+            headers.push((name.to_ascii_lowercase(), value));
         }
         Ok(Self {
             raw,
@@ -194,7 +198,8 @@ impl MessageView<'_> {
                 }
                 let text = match part.media_type.as_str() {
                     "text/plain" => part.text(),
-                    "text/html" => html_text(&part.text()),
+                    // Stripping drops most of the markup: four times the bound is ample.
+                    "text/html" => html_text(&truncate_to(part.text(), 4 * MAX_BODY_TEXT)),
                     _ => continue,
                 };
                 out.push_str(&text);
@@ -233,6 +238,15 @@ fn truncate_to(mut text: String, max: usize) -> String {
         text.truncate(end);
     }
     text
+}
+
+/// Byte offset of ASCII `needle` in `haystack`, ignoring ASCII case, without
+/// copying the haystack (a copy per tag made stripping quadratic).
+fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// Visible text of HTML on one line: tags, scripts and styles dropped,
@@ -277,9 +291,9 @@ pub(crate) fn html_lines(html: &str) -> String {
         let tag = &rest[start..];
         let lower: String = tag.chars().take(8).collect::<String>().to_ascii_lowercase();
         let skip_to = if lower.starts_with("<script") {
-            tag.to_ascii_lowercase().find("</script").map(|i| i + 8)
+            find_ci(tag, "</script").map(|i| i + 8)
         } else if lower.starts_with("<style") {
-            tag.to_ascii_lowercase().find("</style").map(|i| i + 7)
+            find_ci(tag, "</style").map(|i| i + 7)
         } else {
             Some(0)
         };
@@ -328,10 +342,15 @@ pub(crate) fn html_lines(html: &str) -> String {
 
 /// Reject a script that uses a construct this interpreter cannot execute.
 pub fn check_supported(script: &Script) -> Result<(), EvalError> {
-    check_commands(script.commands())
+    check_commands(script.commands(), 0)
 }
 
-fn check_commands(commands: &[Command]) -> Result<(), EvalError> {
+/// `depth` counts blocks and tests together, as [`run`] and [`evaluate`] do:
+/// a script that passes here cannot fail on depth at delivery.
+fn check_commands(commands: &[Command], depth: usize) -> Result<(), EvalError> {
+    if depth > MAX_DEPTH {
+        return Err(EvalError::TooLarge);
+    }
     for command in commands {
         match command {
             Command::Require { .. }
@@ -339,19 +358,21 @@ fn check_commands(commands: &[Command]) -> Result<(), EvalError> {
             | Command::Keep { .. }
             | Command::Discard { .. }
             | Command::FileInto { .. }
-            | Command::Redirect { .. }
             | Command::Reject { .. } => {}
+            // An address the queue would refuse defers every message forever.
+            Command::Redirect { address, .. }
+                if crate::queue_spool::valid_recipient(address.trim()) => {}
             // A MIME reason (:mime) is not supported; plain-text replies are.
             Command::Vacation(vacation) if !vacation.mime => {}
             Command::If {
                 arms, otherwise, ..
             } => {
                 for arm in arms {
-                    check_test(&arm.test)?;
-                    check_commands(&arm.block)?;
+                    check_test(&arm.test, depth)?;
+                    check_commands(&arm.block, depth + 1)?;
                 }
                 if let Some(block) = otherwise {
-                    check_commands(block)?;
+                    check_commands(block, depth + 1)?;
                 }
             }
             _ => return Err(EvalError::Unsupported),
@@ -384,16 +405,19 @@ pub fn fileinto_targets(script: &Script) -> Vec<String> {
     out
 }
 
-fn check_test(test: &Test) -> Result<(), EvalError> {
+fn check_test(test: &Test, depth: usize) -> Result<(), EvalError> {
+    if depth > MAX_DEPTH {
+        return Err(EvalError::TooLarge);
+    }
     match test {
         Test::True { .. } | Test::False { .. } => Ok(()),
         Test::AllOf { tests, .. } | Test::AnyOf { tests, .. } => {
             for test in tests {
-                check_test(test)?;
+                check_test(test, depth + 1)?;
             }
             Ok(())
         }
-        Test::Not { test, .. } => check_test(test),
+        Test::Not { test, .. } => check_test(test, depth + 1),
         Test::Exists { .. } | Test::Header { .. } | Test::Size { .. } => Ok(()),
         Test::Address { options, .. } | Test::Envelope { options, .. } => check_options(options),
         Test::Body {
@@ -525,6 +549,7 @@ pub fn execute(script: &Script, message: &MessageView<'_>) -> Result<Outcome, Ev
             return Ok(Outcome {
                 actions: Vec::new(),
                 implicit_keep: true,
+                unfinished: true,
             });
         }
         result => result?,
@@ -532,6 +557,7 @@ pub fn execute(script: &Script, message: &MessageView<'_>) -> Result<Outcome, Ev
     Ok(Outcome {
         implicit_keep: !state.suppressed,
         actions: state.actions,
+        unfinished: false,
     })
 }
 
@@ -1255,12 +1281,65 @@ currentdate :zone \"+0000\" :value \"lt\" \"iso8601\" \"{end}\") {{ discard; }}\
 
         let outcome = run_script("keep;\n", MESSAGE).unwrap();
         assert_eq!(outcome.actions, vec![Action::Keep]);
+    }
 
-        let mut giant = vec![b'x'; MAX_HEADER_BYTES + 1];
+    #[test]
+    fn oversized_headers_are_cut_and_the_script_still_runs() {
+        // A sender must not be able to switch the recipient's script off.
+        let mut mail = b"Subject: spam offer\r\n".to_vec();
+        for _ in 0..=MAX_HEADERS {
+            mail.extend_from_slice(b"X-A: b\r\n");
+        }
+        mail.extend_from_slice(format!("X-Long: {}\r\n\r\n", "y".repeat(70_000)).as_bytes());
+        let outcome = run_script(
+            "if header :contains \"subject\" \"spam\" { discard; }\n",
+            &mail,
+        )
+        .unwrap();
+        assert_eq!(outcome.actions, vec![Action::Discard]);
+
+        let mut giant = b"Subject: spam\r\nX: ".to_vec();
+        giant.extend(vec![b'x'; MAX_HEADER_BYTES + 1]);
         giant.extend_from_slice(b"\r\n\r\n");
-        assert!(matches!(
-            MessageView::new(&giant, None, "a@b"),
-            Err(EvalError::TooLarge)
-        ));
+        let view = MessageView::new(&giant, None, "a@b").unwrap();
+        assert_eq!(view.headers[1].1.len(), MAX_HEADER_VALUE_BYTES);
+
+        // Folded continuation lines are capped too, on a char boundary.
+        let mut folded = b"X-Fold: start\r\n".to_vec();
+        for _ in 0..200 {
+            folded.extend_from_slice(format!(" {}\r\n", "\u{e9}".repeat(500)).as_bytes());
+        }
+        folded.extend_from_slice(b"\r\n");
+        let view = MessageView::new(&folded, None, "a@b").unwrap();
+        assert!(view.headers[0].1.len() <= MAX_HEADER_VALUE_BYTES);
+        assert!(view.headers[0].1.len() > MAX_HEADER_VALUE_BYTES - 1_100);
+    }
+
+    #[test]
+    fn html_stripping_is_linear_in_script_tags() {
+        // Each tag used to copy the rest of the document: this took minutes.
+        let html = "<SCRIPT>x</script>".repeat(200_000) + "<p>end</p>";
+        let started = std::time::Instant::now();
+        assert_eq!(html_text(&html), "end");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(html_text("a<style>b</STYLE >c<script>never closed"), "a c");
+    }
+
+    #[test]
+    fn upload_check_counts_depth_as_delivery_does_and_refuses_bad_redirects() {
+        // Blocks and tests share one depth at run time: 2 blocks + 16 `not`.
+        let deep = format!(
+            "if true {{ if {}true {{ keep; }} }}\n",
+            "not ".repeat(MAX_DEPTH)
+        );
+        assert_eq!(check_supported(&script(&deep)), Err(EvalError::TooLarge));
+        let fits = format!("if {}true {{ keep; }}\n", "not ".repeat(MAX_DEPTH));
+        assert!(run_script(&fits, MESSAGE).is_ok());
+
+        assert!(check_supported(&script("redirect \"bob@example.org\";\n")).is_ok());
+        assert_eq!(
+            check_supported(&script("redirect \"x\";\n")),
+            Err(EvalError::Unsupported)
+        );
     }
 }

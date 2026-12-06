@@ -621,6 +621,11 @@ impl MaildirSink {
             .validate()
             .map_err(|_| MaildirSinkError::InvalidQuotaConfig)?;
         for (address, limit) in &config.users {
+            // One entry no mailbox can match must not stop the server.
+            if !crate::quota_store::deliverable(address) {
+                eprintln!("rmail: quota for {address:?} skipped: not a mailbox address");
+                continue;
+            }
             self = self
                 .with_quota(address, *limit)
                 .map_err(|_| MaildirSinkError::InvalidQuotaConfig)?;
@@ -695,6 +700,32 @@ fn folder_path(maildir_root: &Path, mailbox: &str) -> Option<PathBuf> {
         return None;
     }
     crate::maildir_mailbox::folder_dir_name(mailbox).map(|directory| maildir_root.join(directory))
+}
+
+/// One outcome for several copies: a failure over success, the first
+/// temporary failure over a permanent one (so the retry happens).
+fn merged(outcome: DeliveryResult, result: DeliveryResult) -> DeliveryResult {
+    let temporary =
+        |result: &DeliveryResult| matches!(result, DeliveryResult::Failed(f) if f.code / 100 == 4);
+    if matches!(outcome, DeliveryResult::Delivered) || (temporary(&result) && !temporary(&outcome))
+    {
+        result
+    } else {
+        outcome
+    }
+}
+
+/// Where a `fileinto` of `mailbox` lands, or `None` for INBOX: the name is
+/// unusable, or it would create a folder past the mailbox's folder limit (so
+/// a script cannot create folders without bound). The server's own Junk is
+/// exempt: spam must not land in INBOX because the user has many folders.
+fn fileinto_folder(maildir_root: &Path, mailbox: &str) -> Option<PathBuf> {
+    let folder = folder_path(maildir_root, mailbox)?;
+    let capped = mailbox != "Junk"
+        && !folder.is_dir()
+        && crate::maildir_mailbox::folder_count(maildir_root)
+            >= crate::maildir_mailbox::MaildirMailboxLimits::default().max_mailboxes;
+    (!capped).then_some(folder)
 }
 
 fn normalize_domain(domain: &str) -> Result<String, MaildirSinkError> {
@@ -896,9 +927,9 @@ impl MaildirSink {
         let Some(script) = scripts.get(&address) else {
             return self.keep(&address, junk || spam_tagged(message), message);
         };
-        // Headers beyond the filter's bounds: implicit keep, as for the work budget.
+        // The script cannot run: the default delivery, spam tag included.
         let Ok(view) = MessageView::new(message, self.sender.as_deref(), &address) else {
-            return self.keep(&address, junk, message);
+            return self.keep(&address, junk || spam_tagged(message), message);
         };
         let outcome = match sieve_exec::execute(script, &view) {
             Ok(outcome) => outcome,
@@ -946,7 +977,11 @@ impl MaildirSink {
                 _ => None,
             };
             if let Some(mailbox) = mailbox {
-                let key = if mailbox.eq_ignore_ascii_case("INBOX") {
+                // A fileinto that falls back to INBOX is INBOX, so a later
+                // keep in the same script stores no second copy.
+                let key = if mailbox.eq_ignore_ascii_case("INBOX")
+                    || fileinto_folder(&maildir_path, mailbox).is_none()
+                {
                     "INBOX"
                 } else {
                     mailbox
@@ -1074,6 +1109,8 @@ impl MaildirSink {
         }
         if (outcome.implicit_keep || forward_refused) && !filed.iter().any(|known| known == "INBOX")
         {
+            // A script that ran out of budget decided nothing about spam.
+            let junk = junk || (outcome.unfinished && spam_tagged(message));
             return self.keep(&address, junk, message);
         }
         DeliveryResult::Delivered
@@ -1201,7 +1238,15 @@ impl MaildirSink {
                     .map(|s| s.to_ascii_lowercase())
                     .chain(crate::dkim::from_address(message))
                     .collect();
+                // The From header is the sender's claim: a safe sender whose
+                // mail our own MX found forged (dmarc=fail) is not exempt.
+                let forged = self.reply_authserv.as_deref().is_some_and(|authserv| {
+                    crate::itip::own_results(message, authserv, |part| {
+                        part.starts_with("dmarc=fail")
+                    })
+                });
                 match lists.for_mailbox(address, &senders) {
+                    Some(crate::sender_lists::ListKind::Allow) if forged => junk,
                     Some(crate::sender_lists::ListKind::Allow) => false,
                     Some(crate::sender_lists::ListKind::Block) => true,
                     None => junk,
@@ -1233,7 +1278,7 @@ impl MaildirSink {
         // RFC 5228 2.10.5: a fileinto that cannot be done falls back to the
         // implicit keep. Bouncing would lose the mail for the sender (and
         // backscatter forged ones) over a folder name the script allowed.
-        let Some(folder) = folder_path(maildir_path, mailbox) else {
+        let Some(folder) = fileinto_folder(maildir_path, mailbox) else {
             eprintln!("sieve: fileinto folder {mailbox:?} is not usable; kept in INBOX");
             return self.deliver_checked(address, maildir_path, Some(maildir_path), message);
         };
@@ -1369,25 +1414,30 @@ impl RecipientSink for MaildirSink {
 }
 
 impl MaildirSink {
+    /// Deliver to every local member of an alias. One member that cannot take
+    /// the mail (over quota, a broken filter) must not keep it from the
+    /// others: all are tried, and one failure is reported at the end: the
+    /// first temporary one if any (so that member is retried), else the first.
+    /// The retry skips the members that already have it (delivery markers).
+    fn deliver_members(&mut self, targets: &[String], message: &[u8]) -> DeliveryResult {
+        let mut outcome = DeliveryResult::Delivered;
+        for target in targets {
+            let result = self.deliver_recipient(target, message);
+            outcome = merged(outcome, result);
+        }
+        outcome
+    }
+
     fn deliver_planned(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
         match self.alias_plan(address) {
             Some(Ok(DeliveryPlan::Local(targets))) => {
-                for target in targets {
-                    let result = self.deliver_recipient(&target, message);
-                    if !matches!(result, DeliveryResult::Delivered) {
-                        return result;
-                    }
-                }
-                return DeliveryResult::Delivered;
+                return self.deliver_members(&targets, message);
             }
             Some(Ok(DeliveryPlan::Forward { local, forward })) => {
-                for target in local {
-                    let result = self.deliver_recipient(&target, message);
-                    if !matches!(result, DeliveryResult::Delivered) {
-                        return result;
-                    }
-                }
-                let Some(forwarder) = &self.alias_forwarder else {
+                // A local member that fails must not hold back the outside
+                // ones: forward anyway, and report both outcomes at the end.
+                let result = self.deliver_members(&local, message);
+                let Some(forwarder) = self.alias_forwarder.clone() else {
                     return DeliveryResult::Failed(Failure::permanent(
                         "5.7.1",
                         "Alias forwarding is not configured",
@@ -1409,17 +1459,24 @@ impl MaildirSink {
                         None => groups.push((sender, vec![target])),
                     }
                 }
-                // shortcut: two jobs are not atomic; a failure on the second
-                // defers the message and the first group may get it twice.
+                // Each job once per envelope: a retry (for a failed local
+                // member or a failed second job) does not forward twice.
                 for (sender, targets) in &groups {
-                    if forwarder.publish(sender.as_deref(), targets, &hop).is_err() {
-                        return DeliveryResult::Failed(Failure::temporary(
-                            "4.3.0",
-                            "Alias forwarding is temporarily unavailable",
-                        ));
+                    let copy = format!("{address}\0forward\0{}", targets.join("\0"));
+                    let published = self.once(&copy, |_| {
+                        match forwarder.publish(sender.as_deref(), targets, &hop) {
+                            Ok(()) => DeliveryResult::Delivered,
+                            Err(_) => DeliveryResult::Failed(Failure::temporary(
+                                "4.3.0",
+                                "Alias forwarding is temporarily unavailable",
+                            )),
+                        }
+                    });
+                    if !matches!(published, DeliveryResult::Delivered) {
+                        return merged(published, result);
                     }
                 }
-                return DeliveryResult::Delivered;
+                return result;
             }
             Some(Err(PlanError::ForwardingUnavailable)) => {
                 return DeliveryResult::Failed(Failure::permanent(
@@ -2301,7 +2358,7 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
         let inbox = mail_root.join("example.test").join("alice").join("Maildir");
         assert_eq!(files(&inbox.join(".Invoices")), 1);
 
-        // Headers past the filter's bounds: implicit keep, not a 4.3.0 defer.
+        // Headers past the filter's bounds are cut: the script still decides.
         let mut giant = b"Subject: Invoice\r\nX: ".to_vec();
         giant.resize(crate::sieve_exec::MAX_HEADER_BYTES + 64, b'x');
         giant.extend_from_slice(b"\r\n\r\nbody\r\n");
@@ -2309,7 +2366,7 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
             sink.deliver("alice@example.test", &giant),
             DeliveryResult::Delivered
         );
-        assert_eq!(files(&inbox), 1);
+        assert_eq!(files(&inbox.join(".Invoices")), 2);
     }
 
     #[test]
@@ -2653,5 +2710,166 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
             "{external}"
         );
         assert_eq!(sender_of("bob@local.test"), "sender@example.net");
+    }
+
+    #[test]
+    fn one_alias_member_that_cannot_take_mail_does_not_block_the_others() {
+        let (_root, mail_root) = root();
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_alias_resolver(aliases());
+        let alice = mail_root.join("example.test").join("alice").join("Maildir");
+        let bob = mail_root.join("example.test").join("bob").join("Maildir");
+        // alice is the first member: a file where her Maildir belongs fails her copy.
+        std::fs::create_dir_all(alice.parent().unwrap()).unwrap();
+        std::fs::write(&alice, b"").unwrap();
+        assert!(matches!(
+            sink.deliver("team@example.test", b"Subject: team\r\n\r\nbody\r\n"),
+            DeliveryResult::Failed(failure) if failure.code / 100 == 4
+        ));
+        assert_eq!(files(&bob), 1);
+        // The retry reaches alice and leaves bob's copy alone.
+        std::fs::remove_file(&alice).unwrap();
+        assert_eq!(
+            sink.deliver("team@example.test", b"Subject: team\r\n\r\nbody\r\n"),
+            DeliveryResult::Delivered
+        );
+        assert_eq!((files(&alice), files(&bob)), (1, 1));
+    }
+
+    #[test]
+    fn a_temporary_alias_member_failure_is_reported_over_a_permanent_one() {
+        let (root, mail_root) = root();
+        // alice rejects permanently (her filter); bob fails temporarily.
+        let sieve = scripts(
+            &root.path().join("sieve"),
+            "alice@example.test",
+            "require [\"reject\"];\nreject \"no\";\n",
+        );
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_alias_resolver(aliases())
+            .with_sieve(sieve);
+        let bob = mail_root.join("example.test").join("bob").join("Maildir");
+        std::fs::create_dir_all(bob.parent().unwrap()).unwrap();
+        std::fs::write(&bob, b"").unwrap();
+        assert!(matches!(
+            sink.deliver("team@example.test", b"Subject: team\r\n\r\nbody\r\n"),
+            DeliveryResult::Failed(failure) if failure.code / 100 == 4
+        ));
+    }
+
+    #[test]
+    fn a_quota_entry_no_mailbox_can_match_is_skipped_not_fatal() {
+        let (_root, mail_root) = root();
+        for address in ["..@example.test", "a!b@example.test", "no-at"] {
+            assert!(!crate::quota_store::deliverable(address), "{address}");
+        }
+        assert!(crate::quota_store::deliverable("Alice.B+x@example.test"));
+        let config = crate::quota_report::QuotaConfig {
+            users: vec![
+                ("..@example.test".into(), 1),
+                ("alice@example.test".into(), 20),
+            ],
+            ..crate::quota_report::QuotaConfig::default()
+        };
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_quota_config(&config)
+            .unwrap();
+        assert_eq!(
+            sink.deliver("alice@example.test", &[b'x'; 64]),
+            DeliveryResult::Failed(Failure::new(452, "4.2.2", "Mailbox full"))
+        );
+    }
+
+    #[test]
+    fn sieve_runs_on_oversized_headers_and_fileinto_respects_the_folder_limit() {
+        let (root, mail_root) = root();
+        let sieve = scripts(
+            &root.path().join("sieve"),
+            "alice@example.test",
+            "require [\"fileinto\"];\nif header :contains \"subject\" \"spam\" { discard; } else { fileinto \"New\"; keep; }\n",
+        );
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_sieve(sieve);
+        let inbox = mail_root.join("example.test").join("alice").join("Maildir");
+        let mut long = b"Subject: spam\r\n".to_vec();
+        long.extend(b"X-A: b\r\n".repeat(sieve_exec::MAX_HEADERS + 1));
+        long.extend_from_slice(b"\r\nbody\r\n");
+        assert_eq!(
+            sink.deliver("alice@example.test", &long),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(files(&inbox), 0, "the discard rule still applied");
+
+        let limit = crate::maildir_mailbox::MaildirMailboxLimits::default().max_mailboxes;
+        for index in 0..limit {
+            std::fs::create_dir_all(inbox.join(format!(".f{index}")).join("cur")).unwrap();
+        }
+        assert_eq!(
+            sink.deliver("alice@example.test", b"Subject: hello\r\n\r\nbody\r\n"),
+            DeliveryResult::Delivered
+        );
+        assert!(!inbox.join(".New").exists());
+        // The fallback counts as INBOX: the `keep` after it adds no copy.
+        assert_eq!(files(&inbox), 1);
+
+        // The server's own Junk is not capped: spam still goes there.
+        let mut plain = MaildirSink::new(&mail_root, MaildirLimits::default()).unwrap();
+        assert_eq!(
+            plain.deliver(
+                "alice@example.test",
+                b"X-Rmail-Spam: junk\r\nSubject: buy\r\n\r\nx\r\n"
+            ),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(files(&inbox.join(".Junk")), 1);
+        assert_eq!(files(&inbox), 1);
+    }
+
+    #[test]
+    fn a_failing_local_alias_member_does_not_hold_back_the_forwards() {
+        let (_root, mail_root) = root();
+        let spool_root = tempfile::tempdir().unwrap();
+        let spool =
+            crate::queue_spool::QueueSpool::create(spool_root.path().join("queue")).unwrap();
+        let forwarder = Arc::new(
+            crate::alias_forward::QueueForwarder::new(
+                spool.clone(),
+                crate::queue_spool::QueuePolicy::default(),
+            )
+            .unwrap(),
+        );
+        let mut resolver = aliases();
+        resolver
+            .add_alias(
+                "mixed@example.test",
+                &["alice@example.test".into(), "outside@example.org".into()],
+            )
+            .unwrap();
+        let mut sink = MaildirSink::new(&mail_root, MaildirLimits::default())
+            .unwrap()
+            .with_alias_resolver(resolver)
+            .with_alias_forwarder(forwarder);
+        sink.set_sender(Some("sender@example.test"));
+        let alice = mail_root.join("example.test").join("alice").join("Maildir");
+        std::fs::create_dir_all(alice.parent().unwrap()).unwrap();
+        std::fs::write(&alice, b"").unwrap();
+        let message = b"Subject: m\r\n\r\nbody\r\n";
+        assert!(matches!(
+            sink.deliver("mixed@example.test", message),
+            DeliveryResult::Failed(failure) if failure.code / 100 == 4
+        ));
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
+        // The retry for alice does not forward a second time.
+        std::fs::remove_file(&alice).unwrap();
+        assert_eq!(
+            sink.deliver("mixed@example.test", message),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(files(&alice), 1);
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
     }
 }
