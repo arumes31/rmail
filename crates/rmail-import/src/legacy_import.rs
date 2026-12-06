@@ -139,7 +139,7 @@ fn within_limits(usage: &mut Usage, path: &Path, data: &[u8], over: &mut usize) 
         return true;
     }
     eprintln!(
-        "rmail-import: warning: not imported {}: over rmail's item size, item count or collection size limit",
+        "rmail-import: warning: not imported {}: over rmail's item size, item count, collection size or per-mailbox total limit",
         path.display()
     );
     *over += 1;

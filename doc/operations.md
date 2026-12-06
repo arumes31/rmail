@@ -510,9 +510,10 @@ out. The import refuses an SQLite copy whose `-wal` file still holds changes
 (copy while the legacy server is stopped, or checkpoint the copy first).
 
 Calendar and contact items are checked against rmail's collection limits
-(4 MiB per item, 20,000 items and 128 MiB per collection, 1 GiB for all of
-one mailbox's collections together; rmail refuses to
-list a collection over them rather than show part of it). Items over the
+(4 MiB per item, 20,000 items and 128 MiB per collection; rmail refuses to
+list a collection over them rather than show part of it) and against the
+total for all of one mailbox's collections together (1 GiB, a limit on
+writes and imports only: reading is not affected). Items over the
 limits are not imported: the command prints a warning for each, reports
 `over size limits not imported N` in its summary and exits with a non-zero
 status, although everything else was imported. Such items remain in the

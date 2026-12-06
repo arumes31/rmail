@@ -275,9 +275,10 @@ pub(crate) fn organizer_address(lines: &[String]) -> Option<String> {
     let events = vevents(lines);
     let uid = event_value(lines, "UID");
     let mut organizer: Option<String> = None;
-    for event in events.iter().filter(|e| value(e, "UID") == uid) {
-        if let Some(address) = value(event, "ORGANIZER") {
-            let address = mailto(&address)?;
+    for line in events.iter().filter(|e| value(e, "UID") == uid).flatten() {
+        let (name, _, value) = split_line(line);
+        if name == "ORGANIZER" {
+            let address = mailto(value)?;
             if organizer.as_ref().is_some_and(|o| *o != address) {
                 return None;
             }
@@ -2678,6 +2679,9 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
             &unproven,
         ]
         .concat();
+        // A second From: DMARC may have passed for that one.
+        let two = [b"From: bob@y.test\r\n".as_slice(), &proven].concat();
+        assert!(!with_rspamd(&two));
         assert!(with_rspamd(&proven));
         // A sender in a domain hosted here: submission checked the From.
         let local = reply_mail("lu@x.test", "lu@x.test", "TENTATIVE");
@@ -2824,7 +2828,8 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
         assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
         assert!(own.exists());
         // Another event's organiser does not pass for this one's, whichever
-        // comes first; one event with two organisers has none.
+        // comes first; an event whose VEVENTs (or one VEVENT's lines) name
+        // two organisers has none.
         let second = |lines: &str| {
             let first =
                 format!("BEGIN:VEVENT\r\n{lines}\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:meet-1");
@@ -2836,6 +2841,13 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
         let two =
             second("UID:meet-1\r\nRECURRENCE-ID:20270201T100000Z\r\nORGANIZER:mailto:ann@x.test");
         assert_eq!(organizer_address(&two), None);
+        let twice = reused.replacen(
+            "ORGANIZER:mailto:eve@q.test",
+            "ORGANIZER:mailto:eve@q.test\r\nORGANIZER:mailto:ann@x.test",
+            1,
+        );
+        assert_ne!(twice, reused);
+        assert_eq!(organizer_address(&unfold(&twice)), None);
     }
 
     fn bob(a: &str) -> bool {

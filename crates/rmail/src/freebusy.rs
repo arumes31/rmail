@@ -75,8 +75,9 @@ fn duration_secs(value: &str) -> Option<i64> {
     number.is_empty().then_some(sign * total)
 }
 
-/// Longest event that counts as busy time (a century; longer is not a booking).
-const MAX_EVENT_DAYS: i64 = 36_525;
+/// Most days a series is expanded back from the range start to catch long
+/// occurrences still running in it (a century).
+const MAX_SLACK_DAYS: i64 = 36_525;
 
 /// Busy periods of calendar texts and what limited them.
 #[derive(Debug, Default)]
@@ -162,9 +163,7 @@ fn scan_file(
             (None, None) if start.1.is_none() => Some(time::Duration::days(1)),
             (None, None) => None,
         };
-        // Bounded: the slack days below are computed from it.
-        let Some(length) = length.filter(|l| l.is_positive() && l.whole_days() <= MAX_EVENT_DAYS)
-        else {
+        let Some(length) = length.filter(|l| l.is_positive()) else {
             continue;
         };
         let master = event.get("RECURRENCE-ID").is_none();
@@ -199,7 +198,8 @@ fn scan_file(
                     excluded.extend(list.split(',').filter_map(|v| parse_ics(v).map(|(m, _)| m)));
                 }
                 // A day of slack each side for the zone, more for long events.
-                let before = 1 + length.whole_days();
+                // (Capped: a DURATION may be any number of days.)
+                let before = 1 + length.whole_days().min(MAX_SLACK_DAYS);
                 let starts =
                     crate::pim::expand(rule, start, utc, &excluded, day(from, -before), day(to, 1))
                         .unwrap_or_else(|| vec![start]);
@@ -673,6 +673,17 @@ BEGIN:VEVENT\r\nUID:v\r\nDTSTART:20200101T000800Z\r\nDTEND:20200101T000900Z\r\nR
         );
         assert!(busy.len() <= MAX_PERIODS);
         assert!(!busy.is_empty());
+    }
+
+    #[test]
+    fn decades_long_blocks_stay_busy() {
+        let text = cal(
+            "BEGIN:VEVENT\r\nUID:x\r\nDTSTART;VALUE=DATE:19990101\r\nDTEND;VALUE=DATE:21000101\r\nEND:VEVENT\r\n",
+        );
+        let (from, to) = (at("20260101T000000Z"), at("20260201T000000Z"));
+        let busy = texts_busy([text.as_str()], from, to, None);
+        assert_eq!(busy.len(), 1);
+        assert_eq!((busy[0].start, busy[0].end), (from, to));
     }
 
     #[test]

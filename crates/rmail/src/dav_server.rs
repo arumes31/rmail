@@ -382,20 +382,37 @@ fn owner_bytes(dir: &Path) -> u64 {
             .and_then(|n| n.to_str())
             .is_some_and(|n| kinds.contains(&n))
     });
-    let Some(owner) = kind.and_then(Path::parent) else {
+    // (An empty owner would read the working directory.)
+    let Some(owner) = kind
+        .and_then(Path::parent)
+        .filter(|o| !o.as_os_str().is_empty())
+    else {
         return 0;
     };
-    let list = |dir: PathBuf, most: usize| {
+    let list = |dir: PathBuf| {
         std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
-            .take(most)
     };
-    kinds
-        .iter()
-        .flat_map(|kind| list(owner.join(kind), MAX_COLLECTIONS))
-        .flat_map(|collection| list(collection.path(), MAX_ITEMS + 1))
+    [Kind::Calendar, Kind::Contacts]
+        .into_iter()
+        .flat_map(|kind| {
+            // Directories only, as `collections` lists them, and the items
+            // `Usage::of` counts: no share lists, sync state or temp files.
+            list(owner.join(kind.dir()))
+                .filter(|entry| entry.path().is_dir())
+                .take(MAX_COLLECTIONS)
+                .flat_map(move |collection| {
+                    list(collection.path())
+                        .filter(move |item| {
+                            item.file_name().to_str().is_some_and(|name| {
+                                segment_ok(name) && has_extension(name, kind.extension())
+                            })
+                        })
+                        .take(MAX_ITEMS + 1)
+                })
+        })
         .map(|item| item.metadata().map_or(0, |m| m.len()))
         .sum()
 }
@@ -1782,8 +1799,18 @@ mod tests {
             std::fs::create_dir_all(owner.path().join(dir)).unwrap();
             std::fs::write(owner.path().join(dir).join(file), "12345").unwrap();
         }
+        // Share lists, sync state and files beside the collections do not.
+        for sidecar in [
+            "calendars/.legacy-shares.json",
+            "calendars/b/.legacy.json",
+            "calendars/b/notes.txt",
+            "addressbooks/c/.shares.json",
+        ] {
+            std::fs::write(owner.path().join(sidecar), "1234567").unwrap();
+        }
         let usage = Usage::of(&owner.path().join("calendars/a"), "ics");
         assert_eq!((usage.bytes, usage.rest), (5, 10));
+        assert_eq!(owner_bytes(Path::new("calendars/a")), 0);
 
         // Reads list everything or refuse: never a partial listing.
         let dir = tempfile::tempdir().unwrap();
