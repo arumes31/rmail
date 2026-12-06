@@ -263,7 +263,7 @@ services:
 
   # Spam scoring, SPF/DKIM/DMARC checks and greylisting for inbound mail.
   rspamd:
-    image: rspamd/rspamd:3.13@sha256:f20e9228ea498c258afb61d7260f6e0a5f7c7068c676daee0d6572267ce2d96c
+    image: rspamd/rspamd:4.2@sha256:ab8e9525fc5a0b77fc18138be4cea0b13e08b1679eb9268ef50579637e2ab206
     depends_on:
       redis:
         condition: service_healthy
