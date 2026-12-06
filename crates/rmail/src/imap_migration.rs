@@ -196,16 +196,15 @@ impl MigrationState {
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
         loop {
-            let next = self
-                .jobs
-                .lock()
-                .ok()
-                .and_then(|jobs| jobs.iter().find(|j| j.state == "queued").cloned());
+            // Claimed under one lock: a job deleted while queued never starts.
+            let next = self.jobs.lock().ok().and_then(|mut jobs| {
+                let job = jobs.iter_mut().find(|j| j.state == "queued")?;
+                job.state = "running".into();
+                job.error = None;
+                Some(job.clone())
+            });
             if let Some(job) = next {
-                self.update(&job.id, |j| {
-                    j.state = "running".into();
-                    j.error = None;
-                });
+                self.save();
                 let result = tokio::select! {
                     result = migrate(&self, &job) => result,
                     // Deleted while running: nothing is left to record.
