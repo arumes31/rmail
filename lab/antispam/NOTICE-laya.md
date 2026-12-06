@@ -66,14 +66,14 @@ inventory and license files must be reviewed before the image is distributed.
   Laya publishes very frequently (dozens of 0.3.x/0.4.x releases), and a patch release can
   change env semantics. Upgrading is a deliberate review step: re-read the env table in
   `laya/serve.py`, `laya/revisions.py`, and the model file list, then update this file.
-- `torch==2.14.0` is available for CPython 3.12 (`manylinux_2_28_x86_64`, `+cpu`) on
+- `torch==2.14.0` is available for CPython 3.15 (`manylinux_2_28_x86_64`, `+cpu`) on
   `https://download.pytorch.org/whl/cpu`. Laya's own documentation is written against torch
   2.14. The CPU index also serves torch's pure-Python dependencies, so the torch step needs no
   second index.
 
 ### Not pinned yet (reproducibility gap)
 
-Pinned by the Dockerfile: both `python:3.12-slim-bookworm` stages by digest,
+Pinned by the Dockerfile: both `python:3.15-slim-bookworm` stages by digest,
 `huggingface_hub==2.4.0` in the model-fetch stage, and the multilingual
 `model.safetensors` by `LAYA_WEIGHTS_SHA256` at fetch time. The following are
 still resolved at build time and can change between two builds of this Dockerfile:
