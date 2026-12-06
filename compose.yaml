@@ -135,6 +135,8 @@ services:
       OUTBOUND_DNS_SERVER: "${OUTBOUND_DNS_SERVER:?}"
       # 1.1.1.1 is tried last unless listed above; "off" disables it.
       OUTBOUND_DNS_FALLBACK: "${OUTBOUND_DNS_FALLBACK:-}"
+      # on also delivers to MX hosts in private networks (split DNS).
+      OUTBOUND_ALLOW_PRIVATE_MX: "${OUTBOUND_ALLOW_PRIVATE_MX:-off}"
       # MTA-STS policy rmail serves at mta-sts.<domain>: testing, enforce or none.
       MTA_STS_MODE: "${MTA_STS_MODE:-testing}"
       # Connection-time IP blocklists (rejects listed senders at MAIL), for

@@ -459,7 +459,7 @@ impl QueueService {
             },
             outbound_limits: OutboundLimits {
                 allow_private_targets: match lookup("OUTBOUND_ALLOW_PRIVATE_MX").as_deref() {
-                    None | Some("off") => false,
+                    None | Some("" | "off") => false,
                     Some("on") => true,
                     Some(_) => {
                         return Err(ServiceConfigError::Invalid("OUTBOUND_ALLOW_PRIVATE_MX"));

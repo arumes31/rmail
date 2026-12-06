@@ -232,7 +232,10 @@ async fn mx_targets(
     records.sort_by_key(|record| record.preference);
     let mut targets: Vec<OutboundTarget> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
+    // Permanent only if every MX host had addresses and all were refused;
+    // one host that failed to resolve or had none makes it a deferral.
     let mut dropped = None;
+    let mut unknown = false;
     for record in records {
         if targets.len() >= limits.max_targets_per_domain {
             break;
@@ -247,7 +250,12 @@ async fn mx_targets(
         }
         seen.push(host.clone());
         let (addresses, refused) = resolve_addresses(resolver, &host, limits).await;
-        dropped = dropped.or(refused);
+        match refused {
+            Some(DomainFailure::LoopsBack) => dropped = refused,
+            Some(_) => dropped = dropped.or(refused),
+            None if addresses.is_empty() => unknown = true,
+            None => {}
+        }
         if addresses.is_empty() {
             continue;
         }
@@ -258,7 +266,7 @@ async fn mx_targets(
             addresses,
         });
     }
-    (targets, dropped)
+    (targets, if unknown { None } else { dropped })
 }
 
 /// Why a domain has no target: the reason addresses were refused, if any.
@@ -332,11 +340,18 @@ async fn resolve_addresses(
     limits: OutboundLimits,
 ) -> (Vec<IpAddr>, Option<DomainFailure>) {
     let mut found = Vec::new();
-    if let Ok(records) = resolver.a(host).await {
-        found.extend(records.into_iter().map(IpAddr::V4));
+    // A failed lookup may have hidden a usable address: then nothing here
+    // may turn into a permanent refusal.
+    let mut lookup_failed = false;
+    match resolver.a(host).await {
+        Ok(records) => found.extend(records.into_iter().map(IpAddr::V4)),
+        Err(DnsError::NoData) => {}
+        Err(_) => lookup_failed = true,
     }
-    if let Ok(records) = resolver.aaaa(host).await {
-        found.extend(records.into_iter().map(IpAddr::V6));
+    match resolver.aaaa(host).await {
+        Ok(records) => found.extend(records.into_iter().map(IpAddr::V6)),
+        Err(DnsError::NoData) => {}
+        Err(_) => lookup_failed = true,
     }
     let mut addresses = Vec::new();
     let mut dropped = None;
@@ -360,21 +375,47 @@ async fn resolve_addresses(
         }
     }
     addresses.truncate(limits.max_addresses_per_target);
-    (addresses, dropped)
+    // A reason only when every address this host has was refused.
+    let refused = if addresses.is_empty() && !lookup_failed {
+        dropped
+    } else {
+        None
+    };
+    (addresses, refused)
 }
 
-/// Addresses no public MX has: private (RFC 1918), shared (RFC 6598),
-/// unique-local, multicast and broadcast. A domain's DNS naming one would
-/// make this server open SMTP sessions into its own internal network.
+/// Addresses no public MX has: private (RFC 1918), shared (RFC 6598), IETF
+/// protocol assignments, benchmarking, reserved (240/4, broadcast included),
+/// unique-local and multicast. A domain's DNS naming one would make this
+/// server open SMTP sessions into its own internal network.
 fn is_private_address(address: IpAddr) -> bool {
-    match address.to_canonical() {
+    match canonical(address) {
         IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
             v4.is_private()
-                || v4.is_broadcast()
                 || v4.is_multicast()
-                || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64)
+                || (a == 100 && b & 0xc0 == 64)
+                || (a, b, c) == (192, 0, 0)
+                || (a == 198 && b & 0xfe == 18)
+                || a >= 240
         }
         IpAddr::V6(v6) => v6.is_unique_local() || v6.is_multicast(),
+    }
+}
+
+/// The IPv4 address behind an IPv4-mapped, IPv4-compatible (`::a.b.c.d`) or
+/// NAT64 (`64:ff9b::/96`) IPv6 address, so the IPv4 rules apply to it.
+fn canonical(address: IpAddr) -> IpAddr {
+    let IpAddr::V6(v6) = address.to_canonical() else {
+        return address.to_canonical();
+    };
+    let segments = v6.segments();
+    let low = |s: [u16; 8]| std::net::Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
+    match segments {
+        // `::` and `::1` stay IPv6.
+        [0, 0, 0, 0, 0, 0, 0, 0 | 1] => IpAddr::V6(v6),
+        [0, 0, 0, 0, 0, 0, _, _] | [0x64, 0xff9b, 0, 0, 0, 0, _, _] => IpAddr::V4(low(segments)),
+        _ => IpAddr::V6(v6),
     }
 }
 
@@ -382,8 +423,9 @@ fn is_private_address(address: IpAddr) -> bool {
 /// would loop. shortcut: this host's own public IPs are not known here; the
 /// SMTP client additionally refuses an MX naming its own EHLO host.
 fn is_local_address(address: IpAddr) -> bool {
-    match address.to_canonical() {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+    match canonical(address) {
+        // 0.0.0.0/8 is "this network".
+        IpAddr::V4(v4) => v4.is_loopback() || v4.octets()[0] == 0 || v4.is_link_local(),
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_unicast_link_local(),
     }
 }
@@ -789,6 +831,58 @@ mod tests {
         // A relay route is the admin's choice and may be internal.
         let relay = block_on(relay_plan("x.test", "mx.inner.test", &resolver, limits()));
         assert!(!relay.targets[0].addresses.is_empty());
+
+        for (address, private) in [
+            ("192.0.0.8", true),
+            ("198.19.1.1", true),
+            ("240.0.0.1", true),
+            ("::10.1.2.3", true),
+            ("64:ff9b::192.168.0.1", true),
+            ("64:ff9b::192.0.2.1", false),
+            ("198.20.0.1", false),
+            ("2001:db8::1", false),
+        ] {
+            let address: IpAddr = address.parse().unwrap();
+            assert_eq!(is_private_address(address), private, "{address}");
+        }
+        assert!(is_local_address("0.1.2.3".parse().unwrap()));
+        assert!(is_local_address("::127.0.0.1".parse().unwrap()));
+        assert!(is_local_address("64:ff9b::7f00:1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_lookup_failure_never_turns_private_addresses_into_a_bounce() {
+        let resolver = FakeResolver::default()
+            .mx(
+                "split.test",
+                &[(10, "mx1.split.test"), (20, "mx2.split.test")],
+            )
+            .a("mx1.split.test", &["10.0.0.5"])
+            .fail("mx2.split.test", RecordType::A, DnsError::ServFail)
+            .mx("half.test", &[(10, "mx.half.test")])
+            .a("mx.half.test", &["10.0.0.5"])
+            .fail("mx.half.test", RecordType::Aaaa, DnsError::ServFail)
+            .mx(
+                "noaddr.test",
+                &[(10, "mx1.noaddr.test"), (20, "mx2.noaddr.test")],
+            )
+            .a("mx1.noaddr.test", &["127.0.0.1"]);
+        let job = make_job(&["a@split.test", "b@half.test", "c@noaddr.test"]);
+        let plan = block_on(plan_deliveries(&job, &resolver, limits(), TlsPolicy::None)).unwrap();
+        for domain in &plan.domains {
+            assert_eq!(
+                domain.failure,
+                Some(DomainFailure::NoTargets),
+                "{}",
+                domain.domain
+            );
+        }
+        let results = apply_attempts(&job, &plan, &[]);
+        assert!(
+            results
+                .iter()
+                .all(|result| result.outcome == RecipientOutcome::Deferred)
+        );
     }
 
     #[test]

@@ -419,7 +419,9 @@ async fn audit(
     domain: &str,
     detail: serde_json::Value,
 ) {
-    crate::admin_audit::record_global(headers, client_ip(client), action, domain, detail).await;
+    // The store's own form: the path segment may differ in case.
+    let domain = domain.to_ascii_lowercase();
+    crate::admin_audit::record_global(headers, client_ip(client), action, &domain, detail).await;
 }
 
 /// `sYYYYMMDD`, so a rotation gets a fresh selector by default.

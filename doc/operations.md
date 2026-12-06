@@ -444,7 +444,7 @@ without a limit rule notifies the admin only.
 | `DKIM_REQUIRED` | `false` | `true` defers mail (`451 4.7.5`) when signing fails instead of sending it unsigned |
 | `OUTBOUND_BIND_V4` / `OUTBOUND_BIND_V6` | unset | Source address for outbound SMTP (must have a matching PTR and SPF) |
 | `OUTBOUND_IPV6` | `on` | `off` never delivers over IPv6 |
-| `OUTBOUND_ALLOW_PRIVATE_MX` | `off` | Mail for a domain whose MX hosts resolve only to private, shared (100.64/10), unique-local or multicast addresses bounces with `5.4.4`; `on` delivers there (split DNS with internal MX hosts). Relay routes are not affected |
+| `OUTBOUND_ALLOW_PRIVATE_MX` | `off` | Mail for a domain whose MX hosts resolve only to private, shared (100.64/10), reserved, unique-local or multicast addresses (DNS lookups that failed defer instead) bounces with `5.4.4`; `on` delivers there (split DNS with internal MX hosts). Relay routes are not affected |
 | `QUEUE_EXPIRY_SECS` / `QUEUE_MAX_RETRY_SECS` | `432000` / `14400` | Outbound queue lifetime and longest retry gap; a "delayed" DSN goes out once after 4 h |
 | `ANTISPAM_SUSPECT_THRESHOLD` / `ANTISPAM_SPAM_THRESHOLD` / `ANTISPAM_PHISHING_THRESHOLD` | `0.35` / `0.65` / `0.90` | Local classifier cut-offs; calibrate on your own labelled mail (`antispam-eval`) before relying on them |
 | `ANTISPAM_MODE` | `enforce` | `observe` still runs the local classifier (and LLM) on every MX message but only stamps `X-Rmail-Antispam: <label>`, `X-Rmail-Antispam-Mode: observe` and `X-Rmail-Antispam-Score` (numbers only) and logs one `antispam observe:` line per scan; it never adds `X-Spam`, files in Junk, quarantines or holds mail, even when the sidecar is down |

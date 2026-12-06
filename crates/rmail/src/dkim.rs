@@ -19,7 +19,9 @@ use sha2::{Digest, Sha256};
 
 /// Header fields signed when present, each listed once more in `h=` than it
 /// occurs (RFC 6376 8.15), so a field of that name added later (a second
-/// `From:`, another `Content-Type:`) breaks the signature.
+/// `From:`, another `Content-Type:`) breaks the signature. An absent field
+/// is listed only when in [`OVERSIGNED_IF_ABSENT`]: a later hop may add a
+/// missing `Message-ID:` or `Date:` without breaking the signature.
 const SIGNED_HEADERS: &[&str] = &[
     "from",
     "to",
@@ -37,6 +39,9 @@ const SIGNED_HEADERS: &[&str] = &[
 /// Signed (and then over-signed) only when present: mailing lists add their
 /// own, which must not break the signature of a message that had none.
 const SIGNED_IF_PRESENT: [&str; 3] = ["sender", "list-unsubscribe", "list-unsubscribe-post"];
+/// Locked out even when absent: adding one changes who the mail appears to
+/// come from, who answers go to, or what it says.
+const OVERSIGNED_IF_ABSENT: [&str; 4] = ["from", "reply-to", "cc", "subject"];
 const MAX_KEY_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,23 +226,41 @@ pub fn signature_header(
         return Err(DkimError::InvalidMessage);
     }
     let mut names: Vec<&str> = Vec::new();
-    for name in SIGNED_HEADERS {
-        names.extend(std::iter::repeat_n(*name, count(name) + 1));
-    }
-    for name in SIGNED_IF_PRESENT {
+    for name in SIGNED_HEADERS.iter().copied().chain(SIGNED_IF_PRESENT) {
         let present = count(name);
-        if present > 0 {
+        if present > 0 || OVERSIGNED_IF_ABSENT.contains(&name) {
             names.extend(std::iter::repeat_n(name, present + 1));
         }
     }
     let unsigned = format!(
         "DKIM-Signature: v=1; a={}; c=relaxed/relaxed; d={domain}; s={selector};\r\n\tt={now}; h={};\r\n\tbh={body_hash};\r\n\tb=",
         key.algorithm(),
-        names.join(":")
+        folded_names(&names)
     );
     let data = header_hash_input(&headers, &names, &unsigned);
     let signature = base64::engine::general_purpose::STANDARD.encode(key.sign(&data)?);
     Ok(format!("{unsigned}{signature}\r\n"))
+}
+
+/// `h=` names joined by `:`, folded before a name once a line passes about
+/// 70 bytes: a message with many repeated fields must not push the field
+/// past the 998-byte line limit (RFC 5322 2.1.1).
+fn folded_names(names: &[&str]) -> String {
+    let mut out = String::new();
+    let mut line = 0;
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            out.push(':');
+            line += 1;
+            if line + name.len() > 70 {
+                out.push_str("\r\n\t");
+                line = 1;
+            }
+        }
+        out.push_str(name);
+        line += name.len();
+    }
+    out
 }
 
 /// Canonical header data: the selected fields (bottom-up per name) followed
@@ -828,7 +851,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            header.contains("h=from:from:to:to:cc:subject:subject:date:message-id:reply-to:in-reply-to:references:mime-version:content-type:content-transfer-encoding;"),
+            header.contains("h=from:from:to:to:cc:subject:subject:reply-to;"),
             "{header}"
         );
         assert!(header.lines().all(|line| line.len() < 998));
@@ -851,13 +874,17 @@ mod tests {
             &b64(RFC8463_ED25519_PUB),
             false
         ));
-        // Every signed name is over-signed: an added Content-Type or To breaks it too.
-        for added in ["Content-Type: text/html", "To: other@x.example"] {
-            let injected = format!("{header}{added}\r\n{message}");
-            assert!(
-                !verify(injected.as_bytes(), &b64(RFC8463_ED25519_PUB), false),
-                "{added}"
-            );
+        // Every present signed name is over-signed: a second To breaks it...
+        let injected = format!("{header}To: other@x.example\r\n{message}");
+        assert!(!verify(
+            injected.as_bytes(),
+            &b64(RFC8463_ED25519_PUB),
+            false
+        ));
+        // ...while a hop may add a missing Message-ID or Date.
+        for added in ["Message-ID: <added@relay.example>", "Date: Sun, 6 Dec 2026"] {
+            let added = format!("{header}{added}\r\n{message}");
+            assert!(verify(added.as_bytes(), &b64(RFC8463_ED25519_PUB), false));
         }
         // A list may add its own List-Unsubscribe to a message that had none...
         let listed = format!("{header}List-Unsubscribe: <https://l.example/u>\r\n{message}");
@@ -875,7 +902,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            header.contains(":sender:sender:list-unsubscribe:list-unsubscribe;"),
+            header
+                .replace("\r\n\t", "")
+                .contains(":sender:sender:list-unsubscribe:list-unsubscribe;"),
             "{header}"
         );
         assert!(verify(
@@ -884,6 +913,47 @@ mod tests {
             false
         ));
         let injected = format!("{header}List-Unsubscribe: <https://evil.example/u>\r\n{message}");
+        assert!(!verify(
+            injected.as_bytes(),
+            &b64(RFC8463_ED25519_PUB),
+            false
+        ));
+    }
+
+    #[test]
+    fn many_repeated_fields_keep_the_signature_lines_short() {
+        let key = DkimKey::Ed25519(
+            Ed25519KeyPair::from_seed_and_public_key(
+                &b64(RFC8463_ED25519_SEED),
+                &b64(RFC8463_ED25519_PUB),
+            )
+            .unwrap(),
+        );
+        let cc: String = (0..80)
+            .map(|n| format!("Cc: person{n}@b.example\r\n"))
+            .collect();
+        let message = format!("From: joe@football.example.com\r\n{cc}Subject: s\r\n\r\nbody\r\n");
+        let header = signature_header(
+            message.as_bytes(),
+            "football.example.com",
+            "brisbane",
+            &key,
+            1,
+        )
+        .unwrap();
+        let unfolded = header.replace("\r\n\t", "");
+        let names = unfolded
+            .split("; h=")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        assert_eq!(names.split(':').filter(|name| *name == "cc").count(), 81);
+        assert!(header.lines().all(|line| line.len() < 100), "{header}");
+        let signed = format!("{header}{message}");
+        assert!(verify(signed.as_bytes(), &b64(RFC8463_ED25519_PUB), false));
+        let injected = signed.replace("Subject: s", "Cc: evil@x.example\r\nSubject: s");
         assert!(!verify(
             injected.as_bytes(),
             &b64(RFC8463_ED25519_PUB),
