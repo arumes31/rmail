@@ -39,6 +39,13 @@ const MAX_JOBS: usize = 1000;
 const MAX_COMMAND_BYTES: usize = MAX_MESSAGE + 16 * 1024 * 1024;
 /// Untagged replies one command may collect.
 const MAX_REPLIES: usize = 100_000;
+/// One command with all its replies: a server sending a line just inside
+/// `IO_TIMEOUT` again and again must not hold the queue. Long enough for a
+/// `MAX_MESSAGE` fetch from a slow server (about 9 KiB/s).
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
+/// One run, checked between folders and messages; "run again" continues
+/// after the last copied one.
+const RUN_DEADLINE: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -169,23 +176,40 @@ impl MigrationState {
             .with_state(self)
     }
 
+    /// Resolves once job `id` is no longer listed.
+    async fn deleted(&self, id: &str) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if self
+                .jobs
+                .lock()
+                .is_ok_and(|jobs| !jobs.iter().any(|j| j.id == id))
+            {
+                return;
+            }
+        }
+    }
+
     /// Runs queued jobs one at a time until `stop` fires.
     pub async fn run_loop(
         self: Arc<Self>,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
         loop {
-            let next = self
-                .jobs
-                .lock()
-                .ok()
-                .and_then(|jobs| jobs.iter().find(|j| j.state == "queued").cloned());
+            // Claimed under one lock: a job deleted while queued never starts.
+            let next = self.jobs.lock().ok().and_then(|mut jobs| {
+                let job = jobs.iter_mut().find(|j| j.state == "queued")?;
+                job.state = "running".into();
+                job.error = None;
+                Some(job.clone())
+            });
             if let Some(job) = next {
-                self.update(&job.id, |j| {
-                    j.state = "running".into();
-                    j.error = None;
-                });
-                let result = migrate(&self, &job).await;
+                self.save();
+                let result = tokio::select! {
+                    result = migrate(&self, &job) => result,
+                    // Deleted while running: nothing is left to record.
+                    () = self.deleted(&job.id) => continue,
+                };
                 self.update(&job.id, |j| {
                     j.state = if result.is_ok() { "done" } else { "failed" }.into();
                     j.error = result.err();
@@ -245,6 +269,8 @@ struct Client {
     max_bytes: usize,
     /// Untagged replies one command may collect.
     max_replies: usize,
+    /// Time one command and its replies may take.
+    max_time: Duration,
 }
 
 impl Client {
@@ -254,6 +280,7 @@ impl Client {
             tag: 0,
             max_bytes: MAX_COMMAND_BYTES,
             max_replies: MAX_REPLIES,
+            max_time: COMMAND_TIMEOUT,
         }
     }
 
@@ -312,6 +339,12 @@ impl Client {
 
     /// Send one command; return the untagged replies, or the server's refusal.
     async fn command(&mut self, command: &str) -> Result<Vec<Reply>, String> {
+        tokio::time::timeout(self.max_time, self.command_untimed(command))
+            .await
+            .unwrap_or_else(|_| Err("remote server timed out".into()))
+    }
+
+    async fn command_untimed(&mut self, command: &str) -> Result<Vec<Reply>, String> {
         self.tag += 1;
         let tag = format!("m{}", self.tag);
         self.io
@@ -328,6 +361,12 @@ impl Client {
                     Ok(replies)
                 } else {
                     let verb = command.split(' ').next().unwrap_or(command);
+                    // Stored with the job and shown to admins: printable and short.
+                    let status: String = status
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(200)
+                        .collect();
                     Err(format!("{verb}: {status}"))
                 };
             }
@@ -601,6 +640,7 @@ fn local_name(remote: &str, remote_delimiter: Option<char>) -> String {
 }
 
 async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + RUN_DEADLINE;
     let password = job
         .password
         .clone()
@@ -634,9 +674,17 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
     let mut progress = job.progress.clone();
     let mut copied = job.copied;
     let mut done_folders = 0;
+    let overdue = || {
+        (tokio::time::Instant::now() >= deadline)
+            .then(|| "the migration ran too long; run it again to continue".to_string())
+    };
     for (remote, remote_delimiter, selectable) in folders {
         if !selectable {
             continue;
+        }
+        // Also here: folders that copy nothing never reach the message check.
+        if let Some(error) = overdue() {
+            return Err(error);
         }
         let target = local_name(&remote, remote_delimiter);
         let replies = client
@@ -683,6 +731,9 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
         }
         let mut highest = last;
         for uid in uids {
+            if let Some(error) = overdue() {
+                return Err(error);
+            }
             let replies = client
                 .command(&format!("UID FETCH {uid} (FLAGS INTERNALDATE BODY.PEEK[])"))
                 .await?;
@@ -931,12 +982,13 @@ async fn remove(
         .lock()
         .map(|mut jobs| {
             let before = jobs.len();
-            jobs.retain(|j| j.id != id || j.state == "running");
+            // A running job stops within a second (`MigrationState::deleted`).
+            jobs.retain(|j| j.id != id);
             before != jobs.len()
         })
         .unwrap_or(false);
     if !removed {
-        return reply(StatusCode::NOT_FOUND, "no such job, or it is running");
+        return reply(StatusCode::NOT_FOUND, "no such job");
     }
     state.save();
     crate::admin_audit::record_global(&headers, None, "migration.delete", &id, json!({})).await;
@@ -1098,6 +1150,62 @@ mod tests {
         client.max_replies = 10;
         let error = client.command("NOOP").await.unwrap_err();
         assert!(error.contains("too many replies"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn slow_or_noisy_refusals_are_bounded() {
+        // Refusal text is kept short and free of control characters.
+        let mut script = b"m1 NO a\tb".to_vec();
+        script.extend_from_slice(&[b'x'; 5000]);
+        script.extend_from_slice(b"\r\n");
+        let error = scripted_client(script).command("LIST").await.unwrap_err();
+        assert!(error.starts_with("LIST: NO abx"), "{error}");
+        assert_eq!(error.chars().count(), "LIST: ".len() + 200);
+
+        // Replies that never reach the tagged line end with the command's time.
+        let mut client = scripted_client(b"* OK\r\n".to_vec());
+        client.max_time = Duration::from_millis(50);
+        let error = client.command("LIST").await.unwrap_err();
+        assert_eq!(error, "remote server timed out");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_running_job_stops_it() {
+        let (_data, _mail, state) = migration_fixture();
+        // A server that accepts the connection and then says nothing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let job = |id: &str, port: u16| Job {
+            id: id.into(),
+            mailbox: "ann@example.com".into(),
+            host: "localhost".into(),
+            port,
+            security: Security::None,
+            username: "old".into(),
+            password: Some("secret".into()),
+            insecure: false,
+            state: "queued".into(),
+            copied: 0,
+            folders: 0,
+            error: None,
+            created_at: 0,
+            finished_at: None,
+            progress: BTreeMap::new(),
+        };
+        // The second job cannot connect, so it fails as soon as it gets its turn.
+        *state.jobs.lock().unwrap() = vec![job("stuck", port), job("next", 1)];
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let runner = tokio::spawn(state.clone().run_loop(stopped));
+        let (_held, _) = listener.accept().await.unwrap();
+        state.jobs.lock().unwrap().retain(|j| j.id != "stuck");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while state.jobs.lock().unwrap()[0].state != "failed" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the queue moved on to the next job");
+        runner.abort();
     }
 
     #[tokio::test]

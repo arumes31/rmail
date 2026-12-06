@@ -5969,22 +5969,25 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 context.results.remove(uid);
             }
             if let Some(sort) = context.sort.as_mut() {
+                let by_uid = context.uid;
                 let mut pairs = Vec::new();
-                let mut index = 0;
-                while index < sort.items.len() {
-                    let uid = sort.items[index].number;
-                    if gone.contains(&uid) {
-                        sort.items.remove(index);
-                        let number = if context.uid {
-                            uid
-                        } else {
-                            numbers.get(&uid).copied().unwrap_or(uid)
-                        };
-                        pairs.push((index + 1, number));
-                    } else {
-                        index += 1;
+                // Positions count the items kept so far, as if each removal
+                // had already shifted the rest (one pass, not one per item).
+                let mut kept = 0;
+                sort.items.retain(|item| {
+                    let uid = item.number;
+                    if !gone.contains(&uid) {
+                        kept += 1;
+                        return true;
                     }
-                }
+                    let number = if by_uid {
+                        uid
+                    } else {
+                        numbers.get(&uid).copied().unwrap_or(uid)
+                    };
+                    pairs.push((kept + 1, number));
+                    false
+                });
                 out.extend(sort_context_update(context, "REMOVEFROM", &pairs));
                 continue;
             }
@@ -6708,19 +6711,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     shown
                 }
             };
-            // BINARY content, decoded once for the check and the reply, and
-            // ANNOTATION data, rendered once.
+            // ANNOTATION data, rendered once for the check and the reply.
             let mut decoded = Vec::with_capacity(effective.len());
             let mut annotation_bytes = 0usize;
             for item in &effective {
                 decoded.push(match item {
-                    FetchItem::Binary { part, .. } => match binary_data(message, part) {
-                        Some(data) => Some(data),
-                        None => {
-                            out.push(tagged_no(&tag, "[UNKNOWN-CTE] Cannot decode this part"));
-                            return out;
-                        }
-                    },
                     FetchItem::Annotation { entries, attribs } => {
                         let values = annotations.get(&message.uid).map_or(&[][..], Vec::as_slice);
                         let data = render_annotation(entries, attribs, values);
@@ -6753,6 +6748,24 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 limited = true;
                 break;
             }
+            // BINARY items, rendered only now that the reply is known to fit
+            // (so the rendered total is bounded by the response limit), with
+            // one decoded part alive at a time.
+            for (slot, item) in decoded.iter_mut().zip(&effective) {
+                if let FetchItem::Binary {
+                    size,
+                    part,
+                    partial,
+                    ..
+                } = item
+                {
+                    let Some(data) = binary_data(message, part) else {
+                        out.push(tagged_no(&tag, "[UNKNOWN-CTE] Cannot decode this part"));
+                        return out;
+                    };
+                    *slot = Some(render_binary(*size, part, *partial, data));
+                }
+            }
             last_key = Some(key);
             if mark_seen {
                 let update = FlagUpdate {
@@ -6772,18 +6785,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 if item_index > 0 {
                     response.push(b' ');
                 }
-                match (item, decoded[item_index].take()) {
-                    (
-                        FetchItem::Binary {
-                            size,
-                            part,
-                            partial,
-                            ..
-                        },
-                        Some(data),
-                    ) => response.extend_from_slice(&render_binary(*size, part, *partial, data)),
-                    (FetchItem::Annotation { .. }, Some(data)) => response.extend_from_slice(&data),
-                    _ => response.extend_from_slice(&render_fetch_item(item, shown, &flags)),
+                match decoded[item_index].take() {
+                    Some(data) => response.extend_from_slice(&data),
+                    None => response.extend_from_slice(&render_fetch_item(item, shown, &flags)),
                 }
             }
             response.extend_from_slice(b")\r\n");
@@ -8621,12 +8625,33 @@ fn append_search_text(raw: &[u8], whole: bool, depth: usize, text: &mut String) 
     complete
 }
 
+/// A message's BODY and TEXT search texts (indexed by `whole`) and its
+/// stored bytes in lowercase, each made at most once however many keys of
+/// one SEARCH ask for it.
+#[derive(Default)]
+struct SearchText {
+    decoded: [std::cell::OnceCell<(String, bool)>; 2],
+    raw: std::cell::OnceCell<String>,
+}
+
 fn search_matches(
     key: &SearchKey,
     message: &Message,
     sequence: u32,
     count: u32,
     max_uid: u32,
+) -> bool {
+    let text = SearchText::default();
+    search_matches_in(key, message, sequence, count, max_uid, &text)
+}
+
+fn search_matches_in(
+    key: &SearchKey,
+    message: &Message,
+    sequence: u32,
+    count: u32,
+    max_uid: u32,
+    cache: &SearchText,
 ) -> bool {
     match key {
         SearchKey::All => true,
@@ -8649,12 +8674,14 @@ fn search_matches(
         }
         SearchKey::Body { needle, whole } => {
             let needle = String::from_utf8_lossy(needle).to_lowercase();
-            let (text, complete) = decoded_search_text(&message.raw, *whole);
+            let (text, complete) = cache.decoded[usize::from(*whole)]
+                .get_or_init(|| decoded_search_text(&message.raw, *whole));
             // Parts left undecoded are still searched as they are stored.
             text.contains(&needle)
-                || (!complete
-                    && String::from_utf8_lossy(&message.raw)
-                        .to_lowercase()
+                || (!*complete
+                    && cache
+                        .raw
+                        .get_or_init(|| String::from_utf8_lossy(&message.raw).to_lowercase())
                         .contains(&needle))
         }
         SearchKey::Date {
@@ -8683,14 +8710,16 @@ fn search_matches(
         // Resolved to UIDs before the search; unresolved, nothing matches.
         SearchKey::Nothing | SearchKey::Annotation { .. } => false,
         SearchKey::Modseq(at_least) => message.modseq >= *at_least,
-        SearchKey::Not(inner) => !search_matches(inner, message, sequence, count, max_uid),
+        SearchKey::Not(inner) => {
+            !search_matches_in(inner, message, sequence, count, max_uid, cache)
+        }
         SearchKey::Or(left, right) => {
-            search_matches(left, message, sequence, count, max_uid)
-                || search_matches(right, message, sequence, count, max_uid)
+            search_matches_in(left, message, sequence, count, max_uid, cache)
+                || search_matches_in(right, message, sequence, count, max_uid, cache)
         }
         SearchKey::And(keys) => keys
             .iter()
-            .all(|key| search_matches(key, message, sequence, count, max_uid)),
+            .all(|key| search_matches_in(key, message, sequence, count, max_uid, cache)),
     }
 }
 
@@ -10142,6 +10171,15 @@ mod tests {
         assert!(search("grüße", true));
         assert!(search("report", true));
         assert!(!search("absent", true));
+        // Several BODY keys share one decoded text.
+        let body = |needle: &str| SearchKey::Body {
+            needle: needle.as_bytes().to_vec(),
+            whole: false,
+        };
+        let key = SearchKey::And(vec![SearchKey::Not(Box::new(body("absent"))), body("port")]);
+        let cache = SearchText::default();
+        assert!(search_matches_in(&key, &message, 1, 1, 1, &cache));
+        assert!(cache.decoded[0].get().is_some() && cache.decoded[1].get().is_none());
 
         // An attached message's headers and (encoded) text are body text too.
         let attached = b"Content-Type: multipart/mixed; boundary=o\r\n\r\n\

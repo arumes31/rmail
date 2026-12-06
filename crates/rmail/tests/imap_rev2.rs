@@ -242,6 +242,15 @@ fn binary_fetch_decodes_parts_and_accepts_literal8() {
     // BINARY (not PEEK) marks the message read.
     let seen = reply(&mut session, "f5 FETCH 1 (BINARY[1] FLAGS)\r\n");
     assert!(seen.contains("\\Seen"), "{seen}");
+    // Several items on one part are each answered, in the order asked.
+    let many = reply(
+        &mut session,
+        "f6 FETCH 1 (BINARY.SIZE[1] BINARY.PEEK[1]<0.3> BINARY.PEEK[1])\r\n",
+    );
+    assert!(
+        many.contains("BINARY.SIZE[1] 5 BINARY[1]<0> {3}\r\ncaf BINARY[1] {5}\r\ncaf\u{e9})"),
+        "{many}"
+    );
     // A NUL in a header has no carrier, even in a literal8.
     let appended = text(session.receive(b"p1 APPEND INBOX ~{14}\r\nSubject: \x00\r\n\r\n\r\n"));
     assert!(appended.contains("p1 NO [UNKNOWN-CTE]"), "{appended}");
@@ -934,6 +943,15 @@ fn esort_answers_in_sort_order_and_context_sort_reports_positions() {
     assert!(removed < noop.find("* 1 EXPUNGE").expect(&noop), "{noop}");
     assert!(
         noop.contains("* ESEARCH (TAG \"u2\") UID REMOVEFROM (1 1)\r\n"),
+        "{noop}"
+    );
+    // Two results leave at once (charlie, then alpha): each position counts
+    // the removals before it.
+    reply(&mut b, "f3 STORE 1:2 +FLAGS.SILENT (\\Deleted)\r\n");
+    assert!(reply(&mut b, "e2 EXPUNGE\r\n").contains("e2 OK"));
+    let noop = reply(&mut a, "n3 NOOP\r\n");
+    assert!(
+        noop.contains("* ESEARCH (TAG \"u2\") UID REMOVEFROM (1 3 2 2)\r\n"),
         "{noop}"
     );
 }
