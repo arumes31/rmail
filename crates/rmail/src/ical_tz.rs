@@ -132,7 +132,7 @@ pub fn instant(value: &str, tzid: Option<&str>) -> Option<Timestamp> {
     if let Some(utc) = value.strip_suffix('Z') {
         return DateTime::strptime(LOCAL, utc)
             .ok()?
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .ok()
             .map(|z| z.timestamp());
     }
@@ -144,7 +144,7 @@ pub fn instant(value: &str, tzid: Option<&str>) -> Option<Timestamp> {
         Some(name) => zone(name)?,
         None => TimeZone::UTC,
     };
-    civil.to_zoned(tz).ok().map(|z| z.timestamp())
+    civil.to_zoned_datetime(tz).ok().map(|z| z.timestamp())
 }
 
 /// `20261102T090000Z`.
@@ -158,18 +158,21 @@ pub fn local_value(at: Timestamp, tzid: Option<&str>) -> Option<String> {
         Some(name) => zone(name)?,
         None => TimeZone::UTC,
     };
-    Some(at.to_zoned(tz).strftime(LOCAL).to_string())
+    Some(at.to_zoned_datetime(tz).strftime(LOCAL).to_string())
 }
 
 /// A local DATE-TIME (`20261102T090000`) in `tz` as an instant.
 pub fn instant_in(value: &str, tz: &TimeZone) -> Option<Timestamp> {
     let civil = DateTime::strptime(LOCAL, value.trim()).ok()?;
-    civil.to_zoned(tz.clone()).ok().map(|z| z.timestamp())
+    civil
+        .to_zoned_datetime(tz.clone())
+        .ok()
+        .map(|z| z.timestamp())
 }
 
 /// `at` as a local DATE-TIME (`20261102T090000`) in `tz`.
 pub fn local_in(at: Timestamp, tz: &TimeZone) -> String {
-    at.to_zoned(tz.clone()).strftime(LOCAL).to_string()
+    at.to_zoned_datetime(tz.clone()).strftime(LOCAL).to_string()
 }
 
 /// A local value `20261102T090000` moved by `seconds`.
@@ -571,11 +574,11 @@ mod tests {
         let text = format!("BEGIN:VCALENDAR\r\n{block}END:VCALENDAR\r\n");
         let tz = file_zone(&text, "Custom Zone").unwrap();
         let summer = DateTime::constant(2026, 7, 2, 9, 0, 0, 0)
-            .to_zoned(tz.clone())
+            .to_zoned_datetime(tz.clone())
             .unwrap();
         assert_eq!(utc_value(summer.timestamp()), "20260702T070000Z");
         let winter = DateTime::constant(2026, 11, 2, 9, 0, 0, 0)
-            .to_zoned(tz)
+            .to_zoned_datetime(tz)
             .unwrap();
         assert_eq!(utc_value(winter.timestamp()), "20261102T080000Z");
         let tokyo = vtimezone("Asia/Tokyo", at)

@@ -118,7 +118,7 @@ fn scan_file(
         .filter_map(|e| parse_ics(&e.get("RECURRENCE-ID")?.2).map(|(m, _)| m))
         .collect();
     let day = |at: Timestamp, days: i64| {
-        let date = at.to_zoned(jiff::tz::TimeZone::UTC).date();
+        let date = at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
         time::Date::from_calendar_date(
             i32::from(date.year()),
             time::Month::try_from(u8::try_from(date.month()).ok()?).ok()?,
