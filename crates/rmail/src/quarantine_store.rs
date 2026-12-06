@@ -48,6 +48,8 @@ const MAX_LIST: usize = if cfg!(test) { 20 } else { 10_000 };
 pub enum QuarantineError {
     NotFound,
     Invalid,
+    /// Not this caller's to release (a policy or phishing hold).
+    Forbidden,
     Unavailable,
     /// Released (queued for delivery), but the held copy could not be
     /// updated; it may show up again until it expires.
@@ -662,6 +664,7 @@ fn error_response(error: QuarantineError) -> Response {
     let (status, message) = match error {
         QuarantineError::NotFound => (StatusCode::NOT_FOUND, "no such held message"),
         QuarantineError::Invalid => (StatusCode::BAD_REQUEST, "invalid request"),
+        QuarantineError::Forbidden => (StatusCode::FORBIDDEN, "not allowed"),
         QuarantineError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "quarantine unavailable"),
         QuarantineError::Published => (
             StatusCode::INTERNAL_SERVER_ERROR,

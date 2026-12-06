@@ -1,5 +1,5 @@
 // Rmail web client: folders. An ES module; web.js loads every module, then starts them.
-import { COLLAPSED_KEY, FOLDER_ICONS, api, el, i18n, icon, localSetting, node, state, t, toast } from "/assets/web-core.js";
+import { COLLAPSED_KEY, FOLDER_ICONS, api, el, i18n, icon, node, state, t, toast, userSetting } from "/assets/web-core.js";
 import { openFolder } from "/assets/web-list.js";
 import { folderMenu } from "/assets/web-folderadmin.js";
 // ---- folders -------------------------------------------------------------
@@ -60,7 +60,7 @@ export function folderIcon(name) {
 // Collapsed parent folders, remembered per browser.
 function collapsedFolders() {
   try {
-    return new Set(JSON.parse(localSetting(COLLAPSED_KEY) || "[]"));
+    return new Set(JSON.parse(userSetting(COLLAPSED_KEY) || "[]"));
   } catch (_) {
     return new Set();
   }
@@ -83,7 +83,7 @@ export function renderFolders() {
   const toggleFolder = (name) => {
     if (collapsed.has(name)) collapsed.delete(name);
     else collapsed.add(name);
-    localSetting(COLLAPSED_KEY, JSON.stringify([...collapsed]));
+    userSetting(COLLAPSED_KEY, JSON.stringify([...collapsed]));
     renderFolders();
     nav.querySelector(`.web-nav__item[data-folder="${CSS.escape(name)}"]:not([data-favorite])`)?.focus();
   };

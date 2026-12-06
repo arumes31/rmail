@@ -647,10 +647,54 @@ mod tests {
         );
         assert_eq!(
             strip_navigation_tags(
-                "<META HTTP-EQUIV=\"refresh\" content=\"0;url=https://t.example\"><BASE href=\"https://x\"><meta charset=utf-8><p>hi</p>"
+                "<META HTTP-EQUIV=\"refresh\" content=\"0;url=https://t.example\"><BASE href=\"https://x\"><meta charset=utf-8><link rel=dns-prefetch href=//t.example><p>hi</p>"
             ),
-            "<meta charset=utf-8><p>hi</p>"
+            "<p>hi</p>"
         );
+        // A `>` inside a quoted value ends no tag, and a stray `<` before a
+        // tag hides nothing: each such tag goes whole, the text stays.
+        for (html, kept) in [
+            (
+                "<meta content=\"0;url=https://t.example/?x=>\" http-equiv=\"refresh\"><p>hi</p>",
+                "<p>hi</p>",
+            ),
+            ("<meta name=\"x\" content='a > b'><p>hi</p>", "<p>hi</p>"),
+            (
+                "<<link rel=preconnect href=https://t.example><p>hi</p>",
+                "<<p>hi</p>",
+            ),
+            ("a < b <meta http-equiv=refresh content=0>c", "a < b c"),
+            ("<p>cut <meta content=\"x>", "<p>cut "),
+        ] {
+            assert_eq!(strip_navigation_tags(html), kept, "{html}");
+        }
+    }
+
+    #[test]
+    fn images_load_unasked_only_for_a_trusted_sender_this_server_proved() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("example.test")).unwrap();
+        let hosted = |domain: &str| hosted_domain(dir.path(), domain);
+        let id = Some("mx.example.test");
+        let mail = |head: &str| format!("{head}Subject: s\r\n\r\nhi\r\n").into_bytes();
+        let passed =
+            mail("Authentication-Results: mx.example.test; dmarc=pass\r\nFrom: a@shop.example\r\n");
+        let failed =
+            mail("Authentication-Results: mx.example.test; dmarc=fail\r\nFrom: a@shop.example\r\n");
+        let foreign =
+            mail("Authentication-Results: evil.example; dmarc=pass\r\nFrom: a@shop.example\r\n");
+        let submitted = mail("From: colleague@example.test\r\n");
+        // A hosted From over the MX carries our results: a claim only.
+        let claimed = mail(
+            "Authentication-Results: mx.example.test; dmarc=none\r\nFrom: ceo@example.test\r\n",
+        );
+        assert!(auto_images(true, &passed, id, hosted));
+        assert!(auto_images(true, &submitted, id, hosted));
+        assert!(!auto_images(false, &passed, id, hosted));
+        assert!(!auto_images(true, &failed, id, hosted));
+        assert!(!auto_images(true, &foreign, id, hosted));
+        assert!(!auto_images(true, &claimed, id, hosted));
+        assert!(!auto_images(true, &passed, None, hosted));
     }
 
     #[test]
@@ -662,7 +706,7 @@ mod tests {
         assert!(!has_remote_images(
             r#"<img src="data:image/png;base64,AA=="><a href="https://x.example">"#
         ));
-        let link = view_link("ann@example.com", "INBOX.IT", 7).unwrap();
+        let link = view_link("5e55", "ann@example.com", "INBOX.IT", 7).unwrap();
         let query: std::collections::HashMap<String, String> =
             url::form_urlencoded::parse(link.split_once('?').unwrap().1.as_bytes())
                 .into_owned()
@@ -672,10 +716,14 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&query["s"][i..i + 2], 16).unwrap())
             .collect();
-        let signed = |folder: &str, uid| view_signed("ann@example.com", folder, uid, expires);
-        assert!(ring::hmac::verify(view_key(), signed("INBOX.IT", 7).as_bytes(), &tag).is_ok());
-        assert!(ring::hmac::verify(view_key(), signed("INBOX.IT", 8).as_bytes(), &tag).is_err());
-        assert!(ring::hmac::verify(view_key(), signed("INBOX", 7).as_bytes(), &tag).is_err());
+        let signed = |session: &str, folder: &str, uid| {
+            view_signed(session, "ann@example.com", folder, uid, expires)
+        };
+        let verifies = |text: String| ring::hmac::verify(view_key(), text.as_bytes(), &tag).is_ok();
+        assert!(verifies(signed("5e55", "INBOX.IT", 7)));
+        assert!(!verifies(signed("5e55", "INBOX.IT", 8)));
+        assert!(!verifies(signed("5e55", "INBOX", 7)));
+        assert!(!verifies(signed("0ther", "INBOX.IT", 7)));
     }
 
     #[test]
@@ -730,6 +778,11 @@ mod tests {
     use tower::ServiceExt;
 
     fn setup() -> (tempfile::TempDir, Router, String, PathBuf) {
+        let (dir, state, token, maildir_path) = setup_state();
+        (dir, state.router(), token, maildir_path)
+    }
+
+    fn setup_state() -> (tempfile::TempDir, Arc<WebmailState>, String, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let mail_root = dir.path().join("mail");
         let maildir_path = mail_root.join("example.test").join("alice").join("Maildir");
@@ -779,7 +832,7 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         state.enable_scheduled(
             crate::queue_spool::QueueSpool::open(dir.path().join("queue")).unwrap(),
         );
-        (dir, state.router(), token, maildir_path)
+        (dir, state, token, maildir_path)
     }
 
     async fn call(
@@ -1456,6 +1509,20 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
 
         let bad: SendRequest = serde_json::from_str(r#"{"to":["not an address"]}"#).unwrap();
         assert!(compose("alice@example.test", &bad, 0).is_err());
+
+        // A long list is folded, not cut: every recipient shows in the header.
+        let many: Vec<String> = (0..40)
+            .map(|i| format!("recipient-number-{i}@example.org"))
+            .collect();
+        let long: SendRequest =
+            serde_json::from_value(json!({ "to": many, "cc": many, "text": "x" })).unwrap();
+        let (message, _) = compose("alice@example.test", &long, 0).unwrap();
+        let fields = crate::mime::header_fields(crate::mime::split(&message).0);
+        for name in ["to", "cc"] {
+            let value = crate::mime::header(&fields, name).unwrap();
+            assert!(many.iter().all(|a| value.contains(a.as_str())), "{name}");
+        }
+        assert!(message.split(|b| *b == b'\n').all(|line| line.len() < 998));
     }
 
     #[test]
@@ -2002,6 +2069,52 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_link_ends_with_its_session_and_the_sender_is_the_raw_from() {
+        let (_dir, state, token, maildir_path) = setup_state();
+        let router = state.clone().router();
+        // An encoded display name that decodes to an address is no address.
+        Maildir::open(&maildir_path)
+            .unwrap()
+            .deliver(
+                b"From: =?UTF-8?Q?News_=3Cnews=40shop.example=3E?= <attacker@evil.example>\r\n\
+Subject: Spoof\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n",
+                MaildirLimits::default(),
+            )
+            .unwrap();
+        let (_, body, _) = call(
+            &router,
+            "GET",
+            "/api/v1/user/mail/messages?folder=INBOX",
+            Some(&token),
+            None,
+        )
+        .await;
+        let uid = json_of(&body)["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["subject"] == "Spoof")
+            .unwrap()["uid"]
+            .as_u64()
+            .unwrap();
+        let uri = format!("/api/v1/user/mail/message?folder=INBOX&uid={uid}");
+        let (_, body, _) = call(&router, "GET", &uri, Some(&token), None).await;
+        let message = json_of(&body);
+        assert_eq!(message["from_address"], "attacker@evil.example");
+        let link = message["html_view"].as_str().unwrap().to_owned();
+        assert_eq!(
+            call(&router, "GET", &link, None, None).await.0,
+            StatusCode::OK
+        );
+        // Signed out: the same, validly signed link opens nothing.
+        state.users.end_session_for_test(&token);
+        assert_eq!(
+            call(&router, "GET", &link, None, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn html_mail_opens_in_the_signed_view_with_remote_content_blocked() {
         let (_dir, router, token, maildir_path) = setup();
         Maildir::open(&maildir_path)
@@ -2075,6 +2188,7 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
             call(&router, "GET", &tampered, None, None).await.0,
             StatusCode::FORBIDDEN
         );
+        assert_eq!(headers["x-dns-prefetch-control"], "off");
     }
 
     #[tokio::test(flavor = "multi_thread")]

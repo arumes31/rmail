@@ -312,11 +312,17 @@ pub(crate) fn compose(
         .map_or("localhost", |(_, d)| d.trim_end_matches('>'));
     let mut head = String::new();
     head.push_str(&format!("From: {from}\r\n"));
-    if !request.to.is_empty() {
-        head.push_str(&format!("To: {}\r\n", clean_header(&request.to.join(", "))));
-    }
-    if !request.cc.is_empty() {
-        head.push_str(&format!("Cc: {}\r\n", clean_header(&request.cc.join(", "))));
+    // One address per folded line: a long list is never cut short, so every
+    // envelope recipient of To and Cc also shows in the header.
+    for (name, list) in [("To", &request.to), ("Cc", &request.cc)] {
+        let list: Vec<String> = list
+            .iter()
+            .map(|a| clean_header(a.trim()))
+            .filter(|a| !a.is_empty())
+            .collect();
+        if !list.is_empty() {
+            head.push_str(&format!("{name}: {}\r\n", list.join(",\r\n ")));
+        }
     }
     head.push_str(&format!("Subject: {}\r\n", encode_header(&request.subject)));
     head.push_str(&format!(

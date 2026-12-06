@@ -87,7 +87,9 @@ pub(super) async fn message(
     };
     // Reading a shared mailbox leaves its owner's unread mail unread.
     let delegated = own != address;
+    let session = state.users.session_id(&headers).map(|(id, _)| id);
     let authserv = state.authserv.clone();
+    let mail_root = state.mail_root.clone();
     blocking(move || {
         let message = load(&mailbox, &query.folder, query.uid)?;
         let (head, _) = crate::mime::split(&message.raw);
@@ -118,7 +120,8 @@ pub(super) async fn message(
         };
         let html_view = html
             .as_ref()
-            .and_then(|_| view_link(&address, &query.folder, message.uid));
+            .zip(session.as_deref())
+            .and_then(|(_, session)| view_link(session, &address, &query.folder, message.uid));
         let remote_images = html.as_deref().is_some_and(has_remote_images);
         let attachments: Vec<Value> = parts
             .iter()
@@ -143,6 +146,18 @@ pub(super) async fn message(
                 },
             );
         }
+        // The sender as written, parsed before RFC 2047 decoding (an encoded
+        // display name must not pass for the address) and one mailbox only.
+        let from = crate::dkim::from_address(&message.raw);
+        let trusted = from
+            .as_deref()
+            .is_some_and(|from| is_trusted(&trusted_senders, from));
+        let auto_images = auto_images(trusted, &message.raw, authserv.as_deref(), |domain| {
+            hosted_domain(&mail_root, domain)
+        });
+        // Shown, and offered to trust or block: the parsed sender, else the
+        // address of the undecoded header.
+        let from_address = from.or_else(|| crate::mime::header(&fields, "from").map(sender_address));
         Ok(Json(json!({
             "uid": message.uid,
             "folder": query.folder,
@@ -164,8 +179,9 @@ pub(super) async fn message(
             "html": html,
             "html_view": html_view,
             "remote_images": remote_images,
-            "from_address": sender_address(&field("from")),
-            "trusted": is_trusted(&trusted_senders, &sender_address(&field("from"))),
+            "from_address": from_address,
+            "trusted": trusted,
+            "auto_images": auto_images,
             "inline_images": inline_images,
             "attachments": attachments,
             "security": security_of(&message.raw),
@@ -181,6 +197,29 @@ pub(super) async fn message(
     .await
 }
 
+/// Remote images load unasked only for a trusted sender whose From this
+/// server proved, by the rule calendar replies use
+/// ([`crate::itip::proven_from`]): DMARC passed under our own id, or a hosted
+/// From that came through submission. Without an authserv-id nothing is.
+pub(super) fn auto_images(
+    trusted: bool,
+    raw: &[u8],
+    authserv: Option<&str>,
+    hosted: impl Fn(&str) -> bool,
+) -> bool {
+    trusted && crate::itip::proven_from(raw, authserv, hosted).is_some()
+}
+
+// shortcut: "hosted here" means a domain directory under the mail root, as
+// delivery decides it (`MaildirSink::hosted`); share one helper if homes move.
+pub(super) fn hosted_domain(mail_root: &std::path::Path, domain: &str) -> bool {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    !domain.is_empty()
+        && !domain.starts_with('.')
+        && !domain.contains(['/', '\\'])
+        && mail_root.join(&domain).is_dir()
+}
+
 /// How long a formatted-view link works after the message was opened.
 pub(super) const VIEW_LINK_SECS: u64 = 600;
 
@@ -193,23 +232,31 @@ pub(super) fn view_key() -> &'static ring::hmac::Key {
     &KEY
 }
 
-pub(super) fn view_signed(address: &str, folder: &str, uid: u32, expires: u64) -> String {
-    format!("{address}\n{folder}\n{uid}\n{expires}")
+pub(super) fn view_signed(
+    session: &str,
+    address: &str,
+    folder: &str,
+    uid: u32,
+    expires: u64,
+) -> String {
+    format!("{session}\n{address}\n{folder}\n{uid}\n{expires}")
 }
 
 /// A link that shows one message's HTML in the reading pane's frame. The
 /// sandboxed frame cannot send the session token, so the link carries an
-/// HMAC (per-process key) over who, which message and until when.
-pub(super) fn view_link(address: &str, folder: &str, uid: u32) -> Option<String> {
+/// HMAC (per-process key) over the session's id, who, which message and
+/// until when; it stops working when that session ends.
+pub(super) fn view_link(session: &str, address: &str, folder: &str, uid: u32) -> Option<String> {
     let expires = crate::util::unix_now().checked_add(VIEW_LINK_SECS)?;
     let tag = ring::hmac::sign(
         view_key(),
-        view_signed(address, folder, uid, expires).as_bytes(),
+        view_signed(session, address, folder, uid, expires).as_bytes(),
     );
     let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     Some(format!(
         "/api/v1/user/mail/view?{}",
         url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("k", session)
             .append_pair("a", address)
             .append_pair("f", folder)
             .append_pair("u", &uid.to_string())
@@ -238,6 +285,7 @@ pub(super) fn has_remote_images(html: &str) -> bool {
 
 #[derive(Deserialize)]
 pub(super) struct ViewQuery {
+    pub(super) k: String,
     pub(super) a: String,
     pub(super) f: String,
     pub(super) u: u32,
@@ -267,11 +315,13 @@ pub(super) async fn view(
         && signature.is_some_and(|signature| {
             ring::hmac::verify(
                 view_key(),
-                view_signed(&query.a, &query.f, query.u, query.e).as_bytes(),
+                view_signed(&query.k, &query.a, &query.f, query.u, query.e).as_bytes(),
                 &signature,
             )
             .is_ok()
-        });
+        })
+        // Signed out (or expired) since: a copied link opens nothing.
+        && state.users.session_alive(&query.k);
     if !valid {
         return reply(
             StatusCode::FORBIDDEN,
@@ -323,6 +373,12 @@ pub(super) async fn view(
         headers.insert(
             header::X_FRAME_OPTIONS,
             HeaderValue::from_static("SAMEORIGIN"),
+        );
+        // No DNS lookups for hosts the mail names: they would tell its
+        // sender it was opened.
+        headers.insert(
+            header::X_DNS_PREFETCH_CONTROL,
+            HeaderValue::from_static("off"),
         );
         if let Ok(policy) = HeaderValue::from_str(&policy) {
             headers.insert(header::CONTENT_SECURITY_POLICY, policy);

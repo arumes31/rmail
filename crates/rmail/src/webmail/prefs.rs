@@ -155,8 +155,10 @@ pub(super) fn sender_address(from: &str) -> String {
     inner.trim().to_ascii_lowercase()
 }
 
-/// `<meta http-equiv=...>` (refresh would navigate the frame to a remote
-/// page, a tracker past the image block) and `<base>` removed from mail HTML.
+/// `<meta>` (a refresh would navigate the frame to a remote page, a tracker
+/// past the image block), `<link>` (prefetch hints reach remote hosts too)
+/// and `<base>` removed from mail HTML. Every such tag goes, whatever its
+/// attributes: none is needed to show mail, and no attribute is parsed.
 pub(super) fn strip_navigation_tags(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len());
@@ -164,22 +166,74 @@ pub(super) fn strip_navigation_tags(html: &str) -> String {
     let mut at = 0;
     while let Some(found) = lower[at..].find('<').map(|i| at + i) {
         let tag = &lower[found + 1..];
-        let named = |name: &str| {
+        let name = ["base", "meta", "link"].into_iter().find(|name| {
             tag.starts_with(name)
                 && tag[name.len()..]
                     .starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
-        };
-        let Some(end) = lower[found..].find('>').map(|i| found + i + 1) else {
-            break;
-        };
-        if named("base") || (named("meta") && lower[found..end].contains("http-equiv")) {
+        });
+        // Any other `<` (a stray one too) hides nothing: the next may be a tag.
+        at = found + 1;
+        if let Some(name) = name {
+            // To the first `>` outside quotes; a tag cut off runs to the end.
+            let end = scan_attributes(html, &lower, found + 1 + name.len(), |_, _| {})
+                .unwrap_or(html.len());
             out.push_str(&html[rest..found]);
             rest = end;
+            at = end;
         }
-        at = end;
     }
     out.push_str(&html[rest..]);
     out
+}
+
+/// The attributes of a tag from `i` (just after its name) to its closing
+/// `>`, honouring quotes: each `(name, value)` (name lower case) goes to
+/// `each`. Returns the index after the `>`, or `None` when the tag is cut off.
+fn scan_attributes<'a>(
+    html: &'a str,
+    lower: &'a str,
+    mut i: usize,
+    mut each: impl FnMut(&'a str, &'a str),
+) -> Option<usize> {
+    let bytes = html.as_bytes();
+    while i < html.len() {
+        match bytes[i] {
+            b'>' => return Some(i + 1),
+            b if b.is_ascii_whitespace() || b == b'/' => i += 1,
+            _ => {
+                let start = i;
+                while i < html.len() && !b" \t\r\n\x0c=>/".contains(&bytes[i]) {
+                    i += 1;
+                }
+                let attribute = &lower[start..i];
+                while i < html.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let mut value = "";
+                if i < html.len() && bytes[i] == b'=' {
+                    i += 1;
+                    while i < html.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < html.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                        let quote = bytes[i] as char;
+                        let end = html[i + 1..].find(quote).map_or(html.len(), |e| i + 1 + e);
+                        value = &html[i + 1..end];
+                        i = (end + 1).min(html.len());
+                    } else {
+                        let start = i;
+                        while i < html.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>'
+                        {
+                            i += 1;
+                        }
+                        value = &html[start..i];
+                    }
+                }
+                each(attribute, value);
+            }
+        }
+    }
+    None
 }
 
 /// Tags the compose editor may send; everything else is dropped (its text
@@ -321,60 +375,18 @@ pub(super) fn sanitize_html(html: &str) -> String {
         let name = &lower[name_start..name_start + name_len];
         let tag = HTML_TAGS.iter().copied().find(|t| *t == name);
         // Attributes up to the closing `>`, honouring quotes.
-        let mut i = name_start + name_len;
         let mut attributes = String::new();
-        let mut ended = false;
-        while i < html.len() {
-            match bytes[i] {
-                b'>' => {
-                    ended = true;
-                    i += 1;
-                    break;
-                }
-                b if b.is_ascii_whitespace() || b == b'/' => i += 1,
-                _ => {
-                    let start = i;
-                    while i < html.len() && !b" \t\r\n\x0c=>/".contains(&bytes[i]) {
-                        i += 1;
-                    }
-                    let attribute = &lower[start..i];
-                    while i < html.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    let mut value = "";
-                    if i < html.len() && bytes[i] == b'=' {
-                        i += 1;
-                        while i < html.len() && bytes[i].is_ascii_whitespace() {
-                            i += 1;
-                        }
-                        if i < html.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                            let quote = bytes[i] as char;
-                            let end = html[i + 1..].find(quote).map_or(html.len(), |e| i + 1 + e);
-                            value = &html[i + 1..end];
-                            i = (end + 1).min(html.len());
-                        } else {
-                            let start = i;
-                            while i < html.len()
-                                && !bytes[i].is_ascii_whitespace()
-                                && bytes[i] != b'>'
-                            {
-                                i += 1;
-                            }
-                            value = &html[start..i];
-                        }
-                    }
-                    if let Some(tag) = tag
-                        && let Some(kept) = html_attribute(tag, attribute, value)
-                    {
-                        attributes.push_str(&kept);
-                    }
-                }
+        let ended = scan_attributes(html, &lower, name_start + name_len, |attribute, value| {
+            if let Some(tag) = tag
+                && let Some(kept) = html_attribute(tag, attribute, value)
+            {
+                attributes.push_str(&kept);
             }
-        }
-        if !ended {
+        });
+        let Some(after) = ended else {
             break; // a tag cut off at the end: drop it
-        }
-        at = i;
+        };
+        at = after;
         if !closing && HTML_DROP.contains(&name) {
             let end_tag = format!("</{name}");
             at = lower[at..]

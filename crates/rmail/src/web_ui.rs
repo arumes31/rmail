@@ -377,6 +377,11 @@ fn finish(mut response: Response, cache: &'static str, document: bool) -> Respon
             HeaderName::from_static("content-security-policy"),
             HeaderValue::from_static(CONTENT_SECURITY_POLICY),
         );
+        // A tab opened from a link in a mail gets no handle on this page.
+        headers.insert(
+            HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin"),
+        );
     }
     response
 }
@@ -502,5 +507,9 @@ mod tests {
         // Audio and video previews play from blob: URLs only.
         assert!(policy.contains("media-src blob:;"));
         assert_eq!(response.headers()["x-frame-options"], "DENY");
+        assert_eq!(
+            response.headers()["cross-origin-opener-policy"],
+            "same-origin"
+        );
     }
 }
