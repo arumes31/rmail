@@ -40,10 +40,11 @@ const MAX_COMMAND_BYTES: usize = MAX_MESSAGE + 16 * 1024 * 1024;
 /// Untagged replies one command may collect.
 const MAX_REPLIES: usize = 100_000;
 /// One command with all its replies: a server sending a line just inside
-/// `IO_TIMEOUT` again and again must not hold the queue.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// One run, checked between messages; "run again" continues after the last
-/// copied one.
+/// `IO_TIMEOUT` again and again must not hold the queue. Long enough for a
+/// `MAX_MESSAGE` fetch from a slow server (about 9 KiB/s).
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
+/// One run, checked between folders and messages; "run again" continues
+/// after the last copied one.
 const RUN_DEADLINE: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -674,9 +675,17 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
     let mut progress = job.progress.clone();
     let mut copied = job.copied;
     let mut done_folders = 0;
+    let overdue = || {
+        (tokio::time::Instant::now() >= deadline)
+            .then(|| "the migration ran too long; run it again to continue".to_string())
+    };
     for (remote, remote_delimiter, selectable) in folders {
         if !selectable {
             continue;
+        }
+        // Also here: folders that copy nothing never reach the message check.
+        if let Some(error) = overdue() {
+            return Err(error);
         }
         let target = local_name(&remote, remote_delimiter);
         let replies = client
@@ -723,8 +732,8 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
         }
         let mut highest = last;
         for uid in uids {
-            if tokio::time::Instant::now() >= deadline {
-                return Err("the migration ran too long; run it again to continue".into());
+            if let Some(error) = overdue() {
+                return Err(error);
             }
             let replies = client
                 .command(&format!("UID FETCH {uid} (FLAGS INTERNALDATE BODY.PEEK[])"))

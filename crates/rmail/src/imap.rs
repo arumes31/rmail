@@ -6749,8 +6749,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 break;
             }
             // BINARY items, rendered only now that the reply is known to fit
-            // and one at a time: many items on one large message must not
-            // each hold a decoded copy of it.
+            // (so the rendered total is bounded by the response limit), with
+            // one decoded part alive at a time.
             for (slot, item) in decoded.iter_mut().zip(&effective) {
                 if let FetchItem::Binary {
                     size,
