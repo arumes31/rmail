@@ -425,6 +425,13 @@ fn migrations() -> Migrator {
             false,
         ),
         Migration::new(
+            60,
+            "admin alert actions".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0060_admin_alert_actions.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
             61,
             "reserved dkim local parts".into(),
             MigrationType::Simple,
@@ -488,6 +495,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=59).chain([61]).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=61).collect::<Vec<_>>());
     }
 }

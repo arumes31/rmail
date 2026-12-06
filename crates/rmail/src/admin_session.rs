@@ -330,6 +330,8 @@ impl SessionStore {
         if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
             return Err(SessionError::InvalidPassword);
         }
+        // An empty code field is no code: ask for one, count nothing.
+        let code = code.map(str::trim).filter(|code| !code.is_empty());
         // Failures count per client and username (a stranger cannot lock the
         // real admin out), per client (guessing across usernames burns
         // hashing CPU) and per username at a higher cap (guessing spread over
@@ -341,6 +343,7 @@ impl SessionStore {
             .await
             .map_err(throttle_error)?;
         let release = || self.failures.release_login(&keys);
+        let totp_key = format!("totp:{username}");
         match verify_admin(lookup, &username, password).await {
             Ok(Some(identity)) => {
                 let totp = lookup.totp(&username).await;
@@ -362,24 +365,38 @@ impl SessionStore {
                     Ok(None) => false,
                     Ok(Some(secret)) => {
                         let now = now_ms / 1000;
-                        let step = match code {
-                            // The password was right: asking for the code is
-                            // not a failed attempt.
-                            None => {
-                                release();
-                                return Err(SessionError::CodeRequired);
-                            }
-                            Some(code) => crate::totp::verify_step(&secret, code, now),
+                        // The password was right: asking for the code is
+                        // not a failed attempt.
+                        let Some(code) = code else {
+                            release();
+                            return Err(SessionError::CodeRequired);
                         };
-                        let Some(step) = step else {
-                            return Err(SessionError::InvalidCredentials);
-                        };
+                        // Code guesses count per account from any client
+                        // and instance: only someone with the password gets
+                        // here, so a stranger cannot lock it.
+                        let totp_recorded =
+                            match self.failures.reserve_shared(&totp_key, now_ms).await {
+                                Ok(recorded) => recorded,
+                                Err(error) => {
+                                    release();
+                                    return Err(throttle_error(error));
+                                }
+                            };
+                        let step = crate::totp::verify_step(&secret, code, now);
                         // Each time step signs in at most once: a code seen
                         // on the wire cannot be replayed.
-                        match lookup.totp_accept(&username, step).await {
-                            Ok(true) => {}
-                            Ok(false) => return Err(SessionError::InvalidCredentials),
+                        let accepted = match step {
+                            Some(step) => lookup.totp_accept(&username, step).await,
+                            None => Ok(false),
+                        };
+                        match accepted {
+                            Ok(true) => self.failures.clear_shared(&totp_key),
+                            Ok(false) => {
+                                code_failed(&identity, client).await;
+                                return Err(SessionError::InvalidCredentials);
+                            }
                             Err(()) => {
+                                self.failures.release_shared(&totp_key, totp_recorded);
                                 release();
                                 return Err(SessionError::Verifier);
                             }
@@ -498,8 +515,9 @@ impl SessionStore {
         password: Option<&[u8]>,
         code: Option<&str>,
         now_ms: u64,
+        client: Option<std::net::IpAddr>,
     ) -> Result<(), SessionError> {
-        self.confirm_factors_with_code(lookup, username, password, code, now_ms)
+        self.confirm_factors_with_code(lookup, username, password, code, now_ms, client)
             .await
             .map(|_| ())
     }
@@ -513,6 +531,7 @@ impl SessionStore {
         password: Option<&[u8]>,
         code: Option<&str>,
         now_ms: u64,
+        client: Option<std::net::IpAddr>,
     ) -> Result<bool, SessionError> {
         let password = password
             .filter(|password| !password.is_empty() && password.len() <= MAX_PASSWORD_BYTES)
@@ -523,25 +542,41 @@ impl SessionStore {
             self.release_attempt(&key);
             Err(error)
         };
-        match verify_admin(lookup, username, password).await {
-            Ok(Some(_)) => {}
+        let identity = match verify_admin(lookup, username, password).await {
+            Ok(Some(identity)) => identity,
             Ok(None) => return Err(SessionError::InvalidCredentials),
             Err(error) => return release(error),
-        }
+        };
         let checked_code = match lookup.totp(username).await {
             Ok(None) => false,
             Ok(Some(secret)) => {
                 // The password was right: asking for the code is no failure.
-                let Some(code) = code.filter(|code| !code.is_empty()) else {
+                let Some(code) = code.map(str::trim).filter(|code| !code.is_empty()) else {
                     return release(SessionError::CodeRequired);
                 };
-                let Some(step) = crate::totp::verify_step(&secret, code, now_ms / 1000) else {
-                    return Err(SessionError::InvalidCredentials);
+                // The same per-account code budget as sign-in.
+                let totp_key = format!("totp:{username}");
+                let recorded = match self.failures.reserve_shared(&totp_key, now_ms).await {
+                    Ok(recorded) => recorded,
+                    Err(error) => return release(throttle_error(error)),
                 };
-                match lookup.totp_accept(username, step).await {
-                    Ok(true) => true,
-                    Ok(false) => return Err(SessionError::InvalidCredentials),
-                    Err(()) => return release(SessionError::Verifier),
+                let accepted = match crate::totp::verify_step(&secret, code, now_ms / 1000) {
+                    Some(step) => lookup.totp_accept(username, step).await,
+                    None => Ok(false),
+                };
+                match accepted {
+                    Ok(true) => {
+                        self.failures.clear_shared(&totp_key);
+                        true
+                    }
+                    Ok(false) => {
+                        code_failed(&identity, client).await;
+                        return Err(SessionError::InvalidCredentials);
+                    }
+                    Err(()) => {
+                        self.failures.release_shared(&totp_key, recorded);
+                        return release(SessionError::Verifier);
+                    }
                 }
             }
             Err(()) => return release(SessionError::Verifier),
@@ -765,6 +800,24 @@ impl SessionStore {
         }
     }
 
+    /// End every session of `username` now (deleted, disabled, demoted or
+    /// re-keyed from the admin API) instead of at the next sweep. With
+    /// `keep_caller` the session making the request stays (an admin changing
+    /// their own password); it still ends at its next revalidation, since the
+    /// password changed. Other instances follow at their sweep.
+    pub fn drop_account(&self, username: &str, headers: &HeaderMap, keep_caller: bool) {
+        let keep = bearer(headers).map(hash).filter(|_| keep_caller);
+        if let Ok(mut state) = self.state.lock() {
+            state.sessions.retain(|key, session| {
+                Some(*key) == keep
+                    || session
+                        .user
+                        .as_ref()
+                        .is_none_or(|user| user.username != username)
+            });
+        }
+    }
+
     pub fn revoke(&self, headers: &HeaderMap, now_ms: u64) -> Result<(), SessionError> {
         let token = bearer(headers).ok_or(SessionError::Unauthorized)?;
         let mut state = self.state.lock().map_err(|_| SessionError::Verifier)?;
@@ -806,6 +859,20 @@ impl SessionStore {
     fn clear_failures(&self, username: &str) {
         self.failures.clear(username);
     }
+}
+
+/// A wrong or replayed authenticator code after a right password: a
+/// security alert, since only someone with the password gets this far.
+async fn code_failed(identity: &AdminIdentity, client: Option<std::net::IpAddr>) {
+    let username = &identity.username;
+    crate::admin_audit::record_as_global(
+        &format!("{}:{username}", identity.role.as_str()),
+        client,
+        "session.login.failed",
+        username,
+        json!({ "reason": "code" }),
+    )
+    .await;
 }
 
 fn passkey_key(client: Option<std::net::IpAddr>) -> String {
@@ -1040,6 +1107,7 @@ struct ReauthRequest {
 async fn reauth(
     State(state): State<Arc<SessionWebState>>,
     headers: HeaderMap,
+    client: crate::admin_audit::Client,
     Json(request): Json<ReauthRequest>,
 ) -> Response {
     let (_, username) = match session_user(&state, &headers).await {
@@ -1056,6 +1124,7 @@ async fn reauth(
             Some(password.as_bytes()),
             request.code.as_deref(),
             now,
+            crate::admin_audit::client_ip(client),
         )
         .await
         .and_then(|()| state.store.mark_verified(&headers, now));
@@ -1067,7 +1136,9 @@ async fn reauth(
 
 /// Requests that destroy data or lock users out: DELETE (except signing
 /// out), emptying a mailbox, wiping a device and flushing Redis; also
-/// signing in as a user.
+/// signing in as a user, and what would outlive a stolen session or weaken
+/// sign-in: creating or changing admins, creating API tokens, replacing the
+/// TLS certificate and saving the security settings.
 pub fn needs_step_up(method: &axum::http::Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1/admin/") else {
         return false;
@@ -1079,7 +1150,11 @@ pub fn needs_step_up(method: &axum::http::Method, path: &str) -> bool {
                 || rest.ends_with("/impersonate")
                 || rest == "mobile/devices/wipe"
                 || rest == "redis/flush"
+                || rest == "admins"
+                || rest == "tokens"
+                || rest == "tls"
         }
+        axum::http::Method::PUT => rest == "security",
         _ => false,
     }
 }
@@ -1245,6 +1320,7 @@ async fn totp_disable(
             password.as_ref().map(|p| p.as_bytes()),
             request.code.as_deref(),
             unix_ms(),
+            client.as_ref().map(|axum::extract::Extension(addr)| addr.0),
         )
         .await
     {
@@ -1559,7 +1635,7 @@ mod tests {
             let (store, lookup) = (store.clone(), lookup.clone());
             async move {
                 store
-                    .confirm_factors(lookup.as_ref(), ADMIN, password, code, 59_000)
+                    .confirm_factors(lookup.as_ref(), ADMIN, password, code, 59_000, None)
                     .await
             }
         };
@@ -1592,6 +1668,87 @@ mod tests {
             confirm(Some(PASSWORD), Some("287082")).await,
             Err(SessionError::InvalidCredentials)
         );
+    }
+
+    #[tokio::test]
+    async fn wrong_codes_are_capped_per_account_across_clients() {
+        let (store, lookup) = store(SessionLimits::default());
+        *lookup.totp.lock().unwrap() = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
+        let login = |code: &'static str, client: u8| {
+            let (store, lookup) = (store.clone(), lookup.clone());
+            let client = Some(std::net::IpAddr::from([192, 0, 2, client]));
+            async move {
+                store
+                    .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, Some(code), 59_000, client)
+                    .await
+            }
+        };
+        // Asking for the code is no guess.
+        assert_eq!(
+            store
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 59_000, None)
+                .await
+                .unwrap_err(),
+            SessionError::CodeRequired
+        );
+        // Nor is an empty code field.
+        for empty in ["", "  "] {
+            assert_eq!(
+                login(empty, 9).await.unwrap_err(),
+                SessionError::CodeRequired
+            );
+        }
+        for client in 1..=4 {
+            assert_eq!(
+                login("000000", client).await.unwrap_err(),
+                SessionError::InvalidCredentials
+            );
+        }
+        // A step-up confirmation draws on the same code budget.
+        assert_eq!(
+            store
+                .confirm_factors(
+                    lookup.as_ref(),
+                    ADMIN,
+                    Some(PASSWORD),
+                    Some("000000"),
+                    59_000,
+                    None
+                )
+                .await
+                .unwrap_err(),
+            SessionError::InvalidCredentials
+        );
+        // A sixth client is refused even with the right code (287082 at 59 s).
+        assert_eq!(
+            login("287082", 6).await.unwrap_err(),
+            SessionError::Throttled
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_an_account_ends_its_other_sessions_at_once() {
+        let (store, lookup) = store(SessionLimits::default());
+        let login = || async {
+            let (token, _, _) = store
+                .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, 1_000, None)
+                .await
+                .unwrap();
+            bearer_headers(&token)
+        };
+        let (mine, other) = (login().await, login().await);
+        store.drop_account("someone-else", &mine, false);
+        assert_eq!(store.len(), 2);
+        // Own password change: the caller's session stays.
+        store.drop_account(ADMIN, &mine, true);
+        assert!(store.authorize(&mine, Role::Viewer, 1_000).is_ok());
+        assert_eq!(
+            store.authorize(&other, Role::Viewer, 1_000).unwrap_err(),
+            SessionError::Unauthorized
+        );
+        // Own disable or delete: no session stays.
+        store.drop_account(ADMIN, &mine, false);
+        assert!(store.is_empty());
     }
 
     #[tokio::test]
@@ -2355,6 +2512,14 @@ mod tests {
             &Method::POST,
             "/api/v1/admin/mailboxes/a@b.test/impersonate"
         ));
+        for path in ["admins", "tokens", "tls"] {
+            assert!(needs_step_up(
+                &Method::POST,
+                &format!("/api/v1/admin/{path}")
+            ));
+        }
+        assert!(needs_step_up(&Method::PUT, "/api/v1/admin/security"));
+        assert!(!needs_step_up(&Method::PUT, "/api/v1/admin/settings"));
         assert!(!needs_step_up(&Method::POST, "/api/v1/admin/mailboxes"));
         assert!(!needs_step_up(&Method::GET, "/api/v1/admin/mailboxes"));
         assert!(!needs_step_up(

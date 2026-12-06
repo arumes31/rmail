@@ -466,10 +466,10 @@ impl LoginAuditor {
             return;
         };
         match outcome {
-            LoginOutcome::Success => {
-                failures.remove(&peer);
-            }
-            LoginOutcome::Unavailable => {}
+            // A success does not clear the count (the shared database count
+            // never did): signing in to one's own mailbox between guesses at
+            // other accounts must not keep the address unbanned.
+            LoginOutcome::Success | LoginOutcome::Unavailable => {}
             LoginOutcome::Failure => {
                 let (block_after, window, block_secs) = self.limits();
                 self.count_shared(peer, (block_after, window, block_secs));
@@ -1215,25 +1215,23 @@ mod admin_tests {
             );
         }
         assert!(!auditor.is_blocked_at(peer, now + 20));
-        // A success resets the count.
+        // A success (the guesser's own mailbox) does not reset the count.
         auditor.record(
             LoginService::Imap,
             LoginOutcome::Success,
-            "x",
+            "own",
             peer,
             true,
             now + 20,
         );
-        for i in 0..BLOCK_AFTER {
-            auditor.record(
-                LoginService::Sieve,
-                LoginOutcome::Failure,
-                "x",
-                peer,
-                true,
-                now + 30 + u64::from(i),
-            );
-        }
+        auditor.record(
+            LoginService::Sieve,
+            LoginOutcome::Failure,
+            "x",
+            peer,
+            true,
+            now + 30,
+        );
         assert!(auditor.is_blocked_at(peer, now + 100));
         assert!(!auditor.is_blocked_at(peer, now + 100 + BLOCK_SECS));
         assert!(auditor.unblock(peer));

@@ -222,6 +222,7 @@ impl TlsAdminState {
 async fn upload(
     State(state): State<Arc<TlsAdminState>>,
     headers: HeaderMap,
+    client: crate::admin_audit::Client,
     Json(request): Json<TlsUploadRequest>,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
@@ -233,7 +234,18 @@ async fn upload(
     }
     let uploader = state.uploader.clone();
     match tokio::task::spawn_blocking(move || uploader.apply(&request)).await {
-        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Ok(result)) => {
+            // The key every listener presents changed: on the record.
+            crate::admin_audit::record_global(
+                &headers,
+                crate::admin_audit::client_ip(client),
+                "tls.upload",
+                &result.fingerprint,
+                json!({}),
+            )
+            .await;
+            Json(result).into_response()
+        }
         Ok(Err(error)) => {
             let status = match error {
                 TlsAdminError::InvalidLimits

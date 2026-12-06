@@ -276,9 +276,53 @@ impl FailureThrottle {
         }
         let limits = self.login_limits(keys, now_ms);
         self.reserve_all(&limits, now_ms)?;
-        let Some(shared) = self.shared.get() else {
-            return Ok(());
-        };
+        match self.reserve_in_db(&limits).await {
+            Some(false) => {
+                self.release_login_local(keys);
+                Err(ThrottleError::Throttled)
+            }
+            Some(true) => {
+                keys.recorded.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::reserve`] for one key, then in the shared counters when
+    /// [`Self::share`]d. Returns whether the shared counters hold it; pass
+    /// that to [`Self::release_shared`].
+    pub async fn reserve_shared(&self, key: &str, now_ms: u64) -> Result<bool, ThrottleError> {
+        self.reserve(key, now_ms)?;
+        match self.reserve_in_db(&[(key, self.max_failures())]).await {
+            Some(false) => {
+                self.release(key);
+                Err(ThrottleError::Throttled)
+            }
+            Some(recorded) => Ok(recorded),
+            None => Ok(false),
+        }
+    }
+
+    /// Undo a [`Self::reserve_shared`] that produced no verdict.
+    pub fn release_shared(&self, key: &str, recorded: bool) {
+        self.release(key);
+        if recorded {
+            self.settle_shared(&[key], &[]);
+        }
+    }
+
+    /// Reset a key here and in the shared counters (a success).
+    pub fn clear_shared(&self, key: &str) {
+        self.clear(key);
+        self.settle_shared(&[], &[key]);
+    }
+
+    /// The shared half of a reservation: `Some(true)` counted, `Some(false)`
+    /// over a limit, `None` not shared or the database is unreachable (the
+    /// local counters still apply).
+    async fn reserve_in_db(&self, limits: &[(&str, u32)]) -> Option<bool> {
+        let shared = self.shared.get()?;
         let hashes: Vec<Vec<u8>> = limits.iter().map(|(key, _)| shared.key(key)).collect();
         let caps: Vec<i32> = limits
             .iter()
@@ -294,18 +338,7 @@ impl FailureThrottle {
                 .fetch_one(&shared.pool),
         )
         .await;
-        match verdict {
-            Ok(Ok(false)) => {
-                self.release_login_local(keys);
-                Err(ThrottleError::Throttled)
-            }
-            Ok(Ok(true)) => {
-                keys.recorded.store(true, Ordering::Relaxed);
-                Ok(())
-            }
-            // Database unreachable: the local counters still apply.
-            _ => Ok(()),
-        }
+        verdict.ok()?.ok()
     }
 
     /// Undo shared reservations off the reply path: `release` loses one

@@ -813,6 +813,36 @@ async fn mailbox_passkey_routes_need_a_webmail_session() {
 // ---- review fixes --------------------------------------------------------------
 
 #[tokio::test]
+async fn one_client_flooding_sign_in_options_evicts_only_its_own() {
+    let (service, _) = service();
+    let mut key = enroll(&service, Kind::Admin, "ops").await;
+    let flooder = Some("198.51.100.9".parse().unwrap());
+    let (request, options) = service
+        .login_start_from(Kind::Admin, Some("192.0.2.1".parse().unwrap()), 0)
+        .unwrap();
+    let (first, _) = service.login_start_from(Kind::Admin, flooder, 0).unwrap();
+    for _ in 0..=MAX_PENDING {
+        service.login_start_from(Kind::Admin, flooder, 1).unwrap();
+    }
+    assert_eq!(service.admin_logins.len(), 1 + MAX_PENDING_PER_CLIENT);
+    let assertion = key.assert(&options, ORIGIN);
+    assert_eq!(
+        service
+            .login_finish(Kind::Admin, &request, &assertion, 2)
+            .await
+            .unwrap(),
+        "ops"
+    );
+    // The flooder's own oldest request is the one that went.
+    assert_eq!(
+        service
+            .login_finish(Kind::Admin, &first, &assertion, 2)
+            .await,
+        Err(PasskeyError::Expired)
+    );
+}
+
+#[tokio::test]
 async fn sign_in_option_flooding_does_not_evict_a_registration() {
     let (service, _) = service();
     let mut key = SoftKey::new();

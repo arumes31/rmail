@@ -32,7 +32,16 @@ const MONITORING_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 struct AppState {
     pool: PgPool,
     settings: Arc<HttpSettings>,
+    /// `/readyz`'s last schema check: when, and whether it was current. The
+    /// lock is held across the check, so only one runs at a time.
+    ready_at: Arc<tokio::sync::Mutex<Option<(Instant, bool)>>>,
 }
+
+/// `/readyz` is public and unthrottled: an answer is reused this long (a
+/// failure briefly), so a flood of probes does not queue on the small
+/// database pool, also while the database is down.
+const READY_CACHE: Duration = Duration::from_secs(3);
+const NOT_READY_CACHE: Duration = Duration::from_secs(1);
 
 /// Runtime settings for the HTTP surface. `Default` is safe for local tests:
 /// monitoring is disabled and every optional protocol is absent.
@@ -127,6 +136,7 @@ pub fn http_router(pool: PgPool, settings: HttpSettings) -> Router {
     let state = AppState {
         pool,
         settings: Arc::new(settings),
+        ready_at: Arc::default(),
     };
     Router::new()
         .route("/livez", get(liveness))
@@ -168,28 +178,44 @@ async fn liveness() -> Response {
     )
 }
 
-/// Degraded still answers 200 (the container stays healthy); the body names
-/// the reasons as fixed codes.
-async fn readiness(State(state): State<AppState>) -> Response {
-    match runtime_schema_version(&state.pool).await {
-        Ok(version) if version == crate::migration::RUNTIME_SCHEMA_CONTRACT_VERSION => {
-            let reasons = state.settings.health.reasons_async().await;
-            json_response(
-                StatusCode::OK,
-                json!({
-                    "database": "ready",
-                    "production_ready": false,
-                    "status": if reasons.is_empty() { "ok" } else { "degraded" },
-                    "degraded_reasons": reasons,
-                }),
-            )
+/// Degraded still answers 200 (the container stays healthy). Which part is
+/// degraded (fixed codes) tells an outsider when scanning is down, so the
+/// reasons need the monitoring token, like `/version`.
+async fn readiness(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let ready = {
+        // Concurrent probes wait here for one check (at most 2 s) and reuse it.
+        let mut last = state.ready_at.lock().await;
+        match *last {
+            Some((at, ready))
+                if at.elapsed() < if ready { READY_CACHE } else { NOT_READY_CACHE } =>
+            {
+                ready
+            }
+            _ => {
+                let ready = runtime_schema_version(&state.pool).await
+                    == Ok(crate::migration::RUNTIME_SCHEMA_CONTRACT_VERSION);
+                *last = Some((Instant::now(), ready));
+                ready
+            }
         }
+    };
+    if !ready {
         // SQL/driver errors may include connection details. Never return them.
-        _ => json_response(
+        return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"database": "unavailable", "production_ready": false}),
-        ),
+        );
     }
+    let reasons = state.settings.health.reasons_async().await;
+    let mut body = json!({
+        "database": "ready",
+        "production_ready": false,
+        "status": if reasons.is_empty() { "ok" } else { "degraded" },
+    });
+    if monitoring_denied(&state.settings.monitoring, &headers).is_none() {
+        body["degraded_reasons"] = json!(reasons);
+    }
+    json_response(StatusCode::OK, body)
 }
 
 /// The exact build is fingerprinting data, so it needs the monitoring token.
@@ -1107,6 +1133,54 @@ mod tests {
             &body[..],
             b"version: STSv1\r\nmode: enforce\r\nmx: mail.example.com\r\nmax_age: 604800\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn readiness_names_its_reasons_only_with_the_monitoring_token() {
+        let health = crate::ops_health::Health::new(None, None);
+        health.set_sidecars_down(vec!["clamav"]);
+        let state = AppState {
+            // Unreachable: the answer comes from the fresh ready state.
+            pool: sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://rmail@127.0.0.1:1/rmail")
+                .unwrap(),
+            settings: Arc::new(HttpSettings {
+                monitoring: MonitoringConfig {
+                    enabled: true,
+                    token: "0123456789abcdef0123456789abcdef".into(),
+                },
+                health,
+                ..HttpSettings::default()
+            }),
+            ready_at: Arc::new(tokio::sync::Mutex::new(Some((Instant::now(), true)))),
+        };
+        let ask = |token: Option<&'static str>| {
+            let state = state.clone();
+            async move {
+                let mut headers = HeaderMap::new();
+                if let Some(token) = token {
+                    headers.insert(header::AUTHORIZATION, token.parse().unwrap());
+                }
+                let response = readiness(State(state), headers).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 4096).await.unwrap();
+                serde_json::from_slice::<Value>(&body).unwrap()
+            }
+        };
+        for token in [None, Some("Bearer wrong")] {
+            let body = ask(token).await;
+            assert_eq!(body["status"], "degraded");
+            assert!(body.get("degraded_reasons").is_none(), "{body}");
+        }
+        let body = ask(Some("Bearer 0123456789abcdef0123456789abcdef")).await;
+        assert_eq!(body["degraded_reasons"], json!(["clamav_down"]));
+
+        // A failed check is reused briefly too, not repeated per probe.
+        let failed_at = Instant::now();
+        *state.ready_at.lock().await = Some((failed_at, false));
+        let response = readiness(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(*state.ready_at.lock().await, Some((failed_at, false)));
     }
 
     #[tokio::test]

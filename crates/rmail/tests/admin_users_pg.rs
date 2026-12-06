@@ -362,12 +362,20 @@ Bcc: c@x.test",
             .iter()
             .any(|a| a["username"] == ADMIN)
     );
+    // Generated per run so the test carries no fixed credential.
+    let second_password = {
+        let mut bytes = [0u8; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).unwrap();
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
     let (status, _) = api(
         &router,
         &token,
         "POST",
         "/api/v1/admin/admins",
-        Some(r#"{"username":"Second-Admin","password":"second admin password"}"#),
+        Some(&format!(
+            r#"{{"username":"Second-Admin","password":"{second_password}"}}"#
+        )),
     )
     .await;
     assert_eq!(status, 201);
@@ -384,7 +392,7 @@ Bcc: c@x.test",
         .login_with_code(
             &lookup,
             "second-admin",
-            b"second admin password",
+            second_password.as_bytes(),
             None,
             0,
             None,
@@ -609,12 +617,27 @@ Bcc: c@x.test",
     .await;
     assert_eq!(status, 204);
 
-    // Disable everyone but one; the last enabled admin stays.
+    // Disable everyone but one; the last enabled admin stays. An admin who
+    // disables their own account is signed out at once.
+    let (second, _, _) = sessions
+        .login_with_code(
+            &lookup,
+            "second-admin",
+            second_password.as_bytes(),
+            None,
+            rmail::failure_throttle::now_ms(),
+            None,
+        )
+        .await
+        .unwrap();
     for user in [ADMIN, "mbox"] {
         let body = format!(r#"{{"username":"{user}","disabled":true}}"#);
         let (status, _) = api(&router, &token, "POST", "/api/v1/admin/admins", Some(&body)).await;
         assert_eq!(status, 200);
     }
+    let (status, _) = api(&router, &token, "GET", "/api/v1/admin/admins", None).await;
+    assert_eq!(status, 401, "the self-disabled admin's own session ended");
+    let token = second;
     let (status, _) = api(
         &router,
         &token,
