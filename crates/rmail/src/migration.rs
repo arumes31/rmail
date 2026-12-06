@@ -431,20 +431,26 @@ fn migrations() -> Migrator {
             include_str!("../migrations/0060_admin_alert_actions.sql").into_sql_str(),
             false,
         ),
+        Migration::new(
+            61,
+            "reserved dkim local parts".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0061_reserved_dkim_local_parts.sql").into_sql_str(),
+            false,
+        ),
     ]);
     // Set from the first release, independently of user-controlled search_path.
     migrator.dangerous_set_table_name("rmail._sqlx_migrations");
     migrator
 }
 
-/// The newest migration this build carries.
-pub fn latest() -> i64 {
+/// Every migration version this build carries.
+pub fn versions() -> Vec<i64> {
     migrations()
         .migrations
         .iter()
         .map(|migration| migration.version)
-        .max()
-        .unwrap_or(0)
+        .collect()
 }
 
 /// Explicit maintenance operation. Serving never invokes this function.
@@ -489,6 +495,6 @@ mod tests {
     #[test]
     fn submission_limits_migration_is_registered() {
         let versions: Vec<i64> = super::migrations().iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=60).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=61).collect::<Vec<_>>());
     }
 }

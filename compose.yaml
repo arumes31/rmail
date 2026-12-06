@@ -117,6 +117,9 @@ services:
       DKIM_KEY_DIR: /data/domains
       # Sender Rewriting Scheme for forwarded mail; empty disables it.
       SRS_SECRET: "${SRS_SECRET:-}"
+      # Shortest SRS hash accepted (4 to 8; empty: 4). Set 8 three weeks
+      # after upgrading to a release that signs with 8 characters.
+      SRS_HASH_MIN: "${SRS_HASH_MIN:-}"
       SMTP_BIND: "0.0.0.0:25"
       SMTPS_BIND: "0.0.0.0:465"
       SUBMISSION_BIND: "0.0.0.0:587"
@@ -135,6 +138,8 @@ services:
       OUTBOUND_DNS_SERVER: "${OUTBOUND_DNS_SERVER:?}"
       # 1.1.1.1 is tried last unless listed above; "off" disables it.
       OUTBOUND_DNS_FALLBACK: "${OUTBOUND_DNS_FALLBACK:-}"
+      # on also delivers to MX hosts in private networks (split DNS).
+      OUTBOUND_ALLOW_PRIVATE_MX: "${OUTBOUND_ALLOW_PRIVATE_MX:-off}"
       # MTA-STS policy rmail serves at mta-sts.<domain>: testing, enforce or none.
       MTA_STS_MODE: "${MTA_STS_MODE:-testing}"
       # Connection-time IP blocklists (rejects listed senders at MAIL), for
@@ -173,7 +178,7 @@ services:
       POSTMASTER_ADDRESS: "${POSTMASTER_ADDRESS:-}"
       OUTBOUND_POSTMASTER: "${OUTBOUND_POSTMASTER:-}"
       # LMTP is off here; to enable it add LMTP_BIND (private address) and
-      # optionally LMTP_ALLOW=<cidr list> to this environment block.
+      # LMTP_ALLOW=<cidr list> (required off loopback) to this environment block.
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -296,7 +301,16 @@ services:
     image: redis:8-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
     # noeviction: Bayes tokens are never silently dropped; at the memory cap
     # writes fail (and rspamd logs it) instead. Watch used_memory.
-    entrypoint: ["sh", "-c", "exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction --requirepass \"$$REDIS_PASSWORD\""]
+    # The password reaches redis-server as configuration on stdin, never as an
+    # argument, so it is in no process list (not even while /data is chowned).
+    entrypoint:
+      - sh
+      - -c
+      - |
+        pw=$$(printf %s "$$REDIS_PASSWORD" | sed -e 's/[\]/&&/g' -e 's/"/\\"/g')
+        exec docker-entrypoint.sh redis-server - --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction <<EOF
+        requirepass "$$pw"
+        EOF
     environment:
       REDIS_PASSWORD: "${REDIS_PASSWORD:?}"
     # REDISCLI_AUTH keeps the password off the command line.

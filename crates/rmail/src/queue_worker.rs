@@ -116,6 +116,7 @@ where
 {
     policy.validate()?;
     limits.validate()?;
+    let started = std::time::Instant::now();
     // Without DSNs, failed jobs stay in the spool for the admin view until
     // FAILED_RETENTION_SECS after expiry; keep them out of the bounded window
     // (except when due for removal) so they cannot starve pending jobs.
@@ -200,6 +201,9 @@ where
     // Spool write failures (disk full, ...) are per job: logged, and the job is
     // retried next cycle, without cancelling the deliveries still in flight.
     while let Some((mut job, result)) = finished.next().await {
+        // The time this attempt ended, not when the cycle began: after a slow
+        // delivery the retry delay would otherwise already be over.
+        let now = now.saturating_add(started.elapsed().as_secs());
         summary.attempted += 1;
         match result {
             Ok(results) => {
@@ -467,6 +471,20 @@ mod tests {
         WorkerLimits {
             max_jobs_per_cycle: 10,
         }
+    }
+
+    #[tokio::test]
+    async fn retry_is_scheduled_from_the_end_of_a_slow_attempt() {
+        let (_root, spool) = make_spool();
+        spool.publish(&job("slow")).unwrap();
+        run_cycle(&spool, policy(), limits(), 0, None, |_| async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+            Err(())
+        })
+        .await
+        .unwrap();
+        // Cycle start (0) plus the first retry delay would be exactly 10.
+        assert!(spool.load("slow").unwrap().next_attempt_at > policy().retry_delay(1));
     }
 
     #[test]

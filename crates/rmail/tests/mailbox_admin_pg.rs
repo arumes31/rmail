@@ -1275,6 +1275,59 @@ async fn mailbox_admin_postgres_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
+    // The names of a domain's DKIM key files are not mailboxes (migration 61).
+    for local in [
+        "private",
+        "selector",
+        "public",
+        "private.next",
+        "selector.next",
+    ] {
+        let body =
+            format!(r#"{{"address":"{local}@native.test","password":"correct horse battery"}}"#);
+        let (status, _) = call(&router, "POST", "/api/v1/admin/mailboxes", Some(&body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{local}");
+    }
+    // An older redirect-only alias of such a name stays an alias: it can be
+    // edited, but not turned into a mailbox with storage.
+    let mailboxes = "/api/v1/admin/mailboxes";
+    let (status, _) = call(
+        &router,
+        "POST",
+        mailboxes,
+        Some(
+            r#"{"address":"fwd@native.test","redirect_to":"ann@native.test","redirect_only":true}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    sqlx::query(
+        "UPDATE rmail.identity_users SET address='public@native.test', username='public', \
+         home='/data/domains/native.test/public' WHERE address='fwd@native.test'",
+    )
+    .execute(&mut owner)
+    .await
+    .unwrap();
+    let (status, _) = call(
+        &router,
+        "POST",
+        mailboxes,
+        Some(r#"{"address":"public@native.test","redirect_to":"copy@remote.example"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &router,
+        "POST",
+        mailboxes,
+        Some(r#"{"address":"public@native.test","password":"correct horse battery","redirect_only":false}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    sqlx::query("DELETE FROM rmail.identity_users WHERE address='public@native.test'")
+        .execute(&mut owner)
+        .await
+        .unwrap();
     let (status, _) = call(
         &router,
         "POST",

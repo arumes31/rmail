@@ -509,7 +509,29 @@ fn classifier_text(parts: &SnapshotParts) -> String {
     }
     text.push('\n');
     if let Some(body) = parts.body_text.as_deref() {
-        text.push_str(&truncate_chars(&visible(body), CLASSIFIER_BODY_CHARS));
+        let body = visible(body);
+        let room = CLASSIFIER_STATE_BYTES.saturating_sub(text.len());
+        if body.len() <= room && body.chars().count() <= CLASSIFIER_BODY_CHARS {
+            text.push_str(&body);
+        } else {
+            // Head and tail in equal shares: filler at the top of a long
+            // message cannot push everything else out of the window.
+            let half = CLASSIFIER_BODY_CHARS / 2;
+            let head = truncate_bytes(&truncate_chars(&body, half), room / 2);
+            let mut tail = body
+                .char_indices()
+                .rev()
+                .nth(half - 1)
+                .map_or(0, |(index, _)| index)
+                .max(body.len().saturating_sub((room / 2).saturating_sub(1)))
+                .max(head.len());
+            while !body.is_char_boundary(tail) {
+                tail += 1;
+            }
+            text.push_str(&head);
+            text.push('\n');
+            text.push_str(&body[tail..]);
+        }
     }
     if text.len() > CLASSIFIER_STATE_BYTES {
         truncate_bytes(&text, CLASSIFIER_STATE_BYTES)
@@ -1114,5 +1136,20 @@ mod tests {
                 .contains("Authentication-Results:")
         );
         assert!(snapshot.classifier_state().len() <= CLASSIFIER_STATE_BYTES);
+    }
+
+    #[test]
+    fn classifier_state_keeps_the_end_of_a_long_body() {
+        for filler in ["harmless ", "\u{65e5}\u{672c}\u{8a9e} "] {
+            let parts = SnapshotParts {
+                body_text: Some(format!("START {}verify your account", filler.repeat(4_000))),
+                ..SnapshotParts::default()
+            };
+            let snapshot = build(parts, &Limits::default());
+            let state = snapshot.classifier_state();
+            assert!(state.contains("\n\nSTART "), "{filler}");
+            assert!(state.ends_with("verify your account"), "{filler}");
+            assert!(state.len() <= CLASSIFIER_STATE_BYTES);
+        }
     }
 }

@@ -21,7 +21,8 @@ pub struct Config {
     pub imap_bind: Option<SocketAddr>,
     pub imaps_bind: Option<SocketAddr>,
     pub lmtp_bind: Option<SocketAddr>,
-    /// `LMTP_ALLOW`: peers LMTP accepts; `None` (unset) accepts any peer.
+    /// `LMTP_ALLOW`: peers LMTP accepts; `None` (unset, loopback
+    /// `LMTP_BIND` only) accepts any peer.
     pub lmtp_allow: Option<RelayAcl>,
     pub sieve_bind: Option<SocketAddr>,
     pub database_url: String,
@@ -388,6 +389,14 @@ impl Config {
                 ));
             }
         };
+        // Off loopback, every host on that network would otherwise deliver
+        // unauthenticated and unscanned mail.
+        if lmtp_bind.is_some_and(|bind| !bind.ip().is_loopback()) && lmtp_allow.is_none() {
+            return Err(error(
+                "LMTP_ALLOW",
+                "is required when LMTP_BIND is not a loopback address",
+            ));
+        }
         let sieve_bind = match optional_bind(&lookup, "SIEVE_BIND")? {
             Some(bind) => Some(bind),
             None => optional_bind(&lookup, "MANAGESIEVE_BIND")?,

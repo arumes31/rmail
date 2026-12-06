@@ -227,8 +227,11 @@ pub fn report(
         let address = address.to_ascii_lowercase();
         seen_users.push(address.clone());
         let (user, domain) = address.split_once('@').ok_or(QuotaError::InvalidName)?;
-        let path = mail_root.join(domain).join(user);
-        let usage = scan(&path, limits)?;
+        // An entry delivery cannot resolve (".." would be the whole domain) has no mailbox.
+        let usage = match crate::quota_store::deliverable(&address) {
+            true => scan(&mail_root.join(domain).join(user), limits)?,
+            false => None,
+        };
         let used = usage.as_ref().map(|summary| summary.bytes).unwrap_or(0);
         let truncated = usage.as_ref().is_some_and(|summary| summary.truncated);
         let state = match &usage {

@@ -97,6 +97,9 @@ pub fn execute(
     match command {
         QuotaCommand::Show => show(store, out),
         QuotaCommand::SetUser { address, limit } => {
+            if !crate::quota_store::deliverable(address) {
+                return Err("invalid quota configuration".into());
+            }
             let mut config = load_or_default(store)?;
             config
                 .users

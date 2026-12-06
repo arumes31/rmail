@@ -208,6 +208,11 @@ async fn set_user(
     {
         return outside();
     }
+    // An address delivery cannot resolve would be refused as a whole
+    // configuration at the next start.
+    if !crate::quota_store::deliverable(&body.address) {
+        return error_response(QuotaWebError::InvalidRequest);
+    }
     let _edit = state.edit.lock().await;
     let mut config = match load_or_default(&state.store) {
         Ok(config) => config,
@@ -604,6 +609,9 @@ mod tests {
         for body in [
             r#"{"address":"no-at","limit_bytes":10}"#,
             r#"{"address":"a b@example.test","limit_bytes":10}"#,
+            // Addresses delivery cannot resolve would break the next start.
+            r#"{"address":"..@example.test","limit_bytes":10}"#,
+            r#"{"address":"a!b@example.test","limit_bytes":10}"#,
             r#"{"address":"a@example.test","limit_bytes":0}"#,
             r#"{"address":"a@example.test"}"#,
         ] {

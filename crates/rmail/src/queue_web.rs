@@ -187,25 +187,45 @@ async fn list(
     let now = crate::util::unix_now();
     let policy = state.policy;
     // Filter before the bound, so matches past the first window still show.
-    let listing = match state
-        .spool
-        .list_filtered(state.limits.max_jobs, |job| filter.keeps(job, now, policy))
-    {
-        Ok(listing) => listing,
-        Err(error) => return error_response(error.into()),
+    // Heads only, off the async workers: a page of large deferred messages
+    // must not be read into memory to show their sizes.
+    let listed = {
+        let state = state.clone();
+        blocking(move || {
+            let listing = state
+                .spool
+                .list_heads(state.limits.max_jobs, |job| filter.keeps(job, now, policy))?;
+            let jobs: Vec<Value> = listing
+                .jobs
+                .iter()
+                .map(|(_, job)| {
+                    let bytes = state.spool.payload_bytes(&job.id);
+                    job_json(job, bytes.unwrap_or(job.payload.len() as u64), now, policy)
+                })
+                .collect();
+            Ok((listing.truncated, listing.skipped, jobs))
+        })
+        .await
     };
-    let jobs: Vec<Value> = listing
-        .jobs
-        .iter()
-        .map(|(_, job)| job_json(job, now, state.policy))
-        .collect();
-    Json(json!({
-        "messages": listing.jobs.len(),
-        "truncated": listing.truncated,
-        "skipped": listing.skipped,
-        "jobs": jobs,
-    }))
-    .into_response()
+    match listed {
+        Ok((truncated, skipped, jobs)) => Json(json!({
+            "messages": jobs.len(),
+            "truncated": truncated,
+            "skipped": skipped,
+            "jobs": jobs,
+        }))
+        .into_response(),
+        Err(error) => error_response(error.into()),
+    }
+}
+
+/// Spool work (directory listing, job files) off the async workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, QueueError> + Send + 'static,
+) -> Result<T, QueueError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or(Err(QueueError::Io))
 }
 
 async fn show(
@@ -217,7 +237,13 @@ async fn show(
         return unauthorized();
     }
     match state.spool.load(&id) {
-        Ok(job) => Json(job_json(&job, crate::util::unix_now(), state.policy)).into_response(),
+        Ok(job) => Json(job_json(
+            &job,
+            job.payload.len() as u64,
+            crate::util::unix_now(),
+            state.policy,
+        ))
+        .into_response(),
         Err(QueueError::Io) => error_response(QueueWebError::NotFound),
         Err(error) => error_response(error.into()),
     }
@@ -226,6 +252,7 @@ async fn show(
 async fn retry(
     State(state): State<Arc<QueueWebState>>,
     headers: HeaderMap,
+    client: Client,
     Path(id): Path<String>,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
@@ -241,7 +268,11 @@ async fn retry(
             QueueState::Pending | QueueState::Deferred
         )
     }) {
-        Ok(Some(job)) => Json(job_json(&job, now, policy)).into_response(),
+        Ok(Some(job)) => {
+            let ip = client_ip(client);
+            crate::admin_audit::record_global(&headers, ip, "queue.retry", &id, json!({})).await;
+            Json(job_json(&job, job.payload.len() as u64, now, policy)).into_response()
+        }
         Ok(None) => error_response(QueueWebError::Terminal),
         Err(QueueError::Io) => error_response(QueueWebError::NotFound),
         Err(error) => error_response(error.into()),
@@ -249,37 +280,48 @@ async fn retry(
 }
 
 /// Make every waiting (pending or deferred) job due now.
-async fn retry_all(State(state): State<Arc<QueueWebState>>, headers: HeaderMap) -> Response {
+async fn retry_all(
+    State(state): State<Arc<QueueWebState>>,
+    headers: HeaderMap,
+    client: Client,
+) -> Response {
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
     let now = crate::util::unix_now();
     let policy = state.policy;
-    let listing = match state
-        .spool
-        .list_filtered(crate::queue_spool::MAX_JOBS, |job| {
-            matches!(
-                job.state(now, policy),
-                QueueState::Pending | QueueState::Deferred
-            ) && job.next_attempt_at > now
-        }) {
-        Ok(listing) => listing,
-        Err(error) => return error_response(error.into()),
+    let waiting = move |job: &QueueJob| {
+        matches!(
+            job.state(now, policy),
+            QueueState::Pending | QueueState::Deferred
+        ) && job.next_attempt_at > now
     };
-    let mut retried = 0usize;
-    for (_, job) in listing.jobs {
-        // A job delivered, removed or already due meanwhile is simply skipped.
-        let rescheduled = state.spool.reschedule(&job.id, now, |fresh| {
-            matches!(
-                fresh.state(now, policy),
-                QueueState::Pending | QueueState::Deferred
-            ) && fresh.next_attempt_at > now
-        });
-        if matches!(rescheduled, Ok(Some(_))) {
-            retried += 1;
+    let spool = state.spool.clone();
+    // Only ids are needed: list heads, one job in memory at a time.
+    let retried = blocking(move || {
+        let listing = spool.list_heads(crate::queue_spool::MAX_JOBS, waiting)?;
+        Ok(listing
+            .jobs
+            .iter()
+            // A job delivered, removed or already due meanwhile is simply skipped.
+            .filter(|(_, job)| matches!(spool.reschedule(&job.id, now, waiting), Ok(Some(_))))
+            .count())
+    })
+    .await;
+    match retried {
+        Ok(retried) => {
+            crate::admin_audit::record_global(
+                &headers,
+                client_ip(client),
+                "queue.retry",
+                &format!("{retried} messages"),
+                json!({ "all": true }),
+            )
+            .await;
+            Json(json!({ "retried": retried })).into_response()
         }
+        Err(error) => error_response(error.into()),
     }
-    Json(json!({ "retried": retried })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -370,7 +412,8 @@ async fn remove(
     }
 }
 
-fn job_json(job: &QueueJob, now: u64, policy: QueuePolicy) -> Value {
+/// `payload_bytes` is passed in: a listed job holds only the head of its payload.
+fn job_json(job: &QueueJob, payload_bytes: u64, now: u64, policy: QueuePolicy) -> Value {
     let fields = crate::mime::header_fields(crate::mime::split(&job.payload).0);
     json!({
         // Links the job to its delivery attempts in the message trace.
@@ -383,7 +426,7 @@ fn job_json(job: &QueueJob, now: u64, policy: QueuePolicy) -> Value {
         "expires_at": job.expires_at,
         "next_attempt_at": job.next_attempt_at,
         "sender": job.sender,
-        "payload_bytes": job.payload.len(),
+        "payload_bytes": payload_bytes,
         "recipients": job.recipients.iter().map(|recipient| json!({
             "address": recipient.address,
             "outcome": recipient.outcome.as_str(),
@@ -539,6 +582,16 @@ mod tests {
         assert_eq!(delivered["state"], "delivered");
         let failed = jobs.iter().find(|job| job["id"] == "failed").unwrap();
         assert_eq!(failed["state"], "failed");
+
+        // The list reads job heads only, yet reports the whole payload size.
+        let mut big = job("big");
+        big.payload.resize(300 * 1024, b'x');
+        spool.publish(&big).unwrap();
+        let (_, value) = call(&router, request("GET", "/api/v1/admin/queue", Some(TOKEN))).await;
+        let listed = value["jobs"].as_array().unwrap();
+        let listed = listed.iter().find(|job| job["id"] == "big").unwrap();
+        assert_eq!(listed["payload_bytes"], 300 * 1024);
+        assert_eq!(spool.payload_bytes("../big"), None);
     }
 
     #[tokio::test]

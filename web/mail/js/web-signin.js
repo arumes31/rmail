@@ -1,9 +1,10 @@
 // Rmail web client: signin. An ES module; web.js loads every module, then starts them.
-import { LOCALE, api, el, hooks, icon, node, shared, state, storage, t, toast } from "/assets/web-core.js";
+import { LOCALE, api, el, flushUserSettings, hooks, icon, node, shared, state, storage, t, toast } from "/assets/web-core.js";
 import { loadFolders, renderFolders } from "/assets/web-folders.js";
 import { openFolder, renderList } from "/assets/web-list.js";
 import { clearReading } from "/assets/web-reader.js";
-import { labelled } from "/assets/web-calendar.js";
+import { labelled, showView } from "/assets/web-calendar.js";
+import { tdState } from "/assets/web-todo.js";
 import { streamAbort, streamMail } from "/assets/web-shell.js";
 // ---- sign-in -------------------------------------------------------------
 
@@ -563,11 +564,22 @@ function saveImpersonation(admin) {
 // `impersonatedBy`: the admin from the sign-in answer, so the banner never
 // waits for (or depends on) /mail/prefs.
 export function startSession(token, address, impersonatedBy) {
+  const previous = state.address;
+  storage("set", token);
+  if (address) storage("set-address", address);
+  saveImpersonation(impersonatedBy || null);
+  // Someone else after an expired session: nothing of the last user (an open
+  // draft, a view, a list choice) may reach the new mailbox. The draft is
+  // dropped before the new token is in use, so no save sends it with it.
+  if (previous && address && previous.toLowerCase() !== address.toLowerCase()) {
+    dropPreviousUser();
+    // A fresh page when the saved token signs them in again.
+    if (storage("get") === token) return window.location.reload();
+  }
   state.token = token;
   state.address = address || "";
   state.impersonatedBy = impersonatedBy || null;
-  storage("set", token);
-  saveImpersonation(state.impersonatedBy);
+  flushUserSettings();
   const overlay = el("web-signin");
   if (overlay) overlay.remove();
   document.body.classList.add("web--in");
@@ -586,6 +598,21 @@ export function startSession(token, address, impersonatedBy) {
   loadSharedMailboxes();
 }
 
+// The last user's draft, views and per-user choices, gone from this page.
+function dropPreviousUser() {
+  const pane = el("web-compose");
+  if (pane) {
+    if (pane.cleanup) pane.cleanup();
+    pane.remove();
+  }
+  el("web-settings")?.remove();
+  el("web-dialog-host").textContent = "";
+  showView("mail");
+  tdState.list = "myday";
+  state.folder = "INBOX";
+  state.search = null;
+}
+
 // Preferences of `token`'s session; an answer that arrives after that
 // session ended is dropped. Retried a few times when it fails.
 function loadPrefs(token, attempt) {
@@ -599,7 +626,11 @@ function loadPrefs(token, attempt) {
       state.folderPolicies = prefs.folder_policies || {};
       if (state.folders.length) renderFolders();
       if (state.messages.length) renderList();
-      if (!state.address && prefs.address) state.address = prefs.address;
+      if (!state.address && prefs.address) {
+        state.address = prefs.address;
+        storage("set-address", prefs.address);
+        flushUserSettings();
+      }
       el("web-me-name").textContent = prefs.display_name || prefs.mailbox_name || state.address || t("Signed in");
       if (prefs.impersonated_by) {
         state.impersonatedBy = prefs.impersonated_by;
@@ -685,6 +716,12 @@ function switchMailbox(address) {
 }
 
 export async function signOut(revoke) {
+  // Unsaved edits of an open message go to Drafts while the session works.
+  const pane = el("web-compose");
+  if (revoke && state.token && pane) {
+    if (pane.saveNow) await pane.saveNow();
+    if (pane.cleanup) pane.cleanup();
+  }
   // Signing out also ends this browser's new-mail pushes (the next user here starts without).
   if (revoke && state.token && "serviceWorker" in navigator) {
     const push = await navigator.serviceWorker.getRegistration("/web/").then((r) => r && r.pushManager && r.pushManager.getSubscription()).catch(() => null);
@@ -706,6 +743,10 @@ export async function signOut(revoke) {
   shared.knownSenders = null;
   shared.contactsCache = [];
   storage("clear");
+  // Signing out: a fresh page, so no view (calendar, people, tasks), draft
+  // or settings pane of this user stays in the tab. An expired session
+  // keeps the page: the same user signs back in to an open draft.
+  if (revoke) return window.location.reload();
   document.body.classList.remove("web--in");
   el("web-me-name").textContent = t("Not signed in");
   el("web-nav").textContent = "";

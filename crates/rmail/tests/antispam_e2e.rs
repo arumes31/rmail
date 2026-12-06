@@ -432,7 +432,7 @@ async fn gray_classifier_with_spam_llm_is_quarantined() {
 }
 
 #[tokio::test]
-async fn gray_classifier_with_unreachable_llm_is_degraded_not_clean() {
+async fn gray_classifier_with_unreachable_llm_is_held_not_clean() {
     let snapshot = clean_snapshot();
     let (classifier, server) = spawn_classifier(0.50, 0.0).await;
     let llm = closed_endpoint(LLM_PATH).await;
@@ -440,15 +440,39 @@ async fn gray_classifier_with_unreachable_llm_is_degraded_not_clean() {
 
     let outcome = evaluate(&config, &snapshot).await.expect("evaluate");
 
-    assert_eq!(outcome.verdict, Verdict::Suspect);
-    assert_eq!(outcome.verdict.disposition(), Disposition::StampOnly);
-    assert_ne!(outcome.verdict, Verdict::Clean);
+    // Not delivered on the tier-1 score alone: the caller holds and retries.
+    assert!(matches!(
+        outcome.verdict,
+        Verdict::Unavailable {
+            tier: Tier::Llm,
+            ..
+        }
+    ));
     assert!(outcome.evidence.tier2_invoked);
     assert!(outcome.evidence.degraded);
     assert!(outcome.evidence.llm.is_none());
     assert!(outcome.evidence.classifier.is_some());
 
     wait_for_server(server).await;
+}
+
+#[tokio::test]
+async fn gray_classifier_with_a_broken_llm_answer_is_suspect_not_held() {
+    let snapshot = clean_snapshot();
+    let (classifier, classifier_server) = spawn_classifier(0.50, 0.0).await;
+    let (llm, llm_server) =
+        spawn_sidecar(LLM_PATH, FakeReply::ok(b"{\"content\":\"no\"}".to_vec()), 1).await;
+    let config = config_with(Some(classifier), Some(llm));
+
+    let outcome = evaluate(&config, &snapshot).await.expect("evaluate");
+
+    // A retry would get the same answer: delivered on the tier-1 score.
+    assert_eq!(outcome.verdict, Verdict::Suspect);
+    assert!(outcome.evidence.degraded);
+    assert!(outcome.evidence.tier2_invoked);
+
+    wait_for_server(classifier_server).await;
+    wait_for_server(llm_server).await;
 }
 
 #[tokio::test]
@@ -460,8 +484,13 @@ async fn degraded_low_gray_edge_never_becomes_clean() {
 
     let outcome = evaluate(&config, &snapshot).await.expect("evaluate");
 
-    assert_eq!(outcome.verdict, Verdict::Suspect);
-    assert_ne!(outcome.verdict, Verdict::Clean);
+    assert!(matches!(
+        outcome.verdict,
+        Verdict::Unavailable {
+            tier: Tier::Llm,
+            ..
+        }
+    ));
     assert!(outcome.evidence.degraded);
     assert!(outcome.evidence.tier2_invoked);
 

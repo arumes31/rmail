@@ -774,7 +774,12 @@ fn create_one(
             &[],
         ));
     }
-    block_on(vet_url(&url)).map_err(|text| bad(&format!("url refused: {text}"), "url"))?;
+    // The reason stays in the log: it would tell the client what a host
+    // name resolves to from here.
+    block_on(vet_url(&url)).map_err(|text| {
+        eprintln!("rmail: push subscription url refused: {text}");
+        bad("url refused", "url")
+    })?;
     let id = crate::util::random_hex(12)
         .map(|hex| format!("P{hex}"))
         .ok_or_else(unavailable)?;

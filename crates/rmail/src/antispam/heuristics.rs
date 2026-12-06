@@ -462,10 +462,14 @@ fn host_is_shortener(host: &str) -> bool {
 /// directory prefix.
 fn extensions(name: &str) -> (Option<&str>, Option<&str>) {
     let file = name.rsplit(['/', '\\']).next().unwrap_or("");
+    // Windows drops trailing dots and spaces when it saves the file.
+    let file = file.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     let Some((stem, last)) = file.rsplit_once('.') else {
         return (None, None);
     };
+    // An empty segment (`a.pdf..zip`) does not separate the two extensions.
     let second = stem
+        .trim_end_matches('.')
         .rsplit_once('.')
         .and_then(|(_, extension)| clean_extension(extension));
     (second, clean_extension(last))
@@ -700,6 +704,25 @@ mod tests {
         });
         assert!(!safe.signals.executable_attachment);
         assert!(!safe.signals.double_extension_attachment);
+
+        for name in [
+            "invoice.exe.",
+            "invoice.pdf.exe. ",
+            "invoice.pdf.exe . .",
+            "invoice.exe.\t",
+            "invoice.exe.\u{a0}",
+        ] {
+            let report = analyze_parts(SnapshotParts {
+                attachments: vec![attachment(name)],
+                ..SnapshotParts::default()
+            });
+            assert!(report.signals.executable_attachment, "{name}");
+        }
+        let report = analyze_parts(SnapshotParts {
+            attachments: vec![attachment("invoice.pdf..zip")],
+            ..SnapshotParts::default()
+        });
+        assert!(report.signals.double_extension_attachment);
     }
 
     #[test]

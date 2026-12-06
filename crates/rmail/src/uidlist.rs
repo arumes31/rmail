@@ -64,9 +64,10 @@ fn parse(text: &str) -> Option<Parsed> {
     }
     let (mut validity, mut next, mut extra_header) = (None, 1u32, Vec::new());
     for field in header {
-        match field.split_at(1) {
-            ("V", value) => validity = value.parse().ok().filter(|v| *v != 0),
-            ("N", value) => next = value.parse().ok()?,
+        // Checked: a field starting with a multi-byte character is just unknown.
+        match field.split_at_checked(1) {
+            Some(("V", value)) => validity = value.parse().ok().filter(|v| *v != 0),
+            Some(("N", value)) => next = value.parse().ok()?,
             _ => extra_header.push(field.to_owned()),
         }
     }
@@ -288,6 +289,9 @@ impl<'a> Lock<'a> {
         self.file = None;
         fs::rename(self.path(), self.directory.join(self.name))
             .map_err(|_| UidListError::Unavailable)?;
+        // Durable before a UID from this list reaches a client: an older list
+        // coming back after a crash would hand the same UID to another message.
+        crate::util::sync_dir(self.directory);
         self.committed = true;
         Ok(())
     }
@@ -381,6 +385,13 @@ mod tests {
         assert_eq!(map.next, 2);
         let text = fs::read_to_string(dir.path().join(FILE)).unwrap();
         assert!(!text.contains(":b"), "{text}");
+    }
+
+    #[test]
+    fn a_header_field_starting_with_a_multibyte_character_is_kept_not_a_panic() {
+        let parsed = parse("3 V7 N2 \u{e9}x\n1 :a\n").unwrap();
+        assert_eq!((parsed.validity, parsed.next), (7, 2));
+        assert_eq!(parsed.extra_header, vec!["\u{e9}x".to_owned()]);
     }
 
     #[test]

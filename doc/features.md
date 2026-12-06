@@ -30,7 +30,9 @@
   that one message to that recipient, trains it as ham, and works once.
   Phishing verdicts, mail-rule (admin policy) holds, imported entries and
   entries held before this marker existed get no link and the endpoint
-  refuses them; mail-rule holds show as reason `policy`.
+  refuses them; mail-rule holds show as reason `policy`. The same holds for
+  a signed-in user: they release their own spam-filter holds and can see
+  and delete the others, which only an administrator releases.
 - **Login protection**: failed logins count per client and account
   (throttle) and per address (IMAP/ManageSieve bans). Password spraying is
   detected over IMAP, SMTP AUTH, webmail, ManageSieve, DAV and ActiveSync:
@@ -48,7 +50,18 @@
   per-domain quotas. ManageSieve keeps inactive scripts too (under
   `SIEVE_STORE_DIR/managesieve/`); only the active one runs at delivery. A
   stored script that no longer validates is skipped with a log line (that
-  mailbox gets plain delivery) instead of stopping the server.
+  mailbox gets plain delivery) instead of stopping the server. A script
+  whose `redirect` target is not an address, or that nests deeper than
+  delivery can run, is refused on upload. Oversized message headers are cut
+  for the filter (1000 fields, 64 KiB each), so the script still runs.
+  A mailbox holds at most 64 folders: `CREATE` beyond that is refused, and a
+  `fileinto` to a new folder beyond it is kept in INBOX. Mail to an alias
+  reaches every member that can take it. If a member fails, the message as
+  a whole is deferred (when any member failed temporarily) or refused, and
+  a retry stores no second copy for the members that already have it. A quota can only be set for an address a
+  mailbox can have, and a stored entry that is not one is skipped with a
+  log line. A safe sender does not exempt mail this server found forged
+  (`dmarc=fail`).
   IMAP extensions: CONDSTORE/QRESYNC (mod-sequences in `rmail-modseq` per
   folder, assigned when a listing sees a flag change or expunge by any
   writer: IMAP, webmail, ActiveSync, delivery, Sieve, admin tools),

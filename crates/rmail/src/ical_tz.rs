@@ -382,7 +382,10 @@ pub fn file_zone(text: &str, tzid: &str) -> Option<TimeZone> {
         let day = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"]
             .iter()
             .position(|d| *d == day)?;
-        let time = start.get(9..15)?;
+        // Digits only: the fixed slices below must fall on char boundaries.
+        let time = start
+            .get(9..15)
+            .filter(|t| t.bytes().all(|b| b.is_ascii_digit()))?;
         Some(format!(
             "M{month}.{week}.{day}/{}:{}:{}",
             &time[..2],
@@ -582,6 +585,10 @@ mod tests {
         assert_eq!(tz.to_offset(at).seconds(), 9 * 3600);
         assert!(file_zone(&text, "Other Zone").is_none());
         assert!(file_zone("", "Europe/Vienna").is_some());
+        // A change time that is not six digits: no zone, no panic.
+        let odd = text.replacen("T030000", "T0\u{e9}000", 1);
+        assert_ne!(odd, text);
+        assert!(file_zone(&odd, "Custom Zone").is_none());
     }
 
     #[test]

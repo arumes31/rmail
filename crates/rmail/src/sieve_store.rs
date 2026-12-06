@@ -46,7 +46,8 @@ impl fmt::Display for SieveStoreError {
 impl std::error::Error for SieveStoreError {}
 
 pub struct SieveScripts {
-    scripts: BTreeMap<String, Script>,
+    /// Shared, so a one-script change copies pointers, not every script.
+    scripts: BTreeMap<String, std::sync::Arc<Script>>,
 }
 
 impl fmt::Debug for SieveScripts {
@@ -66,7 +67,7 @@ impl SieveScripts {
     }
 
     pub fn get(&self, address: &str) -> Option<&Script> {
-        self.scripts.get(&normalize(address).ok()?)
+        self.scripts.get(&normalize(address).ok()?).map(|s| &**s)
     }
 
     pub fn len(&self) -> usize {
@@ -141,7 +142,7 @@ impl SieveScripts {
                 skip(&name, SieveStoreError::Unsupported);
                 continue;
             }
-            scripts.insert(address, script);
+            scripts.insert(address, std::sync::Arc::new(script));
             if scripts.len() > MAX_SCRIPTS {
                 return Err(SieveStoreError::TooMany);
             }
@@ -233,6 +234,9 @@ impl SieveLibrary {
 
     /// Re-read the directory; on failure the previous scripts stay active.
     pub fn reload(&self) -> Result<(), SieveStoreError> {
+        // Held over read and install: a write in between would be undone by
+        // this older snapshot (a deleted script would keep running).
+        let _guard = self.write_guard();
         let scripts = SieveScripts::load(&self.root)?;
         if let Ok(mut current) = self.current.write() {
             *current = std::sync::Arc::new(scripts);
@@ -293,9 +297,32 @@ impl SieveLibrary {
             .validate(text.as_bytes())
             .map_err(|_| SieveStoreError::InvalidScript)?;
         check_supported(&script).map_err(|_| SieveStoreError::Unsupported)?;
+        // Before the write: a file past the limit would fail every later full load.
+        let current = self.current();
+        if current.get(&normalize(address)?).is_none() && current.scripts.len() >= MAX_SCRIPTS {
+            return Err(SieveStoreError::TooMany);
+        }
         crate::util::write_atomic(&path, text.as_bytes(), 0o600)
             .map_err(|_| SieveStoreError::Io)?;
-        self.reload()
+        self.change(address, Some(script))
+    }
+
+    /// Put (or drop) one address's script in the loaded set. Re-reading the
+    /// whole directory per write let one user make the server parse every
+    /// script over and over; [`reload_loop`] still picks up outside changes.
+    fn change(&self, address: &str, script: Option<Script>) -> Result<(), SieveStoreError> {
+        let address = normalize(address)?;
+        let mut current = self.current.write().map_err(|_| SieveStoreError::Io)?;
+        let mut scripts = current.scripts.clone();
+        match script {
+            Some(script) => scripts.insert(address, std::sync::Arc::new(script)),
+            None => scripts.remove(&address),
+        };
+        if scripts.len() > MAX_SCRIPTS {
+            return Err(SieveStoreError::TooMany);
+        }
+        *current = std::sync::Arc::new(SieveScripts { scripts });
+        Ok(())
     }
 
     fn state_file(&self, address: &str) -> Result<std::path::PathBuf, SieveStoreError> {
@@ -356,7 +383,7 @@ impl SieveLibrary {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(SieveStoreError::Io),
         }
-        self.reload()
+        self.change(address, None)
     }
 }
 
@@ -449,8 +476,33 @@ fileinto \"Archive\";
                 .get("ann@example.test")
                 .is_some()
         );
+        // A full reload takes the write lock too, and agrees with the writes.
+        library.reload().unwrap();
+        assert!(library.current().get("ann@example.test").is_some());
         library.remove("ann@example.test").unwrap();
         assert!(library.current().get("ann@example.test").is_none());
+        library.reload().unwrap();
+        assert!(library.current().get("ann@example.test").is_none());
+    }
+
+    #[test]
+    fn a_new_script_past_the_limit_is_refused_before_it_is_written() {
+        let directory = root();
+        let library = SieveLibrary::shared(directory.path()).unwrap();
+        library.write("ann@example.test", "keep;\n").unwrap();
+        let script = library.current().scripts["ann@example.test"].clone();
+        let mut scripts = library.current().scripts.clone();
+        for index in scripts.len()..MAX_SCRIPTS {
+            scripts.insert(format!("u{index}@example.test"), script.clone());
+        }
+        *library.current.write().unwrap() = std::sync::Arc::new(SieveScripts { scripts });
+        assert_eq!(
+            library.write("new@example.test", "keep;\n"),
+            Err(SieveStoreError::TooMany)
+        );
+        assert!(!directory.path().join("new@example.test.sieve").exists());
+        // Replacing an existing script is still allowed at the limit.
+        library.write("ann@example.test", "discard;\n").unwrap();
     }
 
     use super::*;

@@ -20,6 +20,7 @@
 //! OUTBOUND_BIND_V4=192.0.2.10          (source address; default: any)
 //! OUTBOUND_BIND_V6=2001:db8::10        (source address; default: any)
 //! OUTBOUND_IPV6=on|off                 (default on; off skips AAAA targets)
+//! OUTBOUND_ALLOW_PRIVATE_MX=on|off     (default off; on delivers to MX hosts in private networks)
 //! QUEUE_EXPIRY_SECS=432000             (3600..2592000; bounce after this)
 //! QUEUE_MAX_RETRY_SECS=14400           (300..86400; backoff cap)
 //! ```
@@ -456,7 +457,16 @@ impl QueueService {
             worker_limits: WorkerLimits {
                 max_jobs_per_cycle: max_jobs,
             },
-            outbound_limits: OutboundLimits::default(),
+            outbound_limits: OutboundLimits {
+                allow_private_targets: match lookup("OUTBOUND_ALLOW_PRIVATE_MX").as_deref() {
+                    None | Some("" | "off") => false,
+                    Some("on") => true,
+                    Some(_) => {
+                        return Err(ServiceConfigError::Invalid("OUTBOUND_ALLOW_PRIVATE_MX"));
+                    }
+                },
+                ..OutboundLimits::default()
+            },
             tls,
             dsn,
         };
@@ -465,7 +475,10 @@ impl QueueService {
         if mta_sts {
             let source = crate::mta_sts::HttpsPolicySource::new(resolver.clone())
                 .map_err(|_| ServiceConfigError::Client)?;
-            client = client.with_mta_sts(Arc::new(crate::mta_sts::MtaSts::new(Arc::new(source))));
+            // Beside `jobs/`, so the policies outlive a restart.
+            let cache = crate::mta_sts::MtaSts::new(Arc::new(source))
+                .with_cache_file(spool.root().join("mta-sts-cache"));
+            client = client.with_mta_sts(Arc::new(cache));
         }
         Ok(Some(Self {
             spool,
@@ -1153,12 +1166,15 @@ ORGANIZER:mailto:ann@local.test\r\nATTENDEE:mailto:room@local.test\r\nEND:VEVENT
             ("OUTBOUND_BIND_V4", "192.0.2.10"),
             ("OUTBOUND_BIND_V6", "2001:db8::10"),
             ("OUTBOUND_IPV6", "off"),
+            ("OUTBOUND_ALLOW_PRIVATE_MX", "on"),
         ]);
+        assert!(!service.config().outbound_limits.allow_private_targets);
         let service = QueueService::from_lookup(root.path(), "mail.example.test", |key| {
             tuned.get(key).map(|value| (*value).to_owned())
         })
         .unwrap()
         .unwrap();
+        assert!(service.config().outbound_limits.allow_private_targets);
         let policy = service.config().queue_policy;
         assert_eq!(
             (policy.expiry_secs, policy.max_retry_secs),
@@ -1180,6 +1196,7 @@ ORGANIZER:mailto:ann@local.test\r\nATTENDEE:mailto:room@local.test\r\nEND:VEVENT
             ("OUTBOUND_BIND_V4", "2001:db8::1"),
             ("OUTBOUND_BIND_V6", "192.0.2.1"),
             ("OUTBOUND_IPV6", "no"),
+            ("OUTBOUND_ALLOW_PRIVATE_MX", "yes"),
             ("QUEUE_EXPIRY_SECS", "60"),
             ("QUEUE_MAX_RETRY_SECS", "100"),
             // A 300 s backoff cap cannot span the 5-day expiry in 100 attempts.
