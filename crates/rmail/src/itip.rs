@@ -186,9 +186,8 @@ fn event_lines(lines: &[String]) -> Vec<&str> {
     out
 }
 
-/// Lines of the master VEVENT (no RECURRENCE-ID), else of the first VEVENT
-/// (alarms excluded).
-fn master_lines(lines: &[String]) -> Vec<&str> {
+/// The lines of each VEVENT (alarms excluded).
+fn vevents(lines: &[String]) -> Vec<Vec<&str>> {
     let mut events: Vec<Vec<&str>> = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     for line in lines {
@@ -211,6 +210,13 @@ fn master_lines(lines: &[String]) -> Vec<&str> {
             _ => {}
         }
     }
+    events
+}
+
+/// Lines of the master VEVENT (no RECURRENCE-ID), else of the first VEVENT
+/// (alarms excluded).
+fn master_lines(lines: &[String]) -> Vec<&str> {
+    let events = vevents(lines);
     let master = events
         .iter()
         .position(|e| !e.iter().any(|l| split_line(l).0 == "RECURRENCE-ID"))
@@ -256,12 +262,30 @@ fn organizer(lines: &[String]) -> Option<String> {
     })
 }
 
-/// The ORGANIZER address, whoever schedules the event.
+/// The ORGANIZER address, whoever schedules the event: that of the VEVENTs
+/// with the master's UID (the event [`event_value`] names; another event's
+/// organiser must not pass for this one's). None when they disagree.
 pub(crate) fn organizer_address(lines: &[String]) -> Option<String> {
-    event_lines(lines).into_iter().find_map(|line| {
+    let value = |event: &[&str], key: &str| {
+        event.iter().find_map(|line| {
+            let (name, _, value) = split_line(line);
+            (name == key).then(|| value.trim().to_owned())
+        })
+    };
+    let events = vevents(lines);
+    let uid = event_value(lines, "UID");
+    let mut organizer: Option<String> = None;
+    for line in events.iter().filter(|e| value(e, "UID") == uid).flatten() {
         let (name, _, value) = split_line(line);
-        (name == "ORGANIZER").then(|| mailto(value)).flatten()
-    })
+        if name == "ORGANIZER" {
+            let address = mailto(value)?;
+            if organizer.as_ref().is_some_and(|o| *o != address) {
+                return None;
+            }
+            organizer = Some(address);
+        }
+    }
+    organizer
 }
 
 /// Attendees the server schedules, without duplicates.
@@ -1640,6 +1664,10 @@ fn proven_from(
     is_local: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let id = authserv_id?;
+    // One From only: DMARC may have judged another one than the first.
+    if crate::dkim::from_count(message) != 1 {
+        return None;
+    }
     let from = crate::dkim::from_address(message)?;
     let local = from
         .rsplit_once('@')
@@ -1683,7 +1711,9 @@ pub fn apply_update(
         return false;
     };
     // Trust before the calendar scan, so forged mail costs no file reads.
-    if crate::dkim::from_address(message).as_deref() != Some(organizer.as_str()) || owns(&organizer)
+    if crate::dkim::from_count(message) != 1
+        || crate::dkim::from_address(message).as_deref() != Some(organizer.as_str())
+        || owns(&organizer)
     {
         return false;
     }
@@ -2649,6 +2679,9 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
             &unproven,
         ]
         .concat();
+        // A second From: DMARC may have passed for that one.
+        let two = [b"From: bob@y.test\r\n".as_slice(), &proven].concat();
+        assert!(!with_rspamd(&two));
         assert!(with_rspamd(&proven));
         // A sender in a domain hosted here: submission checked the From.
         let local = reply_mail("lu@x.test", "lu@x.test", "TENTATIVE");
@@ -2794,6 +2827,27 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
         let refused = invite_path(dir.path(), "ann@x.test", &reused, &ids).unwrap_err();
         assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
         assert!(own.exists());
+        // Another event's organiser does not pass for this one's, whichever
+        // comes first; an event whose VEVENTs (or one VEVENT's lines) name
+        // two organisers has none.
+        let second = |lines: &str| {
+            let first =
+                format!("BEGIN:VEVENT\r\n{lines}\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:meet-1");
+            unfold(&reused.replacen("BEGIN:VEVENT\r\nUID:meet-1", &first, 1))
+        };
+        let other =
+            second("UID:other\r\nRECURRENCE-ID:20270201T100000Z\r\nORGANIZER:mailto:ann@x.test");
+        assert_eq!(organizer_address(&other).as_deref(), Some("eve@q.test"));
+        let two =
+            second("UID:meet-1\r\nRECURRENCE-ID:20270201T100000Z\r\nORGANIZER:mailto:ann@x.test");
+        assert_eq!(organizer_address(&two), None);
+        let twice = reused.replacen(
+            "ORGANIZER:mailto:eve@q.test",
+            "ORGANIZER:mailto:eve@q.test\r\nORGANIZER:mailto:ann@x.test",
+            1,
+        );
+        assert_ne!(twice, reused);
+        assert_eq!(organizer_address(&unfold(&twice)), None);
     }
 
     fn bob(a: &str) -> bool {
@@ -2934,6 +2988,9 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
             dir.path(),
             &organiser_mail("eve@q.test", Method::Request, &eve)
         ));
+        // A second From: DMARC may have passed for that one.
+        let two = [b"From: ann@x.test\r\n".as_slice(), &request].concat();
+        assert!(!update(dir.path(), &two));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
 
         // Bob's own meeting (as his alias), e.g. his REQUEST back via a list.
