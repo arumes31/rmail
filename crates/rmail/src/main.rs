@@ -758,6 +758,7 @@ async fn serve() -> Result<(), String> {
                     let listener = rmail::acme::http01::bounded(
                         listener,
                         rmail::acme::http01::MAX_CONNECTIONS,
+                        rmail::acme::http01::MAX_PER_CLIENT,
                         rmail::acme::http01::CONNECTION_LIFETIME,
                     );
                     services.spawn(async move {

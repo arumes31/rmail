@@ -1911,9 +1911,12 @@ fn archive_home_override(
     ) else {
         return Ok(());
     };
-    // Never move an allowed root (or the mail root) itself: other users live there.
+    // Never move an allowed root (or the mail root) itself: other users live
+    // there. Only a real directory is a home (a DKIM key file is not).
     let Some(home_dir) = maildir.parent().filter(|dir| {
-        dir.exists() && *dir != root && !home_roots.iter().any(|allowed| allowed.as_path() == *dir)
+        std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+            && *dir != root
+            && !home_roots.iter().any(|allowed| allowed.as_path() == *dir)
     }) else {
         return Ok(());
     };
@@ -2678,6 +2681,16 @@ mod tests {
             .unwrap()
             .collect();
         assert_eq!(archived.len(), 1);
+        // A home that is a file (a DKIM key beside the homes) stays put.
+        std::fs::write(homes.join("private"), b"key").unwrap();
+        super::archive_home_override(
+            &root,
+            std::slice::from_ref(&homes),
+            "private@example.test",
+            homes.join("private").to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(homes.join("private").is_file());
     }
 
     #[test]

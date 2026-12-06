@@ -517,11 +517,9 @@ fn walk(
         Some(hash) if metadata.len() <= remaining => (metadata.len(), hash),
         Some(_) => return Err(BackupError::TooLarge),
         None => match writer.store(path, remaining) {
-            // Gone between the stat above and the copy: skipped like one
-            // gone before it.
-            Err(BackupError::Io) if depth > 0 && fs::symlink_metadata(path).is_err() => {
-                return Ok(());
-            }
+            // The source was gone when opened for the copy: skipped like one
+            // gone before the stat. Store write errors still fail the run.
+            Err(BackupError::Missing) if depth > 0 => return Ok(()),
             stored => stored?,
         },
     };
@@ -1029,7 +1027,11 @@ fn copy_hash(source: &Path, target: &Path, remaining: u64) -> Result<(u64, Strin
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let input = File::open(source).map_err(|_| BackupError::Io)?;
+    // Missing: the source itself is gone (nothing was written yet).
+    let input = File::open(source).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => BackupError::Missing,
+        _ => BackupError::Io,
+    })?;
     let mut output = options.open(target).map_err(|_| BackupError::Io)?;
     let result = hash_stream(input, Some(&mut output), remaining).and_then(|result| {
         output.sync_all().map_err(|_| BackupError::Io)?;
@@ -1279,6 +1281,25 @@ mod tests {
         )
         .unwrap();
         assert!(entries.is_empty());
+        // A failure on the store side is never taken for a vanished source.
+        let missing_store = root.path().join("no-such-store");
+        let mut broken = Writer {
+            store: &missing_store,
+            previous: Previous::new(),
+            dirty: BTreeSet::new(),
+        };
+        assert_eq!(
+            walk(
+                &maildir.join("new/message"),
+                "mail/example.test/alice/Maildir/new/message",
+                5,
+                BackupLimits::default(),
+                &mut broken,
+                &mut entries,
+                &mut summary,
+            ),
+            Err(BackupError::Io)
+        );
         assert_eq!(
             create(
                 &source,

@@ -1,19 +1,21 @@
--- New mailboxes may not be named like a DKIM key file. The shipped layout
--- keeps a domain's key files beside its mailboxes
--- (/data/domains/<domain>/private, selector and their .next staging names),
--- so a mailbox home of that name would collide with them. Existing rows can
--- still be updated. Body copied from 0039; only the reserved-name check
--- before the INSERT is new.
+-- No mailbox with storage may be named like a DKIM key file. The shipped
+-- layout keeps a domain's key files beside its mailboxes
+-- (/data/domains/<domain>/private, selector, public and the .next staging
+-- names, see dkim_admin.rs), so a mailbox home of that name would collide
+-- with them. Refused: creating such an address, and turning an existing
+-- redirect-only one into a mailbox. An existing mailbox stays updatable.
+-- Body copied from 0039; only the `reserved` checks are new.
 CREATE OR REPLACE FUNCTION rmail.admin_mailbox_upsert(p_address text, p_name text,
     p_password_hash text, p_disabled boolean, p_redirect_to text,
     p_redirect_only boolean, p_domain_admin boolean)
 RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-DECLARE gen rmail.identity_generations; n bigint; local text; dom text;
+DECLARE gen rmail.identity_generations; n bigint; local text; dom text; reserved boolean;
 BEGIN
     PERFORM rmail.admin_require_app();
     local:=split_part(p_address,'@',1);
     dom:=split_part(p_address,'@',2);
+    reserved:=local IN ('private','selector','public','private.next','selector.next');
     IF p_address IS NULL OR octet_length(p_address)>320
         OR p_address COLLATE "C" !~ '^[a-z0-9_%+-][a-z0-9._%+-]{0,63}@[^@]+$'
         OR position('..' in local)>0
@@ -30,6 +32,10 @@ BEGIN
             WHERE generation_id=gen.id AND name=dom) THEN
         RAISE EXCEPTION USING ERRCODE='23503',MESSAGE='unknown domain';
     END IF;
+    IF reserved AND p_redirect_only IS FALSE AND EXISTS (SELECT 1 FROM rmail.identity_users
+            WHERE generation_id=gen.id AND address=p_address AND redirect_only) THEN
+        RAISE EXCEPTION USING ERRCODE='22023',MESSAGE='reserved mailbox name';
+    END IF;
     UPDATE rmail.identity_users SET
             name=CASE WHEN p_name IS NULL THEN name ELSE nullif(p_name,'') END,
             password=coalesce(p_password_hash,password),
@@ -42,7 +48,7 @@ BEGIN
     IF FOUND THEN
         RETURN false;
     END IF;
-    IF local IN ('private','selector','private.next','selector.next') THEN
+    IF reserved THEN
         RAISE EXCEPTION USING ERRCODE='22023',MESSAGE='reserved mailbox name';
     END IF;
     IF p_password_hash IS NULL AND NOT coalesce(p_redirect_only,false) THEN

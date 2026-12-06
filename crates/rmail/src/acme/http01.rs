@@ -61,23 +61,35 @@ impl ChallengeTokens {
     }
 }
 
-/// Connections the dedicated http-01 listener serves at once, and how long
-/// one may live: a validation is one small request, answered from memory.
+/// Connections the dedicated http-01 listener serves at once, per client
+/// address, and how long one may live: a validation is one small request,
+/// answered from memory. The lifetime stays below the shutdown drain.
 pub const MAX_CONNECTIONS: usize = 64;
-pub const CONNECTION_LIFETIME: Duration = Duration::from_secs(15);
+pub const MAX_PER_CLIENT: usize = 8;
+pub const CONNECTION_LIFETIME: Duration = Duration::from_secs(10);
 
 /// A public port-80 listener for `axum::serve` that idle or slow clients
-/// cannot pile up on: at most `max` connections, each closed after `lifetime`.
+/// cannot pile up on: at most `max` connections (`per_client` from one
+/// address; more are closed at once), each closed after `lifetime`.
 pub struct Bounded {
     listener: TcpListener,
     permits: Arc<Semaphore>,
+    clients: Arc<crate::mx::PeerSlots>,
+    per_client: usize,
     lifetime: Duration,
 }
 
-pub fn bounded(listener: TcpListener, max: usize, lifetime: Duration) -> Bounded {
+pub fn bounded(
+    listener: TcpListener,
+    max: usize,
+    per_client: usize,
+    lifetime: Duration,
+) -> Bounded {
     Bounded {
         listener,
         permits: Arc::new(Semaphore::new(max)),
+        clients: Arc::default(),
+        per_client,
         lifetime,
     }
 }
@@ -87,15 +99,22 @@ impl axum::serve::Listener for Bounded {
     type Addr = std::net::SocketAddr;
 
     async fn accept(&mut self) -> (Conn, Self::Addr) {
-        // Further clients wait in the kernel backlog until a slot frees.
-        let permit = self.permits.clone().acquire_owned().await;
-        let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
-        let conn = Conn {
-            stream,
-            deadline: Box::pin(tokio::time::sleep(self.lifetime)),
-            _permit: permit.ok(),
-        };
-        (conn, addr)
+        loop {
+            // Further clients wait in the kernel backlog until a slot frees.
+            let permit = self.permits.clone().acquire_owned().await;
+            let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
+            // One address over its share is closed (dropped) at once.
+            let Some(slot) = self.clients.acquire(addr.ip(), self.per_client) else {
+                continue;
+            };
+            let conn = Conn {
+                stream,
+                deadline: Box::pin(tokio::time::sleep(self.lifetime)),
+                _permit: permit.ok(),
+                _slot: slot,
+            };
+            return (conn, addr);
+        }
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
@@ -107,6 +126,7 @@ pub struct Conn {
     stream: TcpStream,
     deadline: Pin<Box<Sleep>>,
     _permit: Option<OwnedSemaphorePermit>,
+    _slot: crate::mx::PeerSlot,
 }
 
 impl Conn {
@@ -225,7 +245,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let listener = bounded(listener, 1, Duration::from_millis(200));
+            let listener = bounded(listener, 1, 1, Duration::from_millis(200));
             axum::serve(listener, ChallengeTokens::default().router()).await
         });
         // The idle client holds the only slot until its lifetime ends.
@@ -245,6 +265,26 @@ mod tests {
         let closed = tokio::time::timeout(Duration::from_secs(10), idle.read_to_end(&mut rest))
             .await
             .unwrap();
+        assert!(closed.is_err() || rest.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn one_address_over_its_share_is_closed_at_once() {
+        use tokio::io::AsyncReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let listener = bounded(listener, 8, 1, Duration::from_secs(30));
+            axum::serve(listener, ChallengeTokens::default().router()).await
+        });
+        let _held = TcpStream::connect(addr).await.unwrap();
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        // Closed long before the 30 s lifetime: EOF or a reset.
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(5), extra.read_to_end(&mut rest))
+            .await
+            .expect("the extra connection was not closed");
         assert!(closed.is_err() || rest.is_empty());
         server.abort();
     }
