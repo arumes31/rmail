@@ -9,11 +9,14 @@
 //! `TlsPolicy::None` never upgrades, `Opportunistic` upgrades when STARTTLS is
 //! advertised *and* a config is present, and `Required` refuses plaintext
 //! delivery. Under `Opportunistic`, a peer that does not advertise STARTTLS gets
-//! cleartext at once; a refused STARTTLS or failed handshake falls through to
-//! the next target and otherwise defers with [`TLS_DEFERRAL_STATUS`] (the queue
-//! retries on [`crate::queue_spool::TLS_RETRY_DELAYS_SECS`]). Only callers that
-//! pass `cleartext_fallback` (all TLS retries used up) retry the same address
-//! in cleartext.
+//! cleartext at once, and a peer whose certificate does not verify (self-signed,
+//! expired, wrong name) is retried at once with TLS that skips verification
+//! (RFC 7435: encrypted beats cleartext). A refused STARTTLS, or a handshake
+//! that fails even then, falls through to the next target and otherwise defers
+//! with [`TLS_DEFERRAL_STATUS`] (the queue retries on
+//! [`crate::queue_spool::TLS_RETRY_DELAYS_SECS`]). Only callers that pass
+//! `cleartext_fallback` (all TLS retries used up) retry the same address in
+//! cleartext.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -38,10 +41,39 @@ pub const MAX_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
 pub const MAX_RECIPIENTS: usize = 1_000;
 /// Status prefix of a STARTTLS refusal or handshake failure.
 const STARTTLS_FAILED: &str = "4.7.0 STARTTLS";
+/// Its detail when the TLS handshake itself failed (certificate, protocol).
+const HANDSHAKE_FAILED: &str = "handshake failed";
 /// Write granularity for the per-chunk progress timeout.
 const WRITE_CHUNK_BYTES: usize = 64 * 1024;
 /// Overall cap for one write (100 MB at >= ~28 KB/s).
 const MAX_SEND_DURATION: Duration = Duration::from_secs(60 * 60);
+/// Addresses tried for one domain in one attempt, across all its MX hosts:
+/// a domain publishing dozens of slow hosts must not hold a delivery slot
+/// for each of them. The next attempt starts over with the best ones.
+const MAX_ADDRESSES_PER_ATTEMPT: usize = 5;
+/// One job stops starting new domains after this long; the recipients left
+/// are deferred to the next attempt.
+const JOB_BUDGET: Duration = Duration::from_secs(30 * 60);
+/// Pool key suffix of sessions whose certificate was not verified.
+const UNVERIFIED: &str = "-unverified";
+
+/// Longest one domain may take in one attempt: every reply timeout of a
+/// normal session fits (the final one alone is 10 minutes), plus time to
+/// send the message at >= 16 KiB/s.
+fn domain_deadline(message_bytes: usize) -> Duration {
+    Duration::from_secs(15 * 60 + message_bytes as u64 / (16 * 1024))
+}
+
+/// How [`SmtpClient::connect_once`] treats an advertised STARTTLS.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Starttls {
+    /// Upgrade and verify the certificate.
+    Verified,
+    /// Upgrade without verifying the certificate.
+    Unverified,
+    /// Stay in cleartext.
+    Skip,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SmtpClientLimits {
@@ -177,6 +209,8 @@ impl ConnectionPool {
 pub struct SmtpClient {
     ehlo_name: String,
     tls: Option<Arc<ClientConfig>>,
+    /// Like `tls` without certificate verification; `Opportunistic` only.
+    tls_unverified: Option<Arc<ClientConfig>>,
     limits: SmtpClientLimits,
     pool: Option<Arc<Mutex<ConnectionPool>>>,
     pool_policy: PoolPolicy,
@@ -247,9 +281,14 @@ impl SmtpClient {
         {
             return Err(ClientError::InvalidConfig);
         }
+        let tls_unverified = match &tls {
+            Some(_) => Some(unverified_tls()?),
+            None => None,
+        };
         Ok(Self {
             ehlo_name,
             tls,
+            tls_unverified,
             limits,
             pool: None,
             pool_policy: PoolPolicy::default(),
@@ -337,7 +376,25 @@ impl SmtpClient {
             config.with_root_certificates(roots).with_no_client_auth(),
         ))
     }
+}
 
+/// TLS that accepts any certificate (handshake signatures are still
+/// checked): no protection from an active attacker, but encryption against
+/// eavesdroppers for the many MX hosts with certificates that do not verify.
+fn unverified_tls() -> Result<Arc<ClientConfig>, ClientError> {
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ClientError::Tls)?;
+    Ok(Arc::new(
+        config
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(crate::imap_migration::AnyCertificate))
+            .with_no_client_auth(),
+    ))
+}
+
+impl SmtpClient {
     /// Deliver one domain's recipients through the plan's targets in order.
     /// `cleartext_fallback` lets `Opportunistic` retry an address in cleartext
     /// after a STARTTLS failure; without it such a failure defers.
@@ -417,17 +474,31 @@ impl SmtpClient {
             };
         }
         let mut last_reason = "4.4.1 no reachable target".to_owned();
-        for target in &plan.targets[..usable] {
+        let mut tried = 0;
+        'targets: for target in &plan.targets[..usable] {
             for address in &target.addresses {
                 if address.is_ipv6() && !self.source.ipv6 {
                     continue;
                 }
+                if tried == MAX_ADDRESSES_PER_ATTEMPT {
+                    break 'targets;
+                }
+                tried += 1;
                 let key = self.pool_key(&target.host, port, auth, tls, cleartext_fallback);
-                if let Some(pool) = &self.pool {
+                // Sessions with an unverified certificate are pooled apart:
+                // only `Opportunistic` ever stores or takes one.
+                let unverified_key = format!("{key}{UNVERIFIED}");
+                for key in [&key, &unverified_key] {
+                    let Some(pool) = &self.pool else {
+                        break;
+                    };
+                    if key == &unverified_key && tls != TlsPolicy::Opportunistic {
+                        break;
+                    }
                     let taken = pool
                         .lock()
                         .await
-                        .take(&key, Instant::now(), self.pool_policy);
+                        .take(key, Instant::now(), self.pool_policy);
                     if let Some(mut stream) = taken {
                         match self
                             .transaction(&mut *stream, sender, recipients, message)
@@ -463,18 +534,22 @@ impl SmtpClient {
                     )
                     .await
                 {
-                    Ok(mut stream) => match auth {
-                        Some(auth) => self.authenticate(&mut *stream, auth).await.map(|()| stream),
-                        None => Ok(stream),
+                    Ok((mut stream, verified)) => match auth {
+                        Some(auth) => self
+                            .authenticate(&mut *stream, auth)
+                            .await
+                            .map(|()| (stream, verified)),
+                        None => Ok((stream, verified)),
                     },
                     Err(failure) => Err(failure),
                 };
                 match connected {
-                    Ok(mut stream) => match self
+                    Ok((mut stream, verified)) => match self
                         .transaction(&mut *stream, sender, recipients, message)
                         .await
                     {
                         Ok(result) => {
+                            let key = if verified { key } else { unverified_key };
                             self.release(key, stream).await;
                             return DomainDelivery {
                                 target: Some(target.host.clone()),
@@ -544,7 +619,7 @@ impl SmtpClient {
             SessionFailure::Retryable(reason) | SessionFailure::Permanent(reason) => reason,
         };
         let mut stream = self
-            .connect_once(host, address, TlsPolicy::Required, true)
+            .connect_once(host, address, TlsPolicy::Required, Starttls::Verified)
             .await
             .map_err(reason)?;
         let result = self
@@ -577,22 +652,42 @@ impl SmtpClient {
         }
     }
 
+    /// The session and whether its certificate was verified (or it is the
+    /// cleartext the policy allows).
     async fn connect(
         &self,
         host: &str,
         address: SocketAddr,
         tls: TlsPolicy,
         cleartext_fallback: bool,
-    ) -> Result<Box<dyn AsyncStream>, SessionFailure> {
-        match self.connect_once(host, address, tls, true).await {
-            // A broken STARTTLS (refused, untrusted or expired certificate)
-            // defers on the queue's TLS schedule; only after it is used up may
-            // the same address be retried in cleartext.
-            Err(SessionFailure::Retryable(reason))
-                if tls == TlsPolicy::Opportunistic && reason.starts_with(STARTTLS_FAILED) =>
-            {
+    ) -> Result<(Box<dyn AsyncStream>, bool), SessionFailure> {
+        let first = self
+            .connect_once(host, address, tls, Starttls::Verified)
+            .await;
+        let Err(SessionFailure::Retryable(reason)) = &first else {
+            return first.map(|stream| (stream, true));
+        };
+        if tls != TlsPolicy::Opportunistic || !reason.starts_with(STARTTLS_FAILED) {
+            return first.map(|stream| (stream, true));
+        }
+        // A certificate that does not verify still encrypts: far better than
+        // the cleartext this policy would end up sending. `Required` (and
+        // with it MTA-STS enforce and relay sign-ins) never gets here.
+        let second = if reason.ends_with(HANDSHAKE_FAILED) {
+            self.connect_once(host, address, tls, Starttls::Unverified)
+                .await
+        } else {
+            first
+        };
+        match second {
+            // STARTTLS refused, or broken even without verification: defer on
+            // the queue's TLS schedule; only after it is used up may the same
+            // address be retried in cleartext.
+            Err(SessionFailure::Retryable(reason)) if reason.starts_with(STARTTLS_FAILED) => {
                 if cleartext_fallback {
-                    self.connect_once(host, address, tls, false).await
+                    self.connect_once(host, address, tls, Starttls::Skip)
+                        .await
+                        .map(|stream| (stream, true))
                 } else {
                     let detail = reason[STARTTLS_FAILED.len()..].trim_start();
                     Err(SessionFailure::Retryable(format!(
@@ -600,7 +695,7 @@ impl SmtpClient {
                     )))
                 }
             }
-            other => other,
+            other => other.map(|stream| (stream, false)),
         }
     }
 
@@ -609,7 +704,7 @@ impl SmtpClient {
         host: &str,
         address: SocketAddr,
         tls: TlsPolicy,
-        try_starttls: bool,
+        starttls: Starttls,
     ) -> Result<Box<dyn AsyncStream>, SessionFailure> {
         let mut tcp = io_timeout(
             self.limits.connect_timeout,
@@ -644,48 +739,54 @@ impl SmtpClient {
         }
 
         let capabilities = self.handshake(&mut tcp).await?;
-        let stream: Box<dyn AsyncStream> =
-            if capabilities.starttls && tls != TlsPolicy::None && try_starttls {
-                match &self.tls {
-                    Some(config) => {
-                        self.send(&mut tcp, b"STARTTLS\r\n").await?;
-                        let (code, _) = self.read_reply(&mut tcp).await?;
-                        if code != 220 {
-                            return Err(SessionFailure::Retryable(format!(
-                                "{STARTTLS_FAILED} refused {code}"
-                            )));
-                        }
-                        let server_name = ServerName::try_from(host.to_owned()).map_err(|_| {
-                            SessionFailure::Retryable("5.7.0 invalid TLS name".to_owned())
-                        })?;
-                        let connector = TlsConnector::from(config.clone());
-                        let upgraded = io_timeout(
-                            self.limits.io_timeout,
-                            connector.connect(server_name, tcp),
-                            "4.4.2 TLS handshake timeout",
-                        )
-                        .await
-                        .map_err(|_| {
-                            SessionFailure::Retryable(format!("{STARTTLS_FAILED} handshake failed"))
-                        })?;
-                        let mut boxed: Box<dyn AsyncStream> = Box::new(upgraded);
-                        self.ehlo(&mut *boxed).await?;
-                        boxed
-                    }
-                    None if tls == TlsPolicy::Required => {
-                        return Err(SessionFailure::Retryable(
-                            "5.7.10 TLS required but no trust store".to_owned(),
-                        ));
-                    }
-                    None => Box::new(tcp),
-                }
-            } else if tls == TlsPolicy::Required {
-                return Err(SessionFailure::Retryable(
-                    "5.7.10 STARTTLS not advertised".to_owned(),
-                ));
-            } else {
-                Box::new(tcp)
+        let stream: Box<dyn AsyncStream> = if capabilities.starttls
+            && tls != TlsPolicy::None
+            && starttls != Starttls::Skip
+        {
+            let config = match starttls {
+                Starttls::Unverified => &self.tls_unverified,
+                _ => &self.tls,
             };
+            match config {
+                Some(config) => {
+                    self.send(&mut tcp, b"STARTTLS\r\n").await?;
+                    let (code, _) = self.read_reply(&mut tcp).await?;
+                    if code != 220 {
+                        return Err(SessionFailure::Retryable(format!(
+                            "{STARTTLS_FAILED} refused {code}"
+                        )));
+                    }
+                    let server_name = ServerName::try_from(host.to_owned()).map_err(|_| {
+                        SessionFailure::Retryable("5.7.0 invalid TLS name".to_owned())
+                    })?;
+                    let connector = TlsConnector::from(config.clone());
+                    let upgraded = io_timeout(
+                        self.limits.io_timeout,
+                        connector.connect(server_name, tcp),
+                        "4.4.2 TLS handshake timeout",
+                    )
+                    .await
+                    .map_err(|_| {
+                        SessionFailure::Retryable(format!("{STARTTLS_FAILED} {HANDSHAKE_FAILED}"))
+                    })?;
+                    let mut boxed: Box<dyn AsyncStream> = Box::new(upgraded);
+                    self.ehlo(&mut *boxed).await?;
+                    boxed
+                }
+                None if tls == TlsPolicy::Required => {
+                    return Err(SessionFailure::Retryable(
+                        "5.7.10 TLS required but no trust store".to_owned(),
+                    ));
+                }
+                None => Box::new(tcp),
+            }
+        } else if tls == TlsPolicy::Required {
+            return Err(SessionFailure::Retryable(
+                "5.7.10 STARTTLS not advertised".to_owned(),
+            ));
+        } else {
+            Box::new(tcp)
+        };
 
         Ok(stream)
     }
@@ -935,6 +1036,28 @@ impl std::error::Error for ClientError {}
 
 /// Plan and deliver one queue job through the SMTP client, returning statuses in
 /// job recipient order.
+/// One domain's delivery under a deadline: a peer that answers just inside
+/// every single timeout must not hold a delivery slot for hours. Running out
+/// defers the recipients (a message the peer was about to accept may then
+/// arrive twice, as after any lost final reply).
+async fn within(
+    deadline: Duration,
+    recipients: &[String],
+    delivery: impl Future<Output = DomainDelivery>,
+) -> DomainDelivery {
+    match tokio::time::timeout(deadline, delivery).await {
+        Ok(delivery) => delivery,
+        Err(_) => DomainDelivery {
+            target: None,
+            statuses: statuses(
+                recipients,
+                RecipientOutcome::Deferred,
+                "4.4.2 delivery attempt timed out",
+            ),
+        },
+    }
+}
+
 pub async fn deliver_job(
     client: &SmtpClient,
     resolver: &dyn DnsResolver,
@@ -958,7 +1081,12 @@ pub async fn deliver_job(
         }
     };
     let mut statuses = Vec::with_capacity(job.recipients.len());
+    let started = Instant::now();
     for domain in &plan.domains {
+        // Domains left over are "not attempted" and retried with the job.
+        if started.elapsed() >= JOB_BUDGET {
+            break;
+        }
         let route = client.route_for(&domain.domain);
         let relay = match &route {
             Some(route) => Some(
@@ -1039,8 +1167,10 @@ pub async fn deliver_job(
             if recipients.is_empty() {
                 continue;
             }
-            let delivery = client
-                .deliver_domain_via(
+            let delivery = within(
+                domain_deadline(job.payload.len()),
+                &recipients,
+                client.deliver_domain_via(
                     target,
                     tls,
                     fallback,
@@ -1049,8 +1179,9 @@ pub async fn deliver_job(
                     &job.payload,
                     port,
                     auth,
-                )
-                .await;
+                ),
+            )
+            .await;
             statuses.extend(delivery.statuses.into_iter().map(|status| RecipientStatus {
                 target: delivery.target.clone(),
                 ..status
@@ -1093,30 +1224,8 @@ fn failure_statuses(
     failure: crate::outbound::DomainFailure,
     recipients: &[String],
 ) -> Vec<RecipientStatus> {
-    use crate::outbound::DomainFailure;
-    match failure {
-        DomainFailure::NullMx => statuses(recipients, RecipientOutcome::Failed, "5.1.10 null MX"),
-        DomainFailure::NxDomain => statuses(
-            recipients,
-            RecipientOutcome::Failed,
-            "5.1.2 recipient domain does not exist",
-        ),
-        DomainFailure::LoopsBack => statuses(
-            recipients,
-            RecipientOutcome::Failed,
-            "5.4.6 MX loops back to this host",
-        ),
-        DomainFailure::NoTargets => statuses(
-            recipients,
-            RecipientOutcome::Deferred,
-            "4.4.1 no reachable MX",
-        ),
-        DomainFailure::Resolver => statuses(
-            recipients,
-            RecipientOutcome::Deferred,
-            "4.4.1 DNS lookup failed",
-        ),
-    }
+    let (outcome, status) = failure.status();
+    statuses(recipients, outcome, status)
 }
 
 fn statuses(
@@ -2173,20 +2282,25 @@ max_age: 600
                 .unwrap();
             runtime.block_on(async move {
                 let listener = TcpListener::from_std(listener).unwrap();
-                let (mut stream, _) = listener.accept().await.unwrap();
-                stream.write_all(b"220 fake.test ESMTP\r\n").await.unwrap();
-                let line = read_line_async(&mut stream).await;
-                assert!(line.starts_with("EHLO "), "{line}");
-                stream
-                    .write_all(b"250-fake.test\r\n250-STARTTLS\r\n250 SIZE 10485760\r\n")
-                    .await
-                    .unwrap();
-                let line = read_line_async(&mut stream).await;
-                assert_eq!(line, "STARTTLS\r\n");
-                stream.write_all(b"220 ready\r\n").await.unwrap();
-                let acceptor = tokio_rustls::TlsAcceptor::from(config);
-                let tls = acceptor.accept(stream).await.unwrap();
-                tls_session(tls, accepted).await;
+                // One session after another; a client that rejects the
+                // certificate may come back.
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    stream.write_all(b"220 fake.test ESMTP\r\n").await.unwrap();
+                    let line = read_line_async(&mut stream).await;
+                    assert!(line.starts_with("EHLO "), "{line}");
+                    stream
+                        .write_all(b"250-fake.test\r\n250-STARTTLS\r\n250 SIZE 10485760\r\n")
+                        .await
+                        .unwrap();
+                    let line = read_line_async(&mut stream).await;
+                    assert_eq!(line, "STARTTLS\r\n");
+                    stream.write_all(b"220 ready\r\n").await.unwrap();
+                    let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
+                    if let Ok(tls) = acceptor.accept(stream).await {
+                        tls_session(tls, accepted.clone()).await;
+                    }
+                }
             });
         });
         FakeServer { address }
@@ -2243,6 +2357,8 @@ max_age: 600
                     }
                 }
                 stream.write_all(b"250 2.0.0 done\r\n").await.unwrap();
+            } else if line == "RSET" {
+                stream.write_all(b"250 2.0.0 Ok\r\n").await.unwrap();
             } else if line == "QUIT" {
                 stream.write_all(b"221 bye\r\n").await.unwrap();
                 break;
@@ -2407,6 +2523,90 @@ max_age: 600
             },
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn untrusted_certificate_still_encrypts_under_opportunistic_only() {
+        // The client trusts another certificate than the one the server has.
+        let server = spawn_tls_server(tls_configs().0, vec!["alice@example.test".into()]);
+        let client = tls_client(server.address.port())
+            .with_pool(PoolPolicy::default())
+            .unwrap();
+        let domain = plan("mx.test", 10, "127.0.0.1");
+        let recipients = ["alice@example.test".to_owned()];
+        let send = |tls| {
+            client.deliver_domain(
+                &domain,
+                tls,
+                false,
+                "sender@example.org",
+                &recipients,
+                b"Subject: x\r\n\r\nbody\r\n",
+            )
+        };
+        let required = send(TlsPolicy::Required).await;
+        assert_eq!(required.statuses[0].outcome, RecipientOutcome::Deferred);
+        assert_eq!(
+            required.statuses[0].status.as_deref(),
+            Some("4.7.0 STARTTLS handshake failed")
+        );
+        // The server only ever speaks SMTP inside TLS, so this was encrypted.
+        let opportunistic = send(TlsPolicy::Opportunistic).await;
+        assert_eq!(
+            opportunistic.statuses[0].outcome,
+            RecipientOutcome::Delivered,
+            "{:?}",
+            opportunistic.statuses
+        );
+        // The unverified session is pooled where `Required` never looks.
+        assert_eq!(client.idle_connections().await, 1);
+        let required = send(TlsPolicy::Required).await;
+        assert_eq!(required.statuses[0].outcome, RecipientOutcome::Deferred);
+        assert_eq!(client.idle_connections().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_domain_that_outlasts_its_deadline_is_deferred() {
+        let recipients = ["alice@example.test".to_owned()];
+        let late = within(
+            Duration::from_millis(10),
+            &recipients,
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(late.statuses[0].outcome, RecipientOutcome::Deferred);
+        assert_eq!(
+            late.statuses[0].status.as_deref(),
+            Some("4.4.2 delivery attempt timed out")
+        );
+        assert!(domain_deadline(0) > FINAL_REPLY_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn one_attempt_tries_a_bounded_number_of_addresses() {
+        let mut domain = plan("mx.test", 10, "127.0.0.1");
+        // Loopback addresses nothing listens on; the one after them would work.
+        let server = spawn_server(vec!["alice@example.test".into()], 250, false, 1);
+        domain.targets[0].addresses = (1..=MAX_ADDRESSES_PER_ATTEMPT as u8)
+            .map(|last| IpAddr::from([127, 0, 0, last + 1]))
+            .collect();
+        domain.targets.push(OutboundTarget {
+            host: "mx2.test".into(),
+            preference: 20,
+            implicit: false,
+            addresses: vec![server.address.ip()],
+        });
+        let delivery = tls_client(server.address.port())
+            .deliver_domain(
+                &domain,
+                TlsPolicy::None,
+                false,
+                "sender@example.org",
+                &["alice@example.test".into()],
+                b"Subject: x\r\n\r\nbody\r\n",
+            )
+            .await;
+        assert_eq!(delivery.statuses[0].outcome, RecipientOutcome::Deferred);
     }
 
     #[tokio::test]

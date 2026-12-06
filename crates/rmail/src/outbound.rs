@@ -27,6 +27,10 @@ pub struct OutboundLimits {
     /// production (RFC 5321 §5.1 loop detection); test harnesses with fake
     /// servers on 127.0.0.1 turn it on.
     pub allow_local_targets: bool,
+    /// Keep private-network target addresses (`OUTBOUND_ALLOW_PRIVATE_MX`).
+    /// Off by default: a recipient domain's DNS must not steer this server
+    /// into the internal network. Relay routes are exempt either way.
+    pub allow_private_targets: bool,
 }
 
 impl Default for OutboundLimits {
@@ -36,6 +40,7 @@ impl Default for OutboundLimits {
             max_targets_per_domain: 16,
             max_addresses_per_target: 4,
             allow_local_targets: false,
+            allow_private_targets: false,
         }
     }
 }
@@ -75,6 +80,29 @@ pub enum DomainFailure {
     /// Every target address points back to this host (loopback, unspecified
     /// or link-local); permanent per RFC 5321 §5.1.
     LoopsBack,
+    /// Every target address is in a private network range and
+    /// `OUTBOUND_ALLOW_PRIVATE_MX` is off; permanent.
+    PrivateNetwork,
+}
+
+impl DomainFailure {
+    /// The recipient status for this failure and whether it is permanent.
+    pub fn status(self) -> (RecipientOutcome, &'static str) {
+        match self {
+            Self::NullMx => (RecipientOutcome::Failed, "5.1.10 null MX"),
+            Self::NxDomain => (
+                RecipientOutcome::Failed,
+                "5.1.2 recipient domain does not exist",
+            ),
+            Self::LoopsBack => (RecipientOutcome::Failed, "5.4.6 MX loops back to this host"),
+            Self::PrivateNetwork => (
+                RecipientOutcome::Failed,
+                "5.4.4 MX resolves only to private network addresses",
+            ),
+            Self::NoTargets => (RecipientOutcome::Deferred, "4.4.1 no reachable MX"),
+            Self::Resolver => (RecipientOutcome::Deferred, "4.4.1 DNS lookup failed"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,10 +202,10 @@ async fn plan_domain(
                     failure: Some(DomainFailure::NullMx),
                 };
             }
-            let (targets, looped) = mx_targets(records, resolver, limits).await;
+            let (targets, dropped) = mx_targets(records, resolver, limits).await;
             DomainPlan {
                 domain: domain.to_owned(),
-                failure: empty_failure(targets.is_empty(), looped),
+                failure: empty_failure(targets.is_empty(), dropped),
                 targets,
             }
         }
@@ -200,11 +228,11 @@ async fn mx_targets(
     mut records: Vec<MxRecord>,
     resolver: &dyn DnsResolver,
     limits: OutboundLimits,
-) -> (Vec<OutboundTarget>, bool) {
+) -> (Vec<OutboundTarget>, Option<DomainFailure>) {
     records.sort_by_key(|record| record.preference);
     let mut targets: Vec<OutboundTarget> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    let mut looped = false;
+    let mut dropped = None;
     for record in records {
         if targets.len() >= limits.max_targets_per_domain {
             break;
@@ -218,8 +246,8 @@ async fn mx_targets(
             continue;
         }
         seen.push(host.clone());
-        let (addresses, local) = resolve_addresses(resolver, &host, limits).await;
-        looped |= local;
+        let (addresses, refused) = resolve_addresses(resolver, &host, limits).await;
+        dropped = dropped.or(refused);
         if addresses.is_empty() {
             continue;
         }
@@ -230,15 +258,12 @@ async fn mx_targets(
             addresses,
         });
     }
-    (targets, looped)
+    (targets, dropped)
 }
 
-fn empty_failure(empty: bool, looped: bool) -> Option<DomainFailure> {
-    match (empty, looped) {
-        (false, _) => None,
-        (true, true) => Some(DomainFailure::LoopsBack),
-        (true, false) => Some(DomainFailure::NoTargets),
-    }
+/// Why a domain has no target: the reason addresses were refused, if any.
+fn empty_failure(empty: bool, dropped: Option<DomainFailure>) -> Option<DomainFailure> {
+    empty.then(|| dropped.unwrap_or(DomainFailure::NoTargets))
 }
 
 async fn implicit_target(
@@ -246,10 +271,10 @@ async fn implicit_target(
     resolver: &dyn DnsResolver,
     limits: OutboundLimits,
 ) -> DomainPlan {
-    let (addresses, looped) = resolve_addresses(resolver, domain, limits).await;
+    let (addresses, dropped) = resolve_addresses(resolver, domain, limits).await;
     DomainPlan {
         domain: domain.to_owned(),
-        failure: empty_failure(addresses.is_empty(), looped),
+        failure: empty_failure(addresses.is_empty(), dropped),
         targets: if addresses.is_empty() {
             Vec::new()
         } else {
@@ -263,11 +288,10 @@ async fn implicit_target(
     }
 }
 
-/// Resolve A then AAAA. Returns the bounded usable addresses and whether any
-/// address was dropped because it points back to this host.
 /// Plan for a relay route ("smarthost"): the relay host replaces the
 /// domain's MX targets. An IP literal is used as given; an unresolvable relay
-/// leaves no targets, so delivery defers instead of failing.
+/// leaves no targets, so delivery defers instead of failing. The admin chose
+/// the relay, so it may sit in a private network.
 pub async fn relay_plan(
     domain: &str,
     relay_host: &str,
@@ -275,6 +299,10 @@ pub async fn relay_plan(
     limits: OutboundLimits,
 ) -> DomainPlan {
     let host = relay_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let limits = OutboundLimits {
+        allow_private_targets: true,
+        ..limits
+    };
     let addresses = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
         Ok(ip) => vec![ip],
         Err(_) => resolve_addresses(resolver, &host, limits).await.0,
@@ -295,11 +323,14 @@ pub async fn relay_plan(
     }
 }
 
+/// Resolve A then AAAA. Returns the bounded usable addresses and why any
+/// address was refused (it points back to this host, or into a private
+/// network).
 async fn resolve_addresses(
     resolver: &dyn DnsResolver,
     host: &str,
     limits: OutboundLimits,
-) -> (Vec<IpAddr>, bool) {
+) -> (Vec<IpAddr>, Option<DomainFailure>) {
     let mut found = Vec::new();
     if let Ok(records) = resolver.a(host).await {
         found.extend(records.into_iter().map(IpAddr::V4));
@@ -308,16 +339,43 @@ async fn resolve_addresses(
         found.extend(records.into_iter().map(IpAddr::V6));
     }
     let mut addresses = Vec::new();
-    let mut looped = false;
+    let mut dropped = None;
     for address in found {
-        if !limits.allow_local_targets && is_local_address(address) {
-            looped = true;
-        } else if !addresses.contains(&address) {
-            addresses.push(address);
+        // Test harnesses with `allow_local_targets` keep every address.
+        let refused = if limits.allow_local_targets {
+            None
+        } else if is_local_address(address) {
+            Some(DomainFailure::LoopsBack)
+        } else if !limits.allow_private_targets && is_private_address(address) {
+            Some(DomainFailure::PrivateNetwork)
+        } else {
+            None
+        };
+        match refused {
+            // A loop is the more specific reason when both occur.
+            Some(DomainFailure::LoopsBack) => dropped = refused,
+            Some(_) => dropped = dropped.or(refused),
+            None if !addresses.contains(&address) => addresses.push(address),
+            None => {}
         }
     }
     addresses.truncate(limits.max_addresses_per_target);
-    (addresses, looped)
+    (addresses, dropped)
+}
+
+/// Addresses no public MX has: private (RFC 1918), shared (RFC 6598),
+/// unique-local, multicast and broadcast. A domain's DNS naming one would
+/// make this server open SMTP sessions into its own internal network.
+fn is_private_address(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64)
+        }
+        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_multicast(),
+    }
 }
 
 /// Addresses that can only reach this host (or its link): delivering there
@@ -386,25 +444,10 @@ pub fn apply_attempts(
                     ),
                 },
                 None => match plan.domain(&domain).and_then(|plan| plan.failure) {
-                    Some(DomainFailure::NullMx) => {
-                        (RecipientOutcome::Failed, Some("5.1.10 null MX".to_owned()))
+                    Some(failure) => {
+                        let (outcome, status) = failure.status();
+                        (outcome, Some(status.to_owned()))
                     }
-                    Some(DomainFailure::NxDomain) => (
-                        RecipientOutcome::Failed,
-                        Some("5.1.2 recipient domain does not exist".to_owned()),
-                    ),
-                    Some(DomainFailure::LoopsBack) => (
-                        RecipientOutcome::Failed,
-                        Some("5.4.6 MX loops back to this host".to_owned()),
-                    ),
-                    Some(DomainFailure::NoTargets) => (
-                        RecipientOutcome::Deferred,
-                        Some("4.4.1 no reachable MX".to_owned()),
-                    ),
-                    Some(DomainFailure::Resolver) => (
-                        RecipientOutcome::Deferred,
-                        Some("4.4.1 DNS lookup failed".to_owned()),
-                    ),
                     None => (
                         RecipientOutcome::Deferred,
                         Some("4.4.1 delivery not attempted".to_owned()),
@@ -551,7 +594,7 @@ mod tests {
             max_domains: 8,
             max_targets_per_domain: 4,
             max_addresses_per_target: 4,
-            allow_local_targets: false,
+            ..OutboundLimits::default()
         }
     }
 
@@ -701,6 +744,54 @@ mod tests {
     }
 
     #[test]
+    fn mx_in_a_private_network_is_refused_unless_allowed_and_relays_are_exempt() {
+        let resolver = FakeResolver::default()
+            .mx("inner.test", &[(10, "mx.inner.test")])
+            .a(
+                "mx.inner.test",
+                &[
+                    "10.0.0.5",
+                    "172.16.0.1",
+                    "192.168.1.1",
+                    "100.64.0.1",
+                    "224.0.0.1",
+                    "255.255.255.255",
+                ],
+            )
+            .aaaa("mx.inner.test", &["fd00::1", "::ffff:10.0.0.6", "ff02::1"])
+            .a("implicit-inner.test", &["192.168.7.7"])
+            .mx("mixed.test", &[(10, "mx.mixed.test")])
+            .a("mx.mixed.test", &["10.0.0.5", "192.0.2.1"]);
+        let job = make_job(&["a@inner.test", "b@implicit-inner.test", "c@mixed.test"]);
+        let plan = block_on(plan_deliveries(&job, &resolver, limits(), TlsPolicy::None)).unwrap();
+        assert_eq!(plan.domains[0].failure, Some(DomainFailure::PrivateNetwork));
+        assert_eq!(plan.domains[1].failure, Some(DomainFailure::PrivateNetwork));
+        assert_eq!(
+            plan.domains[2].targets[0].addresses,
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]
+        );
+        let results = apply_attempts(&job, &plan, &[]);
+        assert_eq!(results[0].outcome, RecipientOutcome::Failed);
+        assert_eq!(
+            results[0].status.as_deref(),
+            Some("5.4.4 MX resolves only to private network addresses")
+        );
+
+        // OUTBOUND_ALLOW_PRIVATE_MX keeps them; loopback stays refused.
+        let allowed = OutboundLimits {
+            allow_private_targets: true,
+            ..limits()
+        };
+        let plan = block_on(plan_deliveries(&job, &resolver, allowed, TlsPolicy::None)).unwrap();
+        assert!(plan.domains[0].failure.is_none());
+        assert!(plan.domains[1].failure.is_none());
+
+        // A relay route is the admin's choice and may be internal.
+        let relay = block_on(relay_plan("x.test", "mx.inner.test", &resolver, limits()));
+        assert!(!relay.targets[0].addresses.is_empty());
+    }
+
+    #[test]
     fn targets_and_addresses_are_bounded_and_deduplicated() {
         let resolver = FakeResolver::default()
             .mx(
@@ -729,7 +820,7 @@ mod tests {
                 max_domains: 2,
                 max_targets_per_domain: 2,
                 max_addresses_per_target: 2,
-                allow_local_targets: false,
+                ..OutboundLimits::default()
             },
             TlsPolicy::None,
         ))

@@ -17,8 +17,9 @@ use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject;
 use sha2::{Digest, Sha256};
 
-/// Header fields signed when present; `from` is also over-signed so a second
-/// `From:` cannot be added without breaking the signature.
+/// Header fields signed when present, each listed once more in `h=` than it
+/// occurs (RFC 6376 8.15), so a field of that name added later (a second
+/// `From:`, another `Content-Type:`) breaks the signature.
 const SIGNED_HEADERS: &[&str] = &[
     "from",
     "to",
@@ -33,8 +34,9 @@ const SIGNED_HEADERS: &[&str] = &[
     "content-type",
     "content-transfer-encoding",
 ];
-/// Listed once more in `h=` than they occur (RFC 6376 8.15).
-const OVERSIGNED_HEADERS: [&str; 4] = ["from", "reply-to", "cc", "subject"];
+/// Signed (and then over-signed) only when present: mailing lists add their
+/// own, which must not break the signature of a message that had none.
+const SIGNED_IF_PRESENT: [&str; 3] = ["sender", "list-unsubscribe", "list-unsubscribe-post"];
 const MAX_KEY_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,21 +211,25 @@ pub fn signature_header(
     let (headers, body) = split_message(message).ok_or(DkimError::InvalidMessage)?;
     let body_hash =
         base64::engine::general_purpose::STANDARD.encode(Sha256::digest(relaxed_body(body)));
-    let mut names: Vec<&str> = SIGNED_HEADERS
-        .iter()
-        .copied()
-        .filter(|name| {
-            headers
-                .iter()
-                .any(|field| field_name(field).eq_ignore_ascii_case(name))
-        })
-        .collect();
-    if !names.contains(&"from") {
+    let count = |name: &str| {
+        headers
+            .iter()
+            .filter(|field| field_name(field).eq_ignore_ascii_case(name))
+            .count()
+    };
+    if count("from") == 0 {
         return Err(DkimError::InvalidMessage);
     }
-    // Over-sign: one listing more than present, so a second From (or an
-    // added Reply-To/Cc/Subject when absent) breaks the signature.
-    names.extend(OVERSIGNED_HEADERS);
+    let mut names: Vec<&str> = Vec::new();
+    for name in SIGNED_HEADERS {
+        names.extend(std::iter::repeat_n(*name, count(name) + 1));
+    }
+    for name in SIGNED_IF_PRESENT {
+        let present = count(name);
+        if present > 0 {
+            names.extend(std::iter::repeat_n(name, present + 1));
+        }
+    }
     let unsigned = format!(
         "DKIM-Signature: v=1; a={}; c=relaxed/relaxed; d={domain}; s={selector};\r\n\tt={now}; h={};\r\n\tbh={body_hash};\r\n\tb=",
         key.algorithm(),
@@ -822,7 +828,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            header.contains("h=from:to:subject:from:reply-to:cc:subject;"),
+            header.contains("h=from:from:to:to:cc:subject:subject:date:message-id:reply-to:in-reply-to:references:mime-version:content-type:content-transfer-encoding;"),
             "{header}"
         );
         assert!(header.lines().all(|line| line.len() < 998));
@@ -840,6 +846,44 @@ mod tests {
             "To: a@b.example",
             "To: a@b.example\r\nReply-To: evil@x.example",
         );
+        assert!(!verify(
+            injected.as_bytes(),
+            &b64(RFC8463_ED25519_PUB),
+            false
+        ));
+        // Every signed name is over-signed: an added Content-Type or To breaks it too.
+        for added in ["Content-Type: text/html", "To: other@x.example"] {
+            let injected = format!("{header}{added}\r\n{message}");
+            assert!(
+                !verify(injected.as_bytes(), &b64(RFC8463_ED25519_PUB), false),
+                "{added}"
+            );
+        }
+        // A list may add its own List-Unsubscribe to a message that had none...
+        let listed = format!("{header}List-Unsubscribe: <https://l.example/u>\r\n{message}");
+        assert!(verify(listed.as_bytes(), &b64(RFC8463_ED25519_PUB), false));
+        // ...but one we sent is signed, and a second one breaks the signature.
+        let message = format!(
+            "List-Unsubscribe: <https://a.example/u>\r\nSender: s@football.example.com\r\n{message}"
+        );
+        let header = signature_header(
+            message.as_bytes(),
+            "football.example.com",
+            "brisbane",
+            &key,
+            1,
+        )
+        .unwrap();
+        assert!(
+            header.contains(":sender:sender:list-unsubscribe:list-unsubscribe;"),
+            "{header}"
+        );
+        assert!(verify(
+            format!("{header}{message}").as_bytes(),
+            &b64(RFC8463_ED25519_PUB),
+            false
+        ));
+        let injected = format!("{header}List-Unsubscribe: <https://evil.example/u>\r\n{message}");
         assert!(!verify(
             injected.as_bytes(),
             &b64(RFC8463_ED25519_PUB),
