@@ -21,6 +21,12 @@ use serde_json::json;
 use crate::admin_auth::AdminAuthorizer;
 use crate::spam_policy::{SpamSettings, SpamThresholds};
 
+type Client = Option<axum::Extension<crate::http_guard::ClientAddr>>;
+
+fn client_ip(client: Client) -> Option<std::net::IpAddr> {
+    client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip)
+}
+
 pub struct SpamAdminState {
     settings: Arc<SpamSettings>,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
@@ -174,6 +180,7 @@ async fn show_domains(State(state): State<Arc<SpamAdminState>>, headers: HeaderM
 async fn update_domains(
     State(state): State<Arc<SpamAdminState>>,
     headers: HeaderMap,
+    client: Client,
     Json(request): Json<std::collections::HashMap<String, crate::spam_policy::SpamThresholds>>,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
@@ -213,7 +220,7 @@ async fn update_domains(
             state.settings.invalidate();
             crate::admin_audit::record_global(
                 &headers,
-                None,
+                client_ip(client),
                 "antispam.domains",
                 crate::spam_policy::DOMAIN_OVERRIDES_KEY,
                 json!({ "domains": domains }),
@@ -316,6 +323,7 @@ async fn bayes(State(state): State<Arc<SpamAdminState>>, headers: HeaderMap) -> 
 async fn update(
     State(state): State<Arc<SpamAdminState>>,
     headers: HeaderMap,
+    client: Client,
     Json(thresholds): Json<SpamThresholds>,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
@@ -342,7 +350,7 @@ async fn update(
             state.settings.invalidate();
             crate::admin_audit::record_global(
                 &headers,
-                None,
+                client_ip(client),
                 "antispam.settings",
                 "antispam",
                 json!(thresholds),

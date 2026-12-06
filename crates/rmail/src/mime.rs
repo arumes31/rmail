@@ -290,6 +290,11 @@ fn latin9(byte: u8) -> char {
 
 /// Leaf parts of a message, bounded in depth and count.
 pub fn parts(message: &[u8]) -> Vec<Part> {
+    parts_decoding(message, |_| true, false).0
+}
+
+/// [`parts`], and whether its part or depth limit left content unread.
+pub fn parts_checked(message: &[u8]) -> (Vec<Part>, bool) {
     parts_decoding(message, |_| true, false)
 }
 
@@ -297,7 +302,7 @@ pub fn parts(message: &[u8]) -> Vec<Part> {
 /// `text/*` part counts as an attachment only with an explicit
 /// `Content-Disposition: attachment` (clients show the others inline).
 pub fn shown_text_parts(message: &[u8]) -> Vec<Part> {
-    let mut parts = parts_decoding(
+    let (mut parts, _) = parts_decoding(
         message,
         |media| media.is_empty() || media.starts_with("text/"),
         true,
@@ -319,14 +324,25 @@ pub fn text_parts(message: &[u8]) -> Vec<Part> {
         },
         false,
     )
+    .0
 }
 
 /// `shown`: only an explicit disposition makes a text leaf an attachment.
-fn parts_decoding(message: &[u8], decode: fn(&str) -> bool, shown: bool) -> Vec<Part> {
+/// Also says whether a limit cut the walk short.
+fn parts_decoding(message: &[u8], decode: fn(&str) -> bool, shown: bool) -> (Vec<Part>, bool) {
     let (head, body) = split(message);
     let mut out = Vec::new();
-    walk(&header_fields(head), body, 0, decode, shown, &mut out);
-    out
+    let mut truncated = false;
+    walk(
+        &header_fields(head),
+        body,
+        0,
+        decode,
+        shown,
+        &mut out,
+        &mut truncated,
+    );
+    (out, truncated)
 }
 
 fn walk(
@@ -336,8 +352,10 @@ fn walk(
     decode: fn(&str) -> bool,
     shown: bool,
     out: &mut Vec<Part>,
+    truncated: &mut bool,
 ) {
     if out.len() >= MAX_PARTS {
+        *truncated = true;
         return;
     }
     let content_type = header(headers, "content-type").unwrap_or("");
@@ -349,6 +367,7 @@ fn walk(
         .to_ascii_lowercase();
     if media_type.starts_with("multipart/") {
         if depth >= MAX_DEPTH {
+            *truncated = true;
             return;
         }
         let Some(boundary) = parameter(content_type, "boundary") else {
@@ -363,6 +382,7 @@ fn walk(
                 decode,
                 shown,
                 out,
+                truncated,
             );
         }
         return;

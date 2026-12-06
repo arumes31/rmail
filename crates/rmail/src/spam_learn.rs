@@ -55,29 +55,32 @@ impl Learner {
     /// shortcut: the callers name the account as their protocol knows it
     /// (login or address), so one mailbox may get a few times the cap.
     pub fn offer(&self, account: &str, spam: bool, message: &[u8]) {
-        if message.len() <= MAX_LEARN_BYTES && self.allowed(account) {
-            let queued = self.tx.try_send(Learn {
-                spam,
-                message: message.to_vec(),
-            });
-            if matches!(queued, Err(mpsc::error::TrySendError::Full(_))) {
-                lost(&DROPPED, "dropped: queue full");
-            }
-        }
-    }
-
-    fn allowed(&self, account: &str) -> bool {
-        if account.is_empty() {
-            return true;
+        if message.len() > MAX_LEARN_BYTES {
+            return;
         }
         let today = crate::util::unix_now() / 86_400;
         let mut trained = self.trained.lock().unwrap_or_else(|p| p.into_inner());
         if trained.0 != today {
             *trained = (today, HashMap::new());
         }
-        let count = trained.1.entry(account.to_ascii_lowercase()).or_insert(0);
-        *count = count.saturating_add(1);
-        *count <= DAILY_PER_ACCOUNT
+        let key = account.to_ascii_lowercase();
+        let count = trained.1.get(&key).copied().unwrap_or(0);
+        if !account.is_empty() && count >= DAILY_PER_ACCOUNT {
+            return;
+        }
+        let queued = self.tx.try_send(Learn {
+            spam,
+            message: message.to_vec(),
+        });
+        match queued {
+            // Only what was queued counts toward the cap.
+            Ok(()) if !account.is_empty() => {
+                trained.1.insert(key, count + 1);
+            }
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => lost(&DROPPED, "dropped: queue full"),
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
     }
 
     #[cfg(test)]

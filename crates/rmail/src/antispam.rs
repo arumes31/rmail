@@ -97,15 +97,16 @@ pub fn config_from_lookup(
             SidecarEndpoint::parse(raw).map_err(|_| "invalid ANTISPAM endpoint URL")
         }
     };
-    // Mail content, verdicts and the bearer may cross plain http only to a
-    // local sidecar: on the open network anyone on the path reads and
-    // answers for it.
+    // Mail content and verdicts on plain http to a public host can be read
+    // and answered by anyone on the path; warn, existing setups keep working.
     let endpoint = |raw: &str| {
-        endpoint(raw).and_then(|endpoint| {
+        endpoint(raw).inspect(|endpoint| {
             if endpoint.tls().is_none() && !private_host(endpoint.host()) {
-                return Err("a plain-http ANTISPAM endpoint needs a private host; use https");
+                eprintln!(
+                    "antispam: plain-http sidecar on non-private host {}; use https",
+                    endpoint.host()
+                );
             }
-            Ok(endpoint)
         })
     };
     let mut classifier = endpoint(&classifier_url)?;
@@ -163,9 +164,22 @@ fn thresholds(lookup: &impl Fn(&str) -> Option<String>) -> Result<Thresholds, &'
 /// Loopback or private IP, or a single-label (compose service) name.
 fn private_host(host: &str) -> bool {
     match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
-        Err(_) => !host.contains('.'),
+        Ok(std::net::IpAddr::V4(ip)) => {
+            let [first, second, ..] = ip.octets();
+            // 100.64.0.0/10: carrier-grade NAT, also used by overlay networks.
+            let shared = first == 100 && second & 0xC0 == 64;
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || shared
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+        Err(_) => {
+            let name = host.trim_end_matches('.').to_ascii_lowercase();
+            !name.contains('.')
+                || [".internal", ".local", ".lan", ".home.arpa"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        }
     }
 }
 
@@ -664,16 +678,14 @@ impl fmt::Debug for AntispamConfig {
 
 /// Score one bounded snapshot with the configured local sidecars.
 ///
-/// Longest wait for the LLM slot. A longer queue would only time out later:
-/// the message is held and retried instead.
-const LLM_SLOT_WAIT: Duration = Duration::from_secs(2);
-
 /// The call is bounded by `limits.total_timeout`, acquires one of
 /// `limits.permits` permits, and never performs I/O other than the two
 /// configured HTTP requests. A tier-1 failure is `Unavailable`; a tier-2
-/// failure is [`Verdict::Unavailable`] for [`Tier::Llm`] with `degraded` set
-/// and the tier-1 evidence kept: the caller holds and retries the message
-/// as for a tier-1 outage, so failing the review cannot be used to skip it.
+/// outage (busy, timeout, connection, server error) is [`Verdict::Unavailable`]
+/// for [`Tier::Llm`] with `degraded` set and the tier-1 evidence kept: the
+/// caller holds and retries the message. A failure the message itself causes
+/// (a bad answer, a refused request) keeps the tier-1 result, never Clean,
+/// and sets `degraded`: retrying would fail the same way.
 pub async fn evaluate(
     config: &AntispamConfig,
     snapshot: &MessageSnapshot,
@@ -824,6 +836,7 @@ pub async fn evaluate(
     let mut llm_answer = None;
     let mut llm_evidence = None;
     let mut tier2_invoked = false;
+    let mut degraded = false;
     if policy::needs_llm(&config.thresholds, spam, phishing)
         && let Some(endpoint) = config.llm.as_ref()
     {
@@ -835,7 +848,9 @@ pub async fn evaluate(
         {
             Some(llm_deadline) => {
                 match tokio::time::timeout_at(
-                    (llm_started + LLM_SLOT_WAIT).min(llm_deadline),
+                    // Half the LLM timeout for the slot, the rest for the
+                    // review: past that the message is held and retried.
+                    (llm_started + config.limits.llm_timeout / 2).min(llm_deadline),
                     config.llm_permits.clone().acquire_owned(),
                 )
                 .await
@@ -851,19 +866,22 @@ pub async fn evaluate(
                                     endpoint.clone(),
                                     config.limits.max_response_bytes,
                                 ) {
-                                    Ok(client) => tokio::time::timeout_at(
+                                    Ok(client) => match tokio::time::timeout_at(
                                         llm_deadline,
                                         client.post_json(&request, llm_deadline),
                                     )
                                     .await
-                                    .ok()
-                                    .and_then(Result::ok)
-                                    .and_then(|response| llm::parse_response(&response.body).ok())
-                                    .ok_or(UnavailableReason::InvalidAnswer),
+                                    {
+                                        Ok(Ok(response)) => {
+                                            llm::parse_response(&response.body).map_err(llm_reason)
+                                        }
+                                        Ok(Err(error)) => Err(reason_for_client_error(error)),
+                                        Err(_) => Err(UnavailableReason::Timeout),
+                                    },
                                     Err(_) => Err(UnavailableReason::Connect),
                                 }
                             }
-                            Err(_) => Err(UnavailableReason::Protocol),
+                            Err(error) => Err(llm_reason(error)),
                         }
                     }
                     _ => Err(UnavailableReason::Busy),
@@ -883,6 +901,15 @@ pub async fn evaluate(
                 });
                 llm_answer = Some(answer);
             }
+            // The same message would fail the same way on every retry
+            // (a bad answer, a prompt the server refuses): no hold for it.
+            Err(
+                UnavailableReason::InvalidAnswer
+                | UnavailableReason::Protocol
+                | UnavailableReason::TooLarge
+                | UnavailableReason::Status(400..=499),
+            ) => degraded = true,
+            // An outage: held and retried like one of tier 1.
             Err(reason) => {
                 return Ok(AntispamOutcome {
                     verdict: Verdict::Unavailable {
@@ -904,13 +931,18 @@ pub async fn evaluate(
         }
     }
 
-    let verdict = policy::decide(PolicyInput {
+    let mut verdict = policy::decide(PolicyInput {
         thresholds: &config.thresholds,
         heuristics: &heuristics,
         spam,
         phishing,
         llm: llm_answer.as_ref(),
     });
+    // A gray-band case whose tier-2 review failed must not become Clean just
+    // because the negative heuristic delta crossed the suspect boundary.
+    if degraded && verdict == Verdict::Clean {
+        verdict = Verdict::Suspect;
+    }
 
     Ok(AntispamOutcome {
         verdict,
@@ -921,7 +953,7 @@ pub async fn evaluate(
             classifier: Some(classifier_evidence),
             llm: llm_evidence,
             tier2_invoked,
-            degraded: false,
+            degraded,
             elapsed_ms: elapsed_millis(started),
         },
     })
@@ -958,9 +990,9 @@ pub async fn evaluate_parts(
             return Err(AntispamError::InvalidConfig);
         }
     };
-    let outcome = evaluate(config, &snapshot).await;
+    // Built: a message waiting for a sidecar must not hold up the builds.
     drop(build_permit);
-    outcome
+    evaluate(config, &snapshot).await
 }
 
 fn empty_unavailable(reason: UnavailableReason) -> AntispamOutcome {
@@ -989,6 +1021,15 @@ fn empty_unavailable(reason: UnavailableReason) -> AntispamOutcome {
 /// Convert an elapsed duration to `u64` milliseconds without truncating.
 fn elapsed_millis(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Every [`llm::LlmError`] comes from this message: retrying fails the same way.
+fn llm_reason(error: llm::LlmError) -> UnavailableReason {
+    match error {
+        llm::LlmError::TooLarge => UnavailableReason::TooLarge,
+        llm::LlmError::InvalidPrompt => UnavailableReason::Protocol,
+        llm::LlmError::InvalidResponse => UnavailableReason::InvalidAnswer,
+    }
 }
 
 fn reason_for_client_error(error: ClientError) -> UnavailableReason {
@@ -1165,10 +1206,24 @@ mod tests {
             "192.168.1.2",
             "[::1]",
             "[fd00::1]",
+            "[fe80::1]",
+            "100.64.0.1",
+            "100.127.255.254",
+            "host.docker.internal",
+            "laya.svc.cluster.local",
+            "laya.LAN",
+            "nas.home.arpa.",
         ] {
             assert!(private_host(host), "{host}");
         }
-        for host in ["laya.example.com", "8.8.8.8", "[2001:db8::1]"] {
+        for host in [
+            "laya.example.com",
+            "8.8.8.8",
+            "100.128.0.1",
+            "[2001:db8::1]",
+            "evil-local.example",
+            "lan.example.com",
+        ] {
             assert!(!private_host(host), "{host}");
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1185,7 +1240,7 @@ mod tests {
         };
         assert!(config("http://laya:8080/v1/systemone").is_ok());
         assert!(config("http://laya.example.com:8080/v1/systemone").is_err());
-        // Without a token too, and for the LLM endpoint.
+        // Without a token a public plain-http host only logs a warning.
         let config = |classifier: &'static str, llm: &'static str| {
             config_from_lookup(move |key| match key {
                 "ANTISPAM_CLASSIFIER_URL" => Some(classifier.to_owned()),
@@ -1200,13 +1255,13 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(config("http://8.8.8.8:8080/v1/systemone", "").is_err());
+        assert!(config("http://8.8.8.8:8080/v1/systemone", "").is_ok());
         assert!(
             config(
                 "http://laya:8080/v1/systemone",
                 "http://llm.example.com/completion"
             )
-            .is_err()
+            .is_ok()
         );
     }
 
