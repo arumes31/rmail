@@ -54,8 +54,9 @@
   for the filter (1000 fields, 64 KiB each), so the script still runs.
   A mailbox holds at most 64 folders: `CREATE` beyond that is refused, and a
   `fileinto` to a new folder beyond it is kept in INBOX. Mail to an alias
-  reaches every member that can take it; one member that is over quota
-  defers only its own copy. A quota can only be set for an address a
+  reaches every member that can take it. If a member fails, the message as
+  a whole is deferred (when any member failed temporarily) or refused, and
+  a retry stores no second copy for the members that already have it. A quota can only be set for an address a
   mailbox can have, and a stored entry that is not one is skipped with a
   log line. A safe sender does not exempt mail this server found forged
   (`dmarc=fail`).

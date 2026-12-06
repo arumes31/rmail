@@ -134,9 +134,13 @@ impl<'a> MessageView<'a> {
                 break; // An LF blank line before a later CRLF one still ends the head.
             }
             if line.starts_with([' ', '\t']) {
-                if let Some((_, value)) = headers.last_mut() {
+                // Folded lines count toward the same per-field cap.
+                if let Some((_, value)) = headers.last_mut()
+                    && value.len() < MAX_HEADER_VALUE_BYTES
+                {
                     value.push(' ');
                     value.push_str(line.trim());
+                    *value = truncate_to(std::mem::take(value), MAX_HEADER_VALUE_BYTES);
                 }
                 continue;
             }
@@ -1299,6 +1303,16 @@ currentdate :zone \"+0000\" :value \"lt\" \"iso8601\" \"{end}\") {{ discard; }}\
         giant.extend_from_slice(b"\r\n\r\n");
         let view = MessageView::new(&giant, None, "a@b").unwrap();
         assert_eq!(view.headers[1].1.len(), MAX_HEADER_VALUE_BYTES);
+
+        // Folded continuation lines are capped too, on a char boundary.
+        let mut folded = b"X-Fold: start\r\n".to_vec();
+        for _ in 0..200 {
+            folded.extend_from_slice(format!(" {}\r\n", "\u{e9}".repeat(500)).as_bytes());
+        }
+        folded.extend_from_slice(b"\r\n");
+        let view = MessageView::new(&folded, None, "a@b").unwrap();
+        assert!(view.headers[0].1.len() <= MAX_HEADER_VALUE_BYTES);
+        assert!(view.headers[0].1.len() > MAX_HEADER_VALUE_BYTES - 1_100);
     }
 
     #[test]
