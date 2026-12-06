@@ -668,6 +668,8 @@
     "Blocked address released": "Gesperrte Adresse freigegeben",
     "Admin or API token created": "Admin oder API-Token angelegt",
     "Admin sign-in: wrong authenticator code": "Admin-Anmeldung: falscher Authenticator-Code",
+    "Admin account changed": "Admin-Konto geändert",
+    "TLS certificate uploaded": "TLS-Zertifikat hochgeladen",
     "Address blocked after failed sign-ins": "Adresse nach Fehlanmeldungen gesperrt",
     "{ip} until {time}": "{ip} bis {time}",
     "Many failed sign-ins": "Viele fehlgeschlagene Anmeldungen",

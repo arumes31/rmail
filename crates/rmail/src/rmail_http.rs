@@ -32,13 +32,16 @@ const MONITORING_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 struct AppState {
     pool: PgPool,
     settings: Arc<HttpSettings>,
-    /// When `/readyz` last saw the current schema version.
-    ready_at: Arc<std::sync::Mutex<Option<Instant>>>,
+    /// `/readyz`'s last schema check: when, and whether it was current. The
+    /// lock is held across the check, so only one runs at a time.
+    ready_at: Arc<tokio::sync::Mutex<Option<(Instant, bool)>>>,
 }
 
-/// `/readyz` is public and unthrottled: a good answer is reused this long,
-/// so a flood of probes does not queue on the small database pool.
+/// `/readyz` is public and unthrottled: an answer is reused this long (a
+/// failure briefly), so a flood of probes does not queue on the small
+/// database pool, also while the database is down.
 const READY_CACHE: Duration = Duration::from_secs(3);
+const NOT_READY_CACHE: Duration = Duration::from_secs(1);
 
 /// Runtime settings for the HTTP surface. `Default` is safe for local tests:
 /// monitoring is disabled and every optional protocol is absent.
@@ -179,15 +182,23 @@ async fn liveness() -> Response {
 /// degraded (fixed codes) tells an outsider when scanning is down, so the
 /// reasons need the monitoring token, like `/version`.
 async fn readiness(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let fresh = |at: &Option<Instant>| at.is_some_and(|at| at.elapsed() < READY_CACHE);
-    let mut ready = state.ready_at.lock().is_ok_and(|at| fresh(&at));
-    if !ready {
-        ready = runtime_schema_version(&state.pool).await
-            == Ok(crate::migration::RUNTIME_SCHEMA_CONTRACT_VERSION);
-        if let Ok(mut at) = state.ready_at.lock() {
-            *at = ready.then(Instant::now);
+    let ready = {
+        // Concurrent probes wait here for one check (at most 2 s) and reuse it.
+        let mut last = state.ready_at.lock().await;
+        match *last {
+            Some((at, ready))
+                if at.elapsed() < if ready { READY_CACHE } else { NOT_READY_CACHE } =>
+            {
+                ready
+            }
+            _ => {
+                let ready = runtime_schema_version(&state.pool).await
+                    == Ok(crate::migration::RUNTIME_SCHEMA_CONTRACT_VERSION);
+                *last = Some((Instant::now(), ready));
+                ready
+            }
         }
-    }
+    };
     if !ready {
         // SQL/driver errors may include connection details. Never return them.
         return json_response(
@@ -1141,7 +1152,7 @@ mod tests {
                 health,
                 ..HttpSettings::default()
             }),
-            ready_at: Arc::new(std::sync::Mutex::new(Some(Instant::now()))),
+            ready_at: Arc::new(tokio::sync::Mutex::new(Some((Instant::now(), true)))),
         };
         let ask = |token: Option<&'static str>| {
             let state = state.clone();
@@ -1163,6 +1174,13 @@ mod tests {
         }
         let body = ask(Some("Bearer 0123456789abcdef0123456789abcdef")).await;
         assert_eq!(body["degraded_reasons"], json!(["clamav_down"]));
+
+        // A failed check is reused briefly too, not repeated per probe.
+        let failed_at = Instant::now();
+        *state.ready_at.lock().await = Some((failed_at, false));
+        let response = readiness(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(*state.ready_at.lock().await, Some((failed_at, false)));
     }
 
     #[tokio::test]

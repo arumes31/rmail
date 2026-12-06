@@ -4072,6 +4072,8 @@
         ban_lifted: "Blocked address released",
         credential_created: "Admin or API token created",
         sign_in_code_failed: "Admin sign-in: wrong authenticator code",
+        admin_changed: "Admin account changed",
+        certificate_uploaded: "TLS certificate uploaded",
       };
       const rows = alerts.alerts.map((alert) => ({
         at: new Date(alert.at).toLocaleString(),

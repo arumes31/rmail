@@ -142,6 +142,35 @@ async fn shared_auth_state_postgres_contract() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(cleared, "the shared undo arrives");
+    // Single keys (admin authenticator codes) share one budget too.
+    for throttle in [&first, &second, &first] {
+        assert!(throttle.reserve_shared("totp:bob", now).await.unwrap());
+    }
+    assert!(
+        second.reserve_shared("totp:bob", now).await.is_err(),
+        "three codes on two instances reach the limit of three"
+    );
+    // A verifier error gives the attempt back on every instance.
+    second.release_shared("totp:bob", true);
+    let mut released = false;
+    for _ in 0..200 {
+        if first.reserve_shared("totp:bob", now).await.is_ok() {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(released, "the shared release arrives");
+    first.clear_shared("totp:bob");
+    let mut reset = false;
+    for _ in 0..200 {
+        if second.reserve_shared("totp:bob", now).await.is_ok() {
+            reset = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(reset, "a success resets the shared count");
     assert!(
         sqlx::query("SELECT * FROM rmail.login_failures")
             .execute(&app)

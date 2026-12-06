@@ -547,9 +547,9 @@ impl AdminAccountsState {
 
     /// End `username`'s sessions on this instance now (see
     /// [`crate::admin_session::SessionStore::drop_account`]).
-    fn drop_sessions(&self, username: &str, headers: &axum::http::HeaderMap) {
+    fn drop_sessions(&self, username: &str, headers: &axum::http::HeaderMap, keep_caller: bool) {
         if let Some((sessions, _)) = &self.gate {
-            sessions.drop_account(username, headers);
+            sessions.drop_account(username, headers, keep_caller);
         }
     }
 
@@ -765,10 +765,7 @@ async fn save_admin(
     match saved {
         Ok(created) => {
             state.reload_tokens().await;
-            // Not at the next sweep: a removed or re-keyed admin stops now.
-            if password_changed || request.disabled == Some(true) || request.role.is_some() {
-                state.drop_sessions(&username, &headers);
-            }
+            // Audit first: the actor comes from the session dropped below.
             crate::admin_audit::record_global(
                 &headers,
                 client_addr(client),
@@ -777,6 +774,12 @@ async fn save_admin(
                 serde_json::json!({ "disabled": request.disabled, "password_changed": password_changed, "role": request.role, "domains": domains, "notify_email": notify_email }),
             )
             .await;
+            // Not at the next sweep: a removed or re-keyed admin stops now. Only
+            // a password change keeps the caller's own session.
+            let cut = request.disabled == Some(true) || request.role.is_some();
+            if password_changed || cut {
+                state.drop_sessions(&username, &headers, !cut);
+            }
             (
                 if created {
                     StatusCode::CREATED
@@ -812,7 +815,6 @@ async fn delete_admin(
     {
         Ok(true) => {
             state.reload_tokens().await;
-            state.drop_sessions(&username.to_ascii_lowercase(), &headers);
             crate::admin_audit::record_global(
                 &headers,
                 client_addr(client),
@@ -821,6 +823,7 @@ async fn delete_admin(
                 serde_json::json!({}),
             )
             .await;
+            state.drop_sessions(&username.to_ascii_lowercase(), &headers, false);
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => web_reply(StatusCode::NOT_FOUND, "no such admin"),

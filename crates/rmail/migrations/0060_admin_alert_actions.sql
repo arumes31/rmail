@@ -1,7 +1,8 @@
 -- Security alerts (migration 50) also list what outlives a stolen admin
 -- session or shows someone guessing with a known password: a new admin
--- account, a new API token, and a sign-in whose password was right but whose
--- authenticator code was not. Same signature, so the grants stay.
+-- account, a changed one (password, role, disabled), a new API token, a new
+-- TLS certificate, and a sign-in or step-up whose password was right but
+-- whose authenticator code was not. Same signature, so the grants stay.
 CREATE OR REPLACE FUNCTION rmail.admin_security_alerts(p_since timestamptz, p_limit integer)
 RETURNS TABLE(id bigint, at timestamptz, actor text, action text, target text,
     client_ip text)
@@ -16,7 +17,8 @@ BEGIN
         WHERE a.at >= p_since
           AND (a.action IN ('session.totp.disable','passkey.delete','security.mfa',
                             'security.allowlist','security.lockout','logins.unblock',
-                            'admin.create','token.create','session.login.failed')
+                            'admin.create','admin.update','token.create',
+                            'tls.upload','session.login.failed')
                OR (a.action IN ('session.login','session.passkey')
                    AND a.client_ip IS NOT NULL
                    AND NOT EXISTS (

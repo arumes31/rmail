@@ -28,6 +28,8 @@ const KEY: &str = "organization";
 const BRANDING_CACHE: std::time::Duration = std::time::Duration::from_secs(5);
 static BRANDING: std::sync::Mutex<Option<(std::time::Instant, Organization)>> =
     std::sync::Mutex::new(None);
+/// Bumped by every update, so a load that started before it is not cached.
+static BRANDING_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Organization {
@@ -164,6 +166,7 @@ async fn update(
     {
         Ok(_) => {
             if let Ok(mut cached) = BRANDING.lock() {
+                BRANDING_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 *cached = None;
             }
             Json(org).into_response()
@@ -181,12 +184,22 @@ async fn branding(State(pool): State<PgPool>) -> Response {
     });
     let org = match cached {
         Some(org) => org,
+        // A database error or timeout answers with empty branding, uncached;
+        // so is a load that an update overtook (it may hold the old value).
         None => {
-            let org = load(&pool).await.unwrap_or_default();
-            if let Ok(mut cached) = BRANDING.lock() {
-                *cached = Some((std::time::Instant::now(), org.clone()));
+            let generation = BRANDING_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+            match tokio::time::timeout(std::time::Duration::from_secs(2), load(&pool)).await {
+                Ok(Ok(org)) => {
+                    if let Ok(mut cached) = BRANDING.lock()
+                        && BRANDING_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+                            == generation
+                    {
+                        *cached = Some((std::time::Instant::now(), org.clone()));
+                    }
+                    org
+                }
+                _ => Organization::default(),
             }
-            org
         }
     };
     let mut response = Json(json!({ "name": org.name, "support": org.support })).into_response();

@@ -617,6 +617,8 @@ async fn security_functions_contract(app: &sqlx::PgPool) {
         ("admin:ops", "session.login", "192.0.2.2"),
         ("admin:ops", "token.create", "192.0.2.2"),
         ("admin:ops", "security.mfa", "192.0.2.2"),
+        ("admin:ops", "admin.update", "192.0.2.3"),
+        ("admin:ops", "tls.upload", "192.0.2.3"),
     ] {
         sqlx::query("SELECT rmail.admin_audit_record($1,$2,'50%_off',$3::inet,'{}')")
             .bind(actor)
@@ -642,8 +644,8 @@ async fn security_functions_contract(app: &sqlx::PgPool) {
         .unwrap()
     };
     assert_eq!(search(None, Some("token."), None, None).await.len(), 1);
-    assert_eq!(search(Some("OPS"), None, None, None).await.len(), 5);
-    assert_eq!(search(None, None, Some("%_o"), None).await.len(), 5);
+    assert_eq!(search(Some("OPS"), None, None, None).await.len(), 7);
+    assert_eq!(search(None, None, Some("%_o"), None).await.len(), 7);
     assert_eq!(search(None, None, Some("x%"), None).await.len(), 0);
     assert_eq!(search(None, None, Some("192.0.2.2"), None).await.len(), 3);
     let all = search(None, None, None, None).await;
@@ -656,10 +658,12 @@ async fn security_functions_contract(app: &sqlx::PgPool) {
     .await
     .unwrap();
     // First sign-in from each address, the setting change and (migration 60)
-    // the new API token.
+    // the new API token, the changed admin and the new certificate.
     assert_eq!(
         alerts,
         vec![
+            ("tls.upload".to_owned(), Some("192.0.2.3".to_owned())),
+            ("admin.update".to_owned(), Some("192.0.2.3".to_owned())),
             ("security.mfa".to_owned(), Some("192.0.2.2".to_owned())),
             ("token.create".to_owned(), Some("192.0.2.2".to_owned())),
             ("session.login".to_owned(), Some("192.0.2.2".to_owned())),

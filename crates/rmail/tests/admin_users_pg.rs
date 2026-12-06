@@ -609,12 +609,27 @@ Bcc: c@x.test",
     .await;
     assert_eq!(status, 204);
 
-    // Disable everyone but one; the last enabled admin stays.
+    // Disable everyone but one; the last enabled admin stays. An admin who
+    // disables their own account is signed out at once.
+    let (second, _, _) = sessions
+        .login_with_code(
+            &lookup,
+            "second-admin",
+            b"second admin password",
+            None,
+            rmail::failure_throttle::now_ms(),
+            None,
+        )
+        .await
+        .unwrap();
     for user in [ADMIN, "mbox"] {
         let body = format!(r#"{{"username":"{user}","disabled":true}}"#);
         let (status, _) = api(&router, &token, "POST", "/api/v1/admin/admins", Some(&body)).await;
         assert_eq!(status, 200);
     }
+    let (status, _) = api(&router, &token, "GET", "/api/v1/admin/admins", None).await;
+    assert_eq!(status, 401, "the self-disabled admin's own session ended");
+    let token = second;
     let (status, _) = api(
         &router,
         &token,

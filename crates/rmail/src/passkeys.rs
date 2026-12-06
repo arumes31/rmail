@@ -832,6 +832,7 @@ async fn admin_list(State(state): State<Arc<AdminPasskeys>>, headers: HeaderMap)
 async fn admin_register_start(
     State(state): State<Arc<AdminPasskeys>>,
     headers: HeaderMap,
+    client: Client,
     body: ConfirmBody,
 ) -> Response {
     let owner = owner_or_return!(state, headers);
@@ -848,6 +849,7 @@ async fn admin_register_start(
             password.as_deref().map(String::as_bytes),
             body.code.as_deref(),
             crate::failure_throttle::now_ms(),
+            client_ip(client),
         )
         .await
     {
