@@ -5084,8 +5084,13 @@ fn edit_occurrence(stored: &str, instance: &str, data: &Element) -> Option<Strin
     }
     // Everything else of the base, nested alarms included.
     let own = top_level(&series.lines, base);
-    for i in base.0 + 1..base.1 {
-        let line = &series.lines[i];
+    for (i, line) in series
+        .lines
+        .iter()
+        .enumerate()
+        .take(base.1)
+        .skip(base.0 + 1)
+    {
         let name = prop_name(line);
         let replaced = match name.as_str() {
             "UID" | "RECURRENCE-ID" | "DTSTAMP" | "DTSTART" | "RRULE" | "RDATE" | "EXDATE"
