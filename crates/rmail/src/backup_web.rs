@@ -596,7 +596,7 @@ impl BackupWeb {
             .and_then(|()| backup::lock_store(&store).map_err(|error| error.to_string()))
             .and_then(|lock| {
                 let includes = existing_includes(&self.data);
-                backup::create(
+                let created = backup::create(
                     &self.data,
                     &self.target.join(name),
                     &includes,
@@ -612,11 +612,17 @@ impl BackupWeb {
                 if let Ok(mut summary) = self.store.lock() {
                     *summary = Some(collected);
                 }
-                Ok(())
+                Ok(created.skipped)
             });
         match &result {
-            Ok(()) => {
-                eprintln!("rmail: file backup {name} done");
+            Ok(skipped) => {
+                if *skipped > 0 {
+                    eprintln!(
+                        "rmail: file backup {name} done; {skipped} files changed during the run were skipped (next run)"
+                    );
+                } else {
+                    eprintln!("rmail: file backup {name} done");
+                }
                 if stamp(&self.target, std::time::SystemTime::now()).is_err() {
                     eprintln!("rmail: cannot touch {STAMP} in BACKUP_DIR");
                 }
@@ -834,8 +840,8 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     }
     .map_err(|error| error.to_string())?;
     println!(
-        "{} files, {} directories, {} bytes",
-        summary.files, summary.directories, summary.bytes
+        "{} files, {} directories, {} bytes, {} skipped (changed during the run)",
+        summary.files, summary.directories, summary.bytes, summary.skipped
     );
     Ok(())
 }

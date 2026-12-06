@@ -1867,7 +1867,9 @@ fn archive_maildir(root: &std::path::Path, address: &str) -> std::io::Result<()>
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let source = root.join(domain).join(user);
-    if !source.exists() {
+    // Only a real directory is a mailbox: DKIM keeps its key files beside the
+    // mailboxes (`<domain>/private`, `selector`), and those must stay.
+    if !std::fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_dir()) {
         return Ok(());
     }
     let archive = root
@@ -1909,9 +1911,12 @@ fn archive_home_override(
     ) else {
         return Ok(());
     };
-    // Never move an allowed root (or the mail root) itself: other users live there.
+    // Never move an allowed root (or the mail root) itself: other users live
+    // there. Only a real directory is a home (a DKIM key file is not).
     let Some(home_dir) = maildir.parent().filter(|dir| {
-        dir.exists() && *dir != root && !home_roots.iter().any(|allowed| allowed.as_path() == *dir)
+        std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+            && *dir != root
+            && !home_roots.iter().any(|allowed| allowed.as_path() == *dir)
     }) else {
         return Ok(());
     };
@@ -2592,6 +2597,10 @@ mod tests {
         // Missing folders are fine; path tricks are refused.
         super::archive_maildir(&root, "nobody@example.test").unwrap();
         assert!(super::archive_maildir(&root, "../x@example.test").is_err());
+        // A file of that name (the domain's DKIM key) is not a mailbox.
+        std::fs::write(root.join("example.test/private"), b"key").unwrap();
+        super::archive_maildir(&root, "private@example.test").unwrap();
+        assert!(root.join("example.test/private").is_file());
     }
 
     #[test]
@@ -2672,6 +2681,16 @@ mod tests {
             .unwrap()
             .collect();
         assert_eq!(archived.len(), 1);
+        // A home that is a file (a DKIM key beside the homes) stays put.
+        std::fs::write(homes.join("private"), b"key").unwrap();
+        super::archive_home_override(
+            &root,
+            std::slice::from_ref(&homes),
+            "private@example.test",
+            homes.join("private").to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(homes.join("private").is_file());
     }
 
     #[test]

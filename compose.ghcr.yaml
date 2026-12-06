@@ -6,6 +6,7 @@
 #
 # Updates: scripts/update.sh compose.yaml:compose.ghcr.yaml rmail.compose.env
 # RMAIL_VERSION selects the tag: latest (the newest main) or a commit's short SHA.
+# Pin the short SHA in production, so an update installs the commit you chose.
 # Images are built for linux/amd64 and linux/arm64.
 services:
   # compose.yaml never pulls these (it builds them); pull when missing instead.

@@ -754,6 +754,13 @@ async fn serve() -> Result<(), String> {
                     let listener = rmail::startup_hint::listen("ACME_HTTP_BIND", bind).await?;
                     let challenges = manager.tokens().router();
                     let acme_stop = stop.subscribe();
+                    // A public port: bounded, unlike plain `axum::serve`.
+                    let listener = rmail::acme::http01::bounded(
+                        listener,
+                        rmail::acme::http01::MAX_CONNECTIONS,
+                        rmail::acme::http01::MAX_PER_CLIENT,
+                        rmail::acme::http01::CONNECTION_LIFETIME,
+                    );
                     services.spawn(async move {
                         axum::serve(listener, challenges)
                             .with_graceful_shutdown(stop_requested(acme_stop))
