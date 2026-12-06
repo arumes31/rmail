@@ -98,6 +98,10 @@ fn for_each_host(text: &str, mut visit: impl FnMut(&str) -> bool) -> bool {
             from = start + slashes + length;
             let host = authority.rsplit('@').next().unwrap_or("");
             let host = host.split(':').next().unwrap_or("");
+            // A browser percent-decodes the host once it is split off;
+            // decoding before the split would move the `/` or `@`.
+            let decoded = percent_decoded(host);
+            let host = decoded.as_deref().unwrap_or(host);
             // Plain ASCII hosts (no punycode labels) are already lowercase and
             // IDNA returns them unchanged (or fails and falls back to them);
             // skipping it keeps link floods cheap.
@@ -109,6 +113,8 @@ fn for_each_host(text: &str, mut visit: impl FnMut(&str) -> bool) -> bool {
                 )
             };
             let host = host.trim_end_matches('.');
+            let numeric = dotted_ipv4(host);
+            let host = numeric.as_deref().unwrap_or(host);
             if !host.is_empty() && visit(host) {
                 return true;
             }
@@ -117,16 +123,96 @@ fn for_each_host(text: &str, mut visit: impl FnMut(&str) -> bool) -> bool {
     false
 }
 
+/// `host` with `%XX` escapes decoded (ASCII lowercased), or `None` when it
+/// has none.
+fn percent_decoded(host: &str) -> Option<String> {
+    if !host.contains('%') {
+        return None;
+    }
+    let bytes = host.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match host
+            .get(at + 1..at + 3)
+            .filter(|_| bytes[at] == b'%')
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&out).to_ascii_lowercase())
+}
+
+/// A host a browser reads as an IPv4 address (WHATWG: one to four numbers,
+/// decimal, `0x` hex or `0` octal, the last one filling the remaining bytes),
+/// dotted: `16909060`, `0x1020304` and `1.2.772` are all `1.2.3.4`.
+fn dotted_ipv4(host: &str) -> Option<String> {
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b'x'))
+    {
+        return None;
+    }
+    let mut numbers = Vec::new();
+    for part in host.split('.') {
+        let (digits, radix) = match part.strip_prefix("0x") {
+            Some(hex) => (hex, 16),
+            None if part.len() > 1 && part.starts_with('0') => (&part[1..], 8),
+            None => (part, 10),
+        };
+        numbers.push(u64::from_str_radix(digits, radix).ok()?);
+    }
+    let last = numbers.pop()?;
+    if numbers.len() > 3
+        || numbers.iter().any(|n| *n > 255)
+        || last >> (8 * (4 - numbers.len())) > 0
+    {
+        return None;
+    }
+    let mut address = last;
+    for (index, number) in numbers.iter().enumerate() {
+        address |= number << (8 * (3 - index));
+    }
+    Some(std::net::Ipv4Addr::from(u32::try_from(address).ok()?).to_string())
+}
+
 /// `text` with what HTML and URL parsers undo before following a link:
-/// numeric and a few named character references, `%XX` escapes, and ASCII
-/// tab/newline inside quoted attribute values (WHATWG URL parsers drop them;
-/// outside attributes they still end a link).
-fn deobfuscate(text: &str) -> String {
+/// numeric and a few named character references, with `percent` also `%XX`
+/// escapes (a run decodes together, so multi-byte UTF-8 survives), and the
+/// ASCII tab/newline
+/// a URL parser drops: inside quoted attribute values, and anywhere when
+/// written as a character reference (a literal one outside an attribute
+/// still ends a link).
+fn deobfuscate(text: &str, percent: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut quote: Option<char> = None;
+    let mut push = |ch: char, reference: bool| {
+        if matches!(ch, '"' | '\'') {
+            if quote == Some(ch) {
+                quote = None;
+            } else if quote.is_none()
+                && out
+                    .trim_end_matches([' ', '\t', '\n', '\r', '\u{c}'])
+                    .ends_with('=')
+            {
+                quote = Some(ch);
+            }
+        }
+        if !(matches!(ch, '\t' | '\n' | '\r') && (reference || quote.is_some())) {
+            out.push(ch);
+        }
+    };
+    let mut bytes = Vec::new();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        let mut decoded = None;
         if c == '&' {
             let body = &rest[1..];
             let end = body
@@ -139,51 +225,55 @@ fn deobfuscate(text: &str) -> String {
                     None => n.parse().ok(),
                 },
                 None => match name.to_ascii_lowercase().as_str() {
-                    // Dropped inside a quoted attribute, like a literal tab.
                     "tab" => Some(u32::from('\t')),
                     "newline" => Some(u32::from('\n')),
                     "colon" => Some(u32::from(':')),
                     "sol" => Some(u32::from('/')),
+                    "bsol" => Some(u32::from('\\')),
                     "period" => Some(u32::from('.')),
                     "commat" => Some(u32::from('@')),
+                    "quest" => Some(u32::from('?')),
+                    "num" => Some(u32::from('#')),
+                    "percnt" => Some(u32::from('%')),
                     "amp" => Some(u32::from('&')),
                     _ => None,
                 },
             };
             if let Some(ch) = code.and_then(char::from_u32) {
-                let used = 1 + end + usize::from(body[end..].starts_with(';'));
-                decoded = Some((ch, used));
+                push(ch, true);
+                rest = &body[end + usize::from(body[end..].starts_with(';'))..];
+                continue;
             }
-        } else if c == '%'
-            && let Some(byte) = rest
-                .get(1..3)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-                .filter(u8::is_ascii)
-        {
-            decoded = Some((char::from(byte), 3));
-        }
-        let (ch, used) = decoded.unwrap_or((c, c.len_utf8()));
-        if matches!(ch, '"' | '\'') {
-            if quote == Some(ch) {
-                quote = None;
-            } else if quote.is_none()
-                && out
-                    .trim_end_matches([' ', '\t', '\n', '\r', '\u{c}'])
-                    .ends_with('=')
+        } else if c == '%' && percent {
+            bytes.clear();
+            let mut used = 0;
+            while rest[used..].starts_with('%')
+                && let Some(byte) = rest
+                    .get(used + 1..used + 3)
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
             {
-                quote = Some(ch);
+                bytes.push(byte);
+                used += 3;
+            }
+            if used > 0 {
+                String::from_utf8_lossy(&bytes)
+                    .chars()
+                    .for_each(|ch| push(ch, false));
+                rest = &rest[used..];
+                continue;
             }
         }
-        if quote.is_none() || !matches!(ch, '\t' | '\n' | '\r') {
-            out.push(ch);
-        }
-        rest = &rest[used..];
+        push(c, false);
+        rest = &rest[c.len_utf8()..];
     }
     out
 }
 
-/// The first listed domain a link in `text` (plain and deobfuscated) points
-/// to, scanning the whole text in overlapping windows.
+/// The first listed domain a link in `text` points to: as written, with
+/// character references decoded (twice: `&amp;#46;`), and fully
+/// percent-decoded for links escaped into another URL's query. Hosts are
+/// percent-decoded after the split ([`for_each_host`]). Scans the whole text
+/// in overlapping windows.
 fn listed_link(text: &str, listed: &impl Fn(&str) -> Option<String>) -> Option<String> {
     let mut start = 0;
     loop {
@@ -193,8 +283,25 @@ fn listed_link(text: &str, listed: &impl Fn(&str) -> Option<String>) -> Option<S
         }
         let window = &text[start..end];
         let mut hit = None;
-        for candidate in [window.to_owned(), deobfuscate(window)] {
-            if for_each_host(&candidate, |host| {
+        // Each pass only when it can change something.
+        let once = window
+            .contains(['&', '\t', '\n', '\r'])
+            .then(|| deobfuscate(window, false));
+        let twice = once
+            .as_deref()
+            .filter(|once| once.contains('&') && once != &window)
+            .map(|once| deobfuscate(once, false));
+        let percent = window.contains('%').then(|| deobfuscate(window, true));
+        let candidates = [
+            Some(window),
+            once.as_deref().filter(|text| *text != window),
+            twice
+                .as_deref()
+                .filter(|text| Some(*text) != once.as_deref()),
+            percent.as_deref(),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            if for_each_host(candidate, |host| {
                 hit = listed(host);
                 hit.is_some()
             }) {
@@ -235,17 +342,24 @@ impl UrlPolicy {
         if rules.domains.is_empty() {
             return None;
         }
+        // One set per verdict, then the host's own suffixes: a link flood
+        // costs a few lookups per link, not one comparison per listed domain.
+        let domains: std::collections::HashSet<&str> =
+            rules.domains.iter().map(String::as_str).collect();
         let listed = |host: &str| {
-            rules
-                .domains
-                .iter()
-                .find(|d| host == d.as_str() || host.ends_with(&format!(".{d}")))
-                .cloned()
+            let mut suffix = host;
+            loop {
+                if domains.contains(suffix) {
+                    return Some(suffix.to_owned());
+                }
+                suffix = suffix.split_once('.')?.1;
+            }
         };
         // Both views, the webmail/ActiveSync one and the deeper IMAP one, so
         // content any client shows is scanned; every text part in full.
         // Named text parts count too: clients show a lone one as the body.
-        for part in crate::mime::parts(message) {
+        let (parts, truncated) = crate::mime::parts_checked(message);
+        for part in &parts {
             if part.media_type.starts_with("text/")
                 && let Some(domain) = listed_link(&part.text(), &listed)
             {
@@ -253,13 +367,27 @@ impl UrlPolicy {
             }
         }
         let mut hit = None;
+        let mut leaves = 0;
+        let mut nested = 0;
         crate::mime::deep_leaves(message, &mut |headers, media_type, body| {
+            leaves += 1;
+            nested += usize::from(media_type == "message/rfc822");
             // Decide before decoding, so skipped parts cost nothing.
             if hit.is_none() && media_type.starts_with("text/") {
                 let text = crate::mime::leaf(headers, media_type, body).text();
                 hit = listed_link(&text, &listed);
             }
         });
+        // A part or depth limit was reached: content past it was not read,
+        // yet clients that fetch the raw message show it, so scan the body as
+        // text (not the headers: List-Unsubscribe links are not shown as
+        // mail). Many nested messages may reach the IMAP view's depth limit.
+        // shortcut: finds unencoded links only, fail closed if base64 parts
+        // past the limits are abused.
+        if hit.is_none() && (truncated || leaves >= crate::mime::MAX_PARTS || nested >= 8) {
+            let body = crate::mime::split(message).1;
+            hit = listed_link(&String::from_utf8_lossy(body), &listed);
+        }
         hit.map(|domain| (rules.action, domain))
     }
 
@@ -288,6 +416,7 @@ async fn show(State((policy, authorizer)): State<AdminState>, headers: HeaderMap
 async fn update(
     State((policy, authorizer)): State<AdminState>,
     headers: HeaderMap,
+    client: Option<axum::Extension<crate::http_guard::ClientAddr>>,
     Json(mut rules): Json<UrlRules>,
 ) -> Response {
     if !authorizer.authorize(&headers) {
@@ -333,6 +462,14 @@ async fn update(
     if let Ok(mut current) = policy.rules.write() {
         *current = rules.clone();
     }
+    crate::admin_audit::record_global(
+        &headers,
+        client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip),
+        "url_policy.settings",
+        KEY,
+        json!({ "domains": rules.domains.len(), "action": rules.action }),
+    )
+    .await;
     Json(rules).into_response()
 }
 
@@ -461,6 +598,72 @@ aHR0cHM6Ly9iYWQuZXhhbXBsZS8=\r\n--b-- x\r\n";
             let message = format!("Content-Type: text/html\r\n\r\n{body}");
             assert_eq!(policy.verdict(message.as_bytes()), hit, "{body}");
         }
+        // Encodings a browser undoes before it resolves the host.
+        for body in [
+            "<a href=\"http://bad&#37;2Eexample/x\">x</a>",
+            "<a href=\"http://bad&percnt;2Eexample/x\">x</a>",
+            "<a href=\"http://bad.example&quest;x\">x</a>",
+            "<a href=\"http://bad.example&num;x\">x</a>",
+            "<a href=\"http://bad.example&bsol;x\">x</a>",
+            "<a href=\"http://%EF%BD%82ad.example/x\">x</a>",
+            "<a href=\"http://ba%C2%ADd.example/\">x</a>",
+            "<a href=http://bad.exa&#9;mple/x>x</a>",
+            "<a href=\"https://ok.example%2f@bad&#x2e;example/\">x</a>",
+            "<a href=\"https://ok.example%2e@bad.example/\">x</a>",
+            "<a href=\"https://ok.example%23@bad.example/\">x</a>",
+            "<a href=\"https://ok.example%3f@bad.example/\">x</a>",
+            "<a href=\"https://ok.example%5c@bad.example/\">x</a>",
+            "<a href=\"https://ok.example%252f@bad.example/\">x</a>",
+            "<a href=\"https://ok.example&#37;2f@bad.example/\">x</a>",
+            "<a href=\"https://r.example/?u=https%3A%2F%2Fbad.example%2Fx\">x</a>",
+        ] {
+            let message = format!("Content-Type: text/html\r\n\r\n{body}");
+            assert_eq!(policy.verdict(message.as_bytes()), hit, "{body}");
+        }
+        // A UTF-16 text part, with and without a byte order mark.
+        let link: Vec<u16> = "<a href=\"https://bad.example/\">x</a>"
+            .encode_utf16()
+            .collect();
+        for (charset, bom, big) in [
+            ("utf-16", &b"\xff\xfe"[..], false),
+            ("utf-16", b"\xfe\xff", true),
+            ("utf-16le", b"", false),
+            ("utf-16be", b"", true),
+        ] {
+            let mut message =
+                format!("Content-Type: text/html; charset={charset}\r\n\r\n").into_bytes();
+            message.extend_from_slice(bom);
+            message.extend(link.iter().flat_map(|unit| {
+                if big {
+                    unit.to_be_bytes()
+                } else {
+                    unit.to_le_bytes()
+                }
+            }));
+            assert_eq!(policy.verdict(&message), hit, "{charset} {big}");
+        }
+        // A link in a part past the part budget.
+        let mut many = String::from("Content-Type: multipart/mixed; boundary=b\r\n\r\n");
+        for _ in 0..600 {
+            many.push_str("--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n");
+        }
+        many.push_str("--b\r\nContent-Type: text/plain\r\n\r\nhttps://bad.example/\r\n--b--\r\n");
+        assert_eq!(policy.verdict(many.as_bytes()), hit);
+        // A link nested deeper than either MIME reader goes.
+        let mut deep = String::from("Subject: x\r\n");
+        for level in 0..20 {
+            deep.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=b{level}\r\n\r\n--b{level}\r\n"
+            ));
+        }
+        deep.push_str("Content-Type: text/plain\r\n\r\nhttps://bad.example/\r\n");
+        assert_eq!(policy.verdict(deep.as_bytes()), hit);
+        // Not a link a reader sees: a header outside the body.
+        let header = format!(
+            "List-Unsubscribe: <https://bad.example/u>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n{}",
+            "--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n".repeat(600)
+        );
+        assert_eq!(policy.verdict(header.as_bytes()), None);
         // 2 MiB of filler in one part, then the link in the next part.
         let filler = "x".repeat(2 * 1024 * 1024 + 10);
         let message = format!(
@@ -478,6 +681,28 @@ aHR0cHM6Ly9iYWQuZXhhbXBsZS8=\r\n--b-- x\r\n";
         }
         let message = format!("Subject: x\r\n\r\n{links}https://bad.example/\r\n");
         assert_eq!(policy.verdict(message.as_bytes()), hit);
+        // A listed address in the number forms a browser accepts.
+        *policy.rules.write().unwrap() = UrlRules {
+            domains: vec!["1.2.3.4".into()],
+            action: UrlAction::Reject,
+        };
+        for url in [
+            "http://1.2.3.4/",
+            "http://16909060/",
+            "http://0x1020304/",
+            "http://0x1.2.0x304/",
+            "http://0001.02.03.04/",
+        ] {
+            let message = format!("Subject: x\r\n\r\n{url}\r\n");
+            assert_eq!(
+                policy.verdict(message.as_bytes()),
+                Some((UrlAction::Reject, "1.2.3.4".to_owned())),
+                "{url}"
+            );
+        }
+        assert_eq!(dotted_ipv4("deadbeef.cafe"), None);
+        assert_eq!(dotted_ipv4("1.2.3.4.5"), None);
+        assert_eq!(dotted_ipv4("4294967296"), None);
         // A long run without delimiters stays fast.
         let run = "https://".repeat(200_000);
         let started = std::time::Instant::now();

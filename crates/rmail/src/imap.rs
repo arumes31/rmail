@@ -7391,7 +7391,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if let Some((learner, spam, bodies)) = learn {
             for (uid, raw) in &bodies {
                 if handled.contains(uid) {
-                    learner.offer(spam, raw);
+                    learner.offer(self.user.as_deref().unwrap_or("?"), spam, raw);
                 }
             }
         }

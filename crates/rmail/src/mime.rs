@@ -1,8 +1,8 @@
 //! Small, bounded MIME reader shared by webmail and the antispam snapshot:
 //! unfolded headers, RFC 2047 encoded words, RFC 2231 parameters, leaf parts
 //! with base64 / quoted-printable decoded, and text in common charsets.
-//! shortcut: charsets beyond UTF-8, US-ASCII, ISO-8859-1/15 and Windows-1252
-//! are read as lossy UTF-8; add encoding_rs if other charsets matter.
+//! shortcut: charsets beyond UTF-8, UTF-16, US-ASCII, ISO-8859-1/15 and
+//! Windows-1252 are read as lossy UTF-8; add encoding_rs if other charsets matter.
 
 use base64::Engine as _;
 
@@ -236,6 +236,26 @@ pub fn to_text(bytes: &[u8], charset: Option<&str>) -> String {
         "iso-8859-1" | "latin1" | "iso_8859-1" => bytes.iter().map(|&b| char::from(b)).collect(),
         "windows-1252" | "cp1252" => bytes.iter().map(|&b| cp1252(b)).collect(),
         "iso-8859-15" | "latin9" => bytes.iter().map(|&b| latin9(b)).collect(),
+        // Read as UTF-8, UTF-16 text hides from every filter while clients
+        // show it. A byte order mark decides; without one only `utf-16be`
+        // is big endian (as browsers read the plain `utf-16` label).
+        "utf-16" | "utf-16le" | "utf-16be" => {
+            let (big, bytes) = match bytes {
+                [0xFE, 0xFF, rest @ ..] => (true, rest),
+                [0xFF, 0xFE, rest @ ..] => (false, rest),
+                _ => (charset == "utf-16be", bytes),
+            };
+            let units = bytes.as_chunks::<2>().0.iter().map(|&pair| {
+                if big {
+                    u16::from_be_bytes(pair)
+                } else {
+                    u16::from_le_bytes(pair)
+                }
+            });
+            char::decode_utf16(units)
+                .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect()
+        }
         _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
@@ -270,23 +290,59 @@ fn latin9(byte: u8) -> char {
 
 /// Leaf parts of a message, bounded in depth and count.
 pub fn parts(message: &[u8]) -> Vec<Part> {
-    parts_decoding(message, |_| true)
+    parts_decoding(message, |_| true, false).0
+}
+
+/// [`parts`], and whether its part or depth limit left content unread.
+pub fn parts_checked(message: &[u8]) -> (Vec<Part>, bool) {
+    parts_decoding(message, |_| true, false)
+}
+
+/// The text leaves a reader may be shown as body: [`text_parts`], but a named
+/// `text/*` part counts as an attachment only with an explicit
+/// `Content-Disposition: attachment` (clients show the others inline).
+pub fn shown_text_parts(message: &[u8]) -> Vec<Part> {
+    let (mut parts, _) = parts_decoding(
+        message,
+        |media| media.is_empty() || media.starts_with("text/"),
+        true,
+    );
+    parts.retain(|part| part.media_type.starts_with("text/") && !part.attachment);
+    parts
 }
 
 /// [`parts`] with only text and `message/rfc822` leaves decoded; the others
 /// keep their type, name and disposition but no body. For search: a large
 /// attachment costs no decoding.
 pub fn text_parts(message: &[u8]) -> Vec<Part> {
-    parts_decoding(message, |media_type| {
-        media_type.is_empty() || media_type.starts_with("text/") || media_type == "message/rfc822"
-    })
+    parts_decoding(
+        message,
+        |media_type| {
+            media_type.is_empty()
+                || media_type.starts_with("text/")
+                || media_type == "message/rfc822"
+        },
+        false,
+    )
+    .0
 }
 
-fn parts_decoding(message: &[u8], decode: fn(&str) -> bool) -> Vec<Part> {
+/// `shown`: only an explicit disposition makes a text leaf an attachment.
+/// Also says whether a limit cut the walk short.
+fn parts_decoding(message: &[u8], decode: fn(&str) -> bool, shown: bool) -> (Vec<Part>, bool) {
     let (head, body) = split(message);
     let mut out = Vec::new();
-    walk(&header_fields(head), body, 0, decode, &mut out);
-    out
+    let mut truncated = false;
+    walk(
+        &header_fields(head),
+        body,
+        0,
+        decode,
+        shown,
+        &mut out,
+        &mut truncated,
+    );
+    (out, truncated)
 }
 
 fn walk(
@@ -294,9 +350,12 @@ fn walk(
     body: &[u8],
     depth: usize,
     decode: fn(&str) -> bool,
+    shown: bool,
     out: &mut Vec<Part>,
+    truncated: &mut bool,
 ) {
     if out.len() >= MAX_PARTS {
+        *truncated = true;
         return;
     }
     let content_type = header(headers, "content-type").unwrap_or("");
@@ -308,6 +367,7 @@ fn walk(
         .to_ascii_lowercase();
     if media_type.starts_with("multipart/") {
         if depth >= MAX_DEPTH {
+            *truncated = true;
             return;
         }
         let Some(boundary) = parameter(content_type, "boundary") else {
@@ -320,13 +380,24 @@ fn walk(
                 child_body,
                 depth + 1,
                 decode,
+                shown,
                 out,
+                truncated,
             );
         }
         return;
     }
     let body = if decode(&media_type) { body } else { &[] };
-    out.push(leaf(headers, media_type, body));
+    let mut part = leaf(headers, media_type, body);
+    if shown && part.media_type.starts_with("text/") {
+        part.attachment = header(headers, "content-disposition").is_some_and(|value| {
+            value
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("attachment")
+        });
+    }
+    out.push(part);
 }
 
 /// File name of a part, decoded as the reader sees it (RFC 2231 / 2047).
@@ -514,6 +585,10 @@ mod tests {
         assert_eq!(decode_words("plain =? not a word"), "plain =? not a word");
         assert_eq!(to_text(&[0x80, b'5'], Some("windows-1252")), "€5");
         assert_eq!(to_text(&[0xA4], Some("ISO-8859-15")), "€");
+        assert_eq!(to_text(b"\xff\xfeh\0i\0", Some("UTF-16")), "hi");
+        assert_eq!(to_text(b"\xfe\xff\0h\0i", Some("utf-16")), "hi");
+        assert_eq!(to_text(b"\0h\0i", Some("utf-16be")), "hi");
+        assert_eq!(to_text(b"h\0\x00\xd8", Some("utf-16le")), "h\u{fffd}");
     }
 
     #[test]

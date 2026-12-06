@@ -1946,6 +1946,11 @@ async fn scan_retry_one(
                 scan.release_prefixed(&item.id, unscanned.as_bytes())?;
                 return Ok(true);
             }
+            // The LLM slot is per message: the next one may still get it.
+            crate::antispam::Verdict::Unavailable {
+                tier: crate::antispam::Tier::Llm,
+                ..
+            } => return Ok(false),
             crate::antispam::Verdict::Unavailable { .. } => {
                 *classifier_down = true;
                 return Ok(false);
@@ -3997,6 +4002,41 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_llm_outage_on_one_held_message_does_not_stop_the_round() {
+        const LAYA_GRAY: &str = r#"{"model":"laya","answers":{"is_spam":{"type":"noul","noul":0.50},"is_phishing":{"type":"noul","noul":0.0},"is_bulk":{"type":"noul","noul":0.10},"is_auto_reply":{"type":"noul","noul":0.02},"risk":{"type":"score","score":1.0,"probabilities":{"0":0.05,"1":0.55,"2":0.30,"3":0.10},"confidence":0.82}}}"#;
+        let root = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Queue::default());
+        let scan =
+            crate::quarantine_store::QuarantineStore::open(root.path(), queue.clone()).unwrap();
+        for _ in 0..2 {
+            scan.hold(
+                Some("a@example.test"),
+                &["b@example.test".into()],
+                b"Subject: hi\r\n\r\nhi\r\n",
+            )
+            .unwrap();
+        }
+        // The first message asked is gray and its LLM review cannot run;
+        // the second is plain spam and still gets its verdict this round.
+        let classifier = format!(
+            "http://127.0.0.1:{}/v1/systemone",
+            fake_rspamd(vec![LAYA_GRAY, LAYA_SPAM])
+        );
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let llm = format!("http://{}/completion", closed.local_addr().unwrap());
+        drop(closed);
+        let mut filter = ContentFilter::new(None, None);
+        filter.antispam = crate::antispam::config_from_lookup(|key| match key {
+            "ANTISPAM_CLASSIFIER_URL" => Some(classifier.clone()),
+            "ANTISPAM_LLM_URL" => Some(llm.clone()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(scan_retry_pass(&filter, &scan, None, 3600).await, Ok(1));
+        assert_eq!(scan.list(None).unwrap().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
