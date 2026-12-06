@@ -23,6 +23,14 @@ use crate::admin_auth::AdminAuthorizer;
 
 const KEY: &str = "organization";
 
+/// `/api/v1/branding` is public and unthrottled: its answer is reused this
+/// long, so a flood of requests does not queue on the small database pool.
+const BRANDING_CACHE: std::time::Duration = std::time::Duration::from_secs(5);
+static BRANDING: std::sync::Mutex<Option<(std::time::Instant, Organization)>> =
+    std::sync::Mutex::new(None);
+/// Bumped by every update, so a load that started before it is not cached.
+static BRANDING_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Organization {
     #[serde(default)]
@@ -156,13 +164,44 @@ async fn update(
     .execute(&state.pool)
     .await
     {
-        Ok(_) => Json(org).into_response(),
+        Ok(_) => {
+            if let Ok(mut cached) = BRANDING.lock() {
+                BRANDING_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *cached = None;
+            }
+            Json(org).into_response()
+        }
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable"),
     }
 }
 
 async fn branding(State(pool): State<PgPool>) -> Response {
-    let org = load(&pool).await.unwrap_or_default();
+    let cached = BRANDING.lock().ok().and_then(|cached| {
+        cached
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < BRANDING_CACHE)
+            .map(|(_, org)| org.clone())
+    });
+    let org = match cached {
+        Some(org) => org,
+        // A database error or timeout answers with empty branding, uncached;
+        // so is a load that an update overtook (it may hold the old value).
+        None => {
+            let generation = BRANDING_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+            match tokio::time::timeout(std::time::Duration::from_secs(2), load(&pool)).await {
+                Ok(Ok(org)) => {
+                    if let Ok(mut cached) = BRANDING.lock()
+                        && BRANDING_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+                            == generation
+                    {
+                        *cached = Some((std::time::Instant::now(), org.clone()));
+                    }
+                    org
+                }
+                _ => Organization::default(),
+            }
+        }
+    };
     let mut response = Json(json!({ "name": org.name, "support": org.support })).into_response();
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,

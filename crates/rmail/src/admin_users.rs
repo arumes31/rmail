@@ -545,6 +545,14 @@ impl AdminAccountsState {
         self
     }
 
+    /// End `username`'s sessions on this instance now (see
+    /// [`crate::admin_session::SessionStore::drop_account`]).
+    fn drop_sessions(&self, username: &str, headers: &axum::http::HeaderMap, keep_caller: bool) {
+        if let Some((sessions, _)) = &self.gate {
+            sessions.drop_account(username, headers, keep_caller);
+        }
+    }
+
     fn session_admin(&self, headers: &axum::http::HeaderMap) -> Option<String> {
         let (sessions, _) = self.gate.as_ref()?;
         sessions.session_admin(headers, crate::failure_throttle::now_ms())
@@ -669,6 +677,7 @@ struct SaveAdmin {
 async fn save_admin(
     axum::extract::State(state): axum::extract::State<std::sync::Arc<AdminAccountsState>>,
     headers: axum::http::HeaderMap,
+    client: ClientExt,
     axum::Json(request): axum::Json<SaveAdmin>,
 ) -> Web {
     use axum::http::StatusCode;
@@ -756,14 +765,21 @@ async fn save_admin(
     match saved {
         Ok(created) => {
             state.reload_tokens().await;
+            // Audit first: the actor comes from the session dropped below.
             crate::admin_audit::record_global(
                 &headers,
-                None,
+                client_addr(client),
                 if created { "admin.create" } else { "admin.update" },
                 &username,
                 serde_json::json!({ "disabled": request.disabled, "password_changed": password_changed, "role": request.role, "domains": domains, "notify_email": notify_email }),
             )
             .await;
+            // Not at the next sweep: a removed or re-keyed admin stops now. Only
+            // a password change keeps the caller's own session.
+            let cut = request.disabled == Some(true) || request.role.is_some();
+            if password_changed || cut {
+                state.drop_sessions(&username, &headers, !cut);
+            }
             (
                 if created {
                     StatusCode::CREATED
@@ -782,6 +798,7 @@ async fn delete_admin(
     axum::extract::State(state): axum::extract::State<std::sync::Arc<AdminAccountsState>>,
     axum::extract::Path(username): axum::extract::Path<String>,
     headers: axum::http::HeaderMap,
+    client: ClientExt,
 ) -> Web {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
@@ -800,12 +817,13 @@ async fn delete_admin(
             state.reload_tokens().await;
             crate::admin_audit::record_global(
                 &headers,
-                None,
+                client_addr(client),
                 "admin.delete",
                 &username.to_ascii_lowercase(),
                 serde_json::json!({}),
             )
             .await;
+            state.drop_sessions(&username.to_ascii_lowercase(), &headers, false);
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => web_reply(StatusCode::NOT_FOUND, "no such admin"),
