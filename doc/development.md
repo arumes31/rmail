@@ -50,8 +50,8 @@ All base images are pinned by digest.
   and delivers to any local mailbox: it must bind to loopback or a private
   network unless `LMTP_ALLOW_PUBLIC=true`, and off loopback it needs
   `LMTP_ALLOW`. MX, submission, IMAP,
-  ManageSieve and LMTP accept at most 16 connections per client IP (an IPv6
-  /64 counts as one client on SMTP, LMTP and IMAP before login). On IMAP
+  ManageSieve and LMTP accept at most 16 connections per client IP (on SMTP,
+  LMTP and IMAP before login an IPv6 /64 together at most 64). On IMAP
   that counts only connections not
   yet logged in; after login the limit is 20 per user and IP. Loopback clients
   are exempt, and LMTP and submission also exempt private networks.

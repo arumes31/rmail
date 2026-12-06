@@ -56,6 +56,10 @@ pub trait RecipientDirectory: Send + Sync {
         Ok(false)
     }
     fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError>;
+    /// Whether `domain` is hosted here at all, disabled domains included.
+    fn is_hosted_domain(&self, domain: &str) -> Result<bool, LookupError> {
+        self.is_local_domain(domain)
+    }
     /// Whether `user` may use `sender` as envelope sender because `sender`
     /// is an alias that redirects to `user`.
     fn may_send_as(&self, _sender: &str, _user: &str) -> Result<bool, LookupError> {
@@ -280,6 +284,10 @@ impl RecipientDirectory for PgDirectory {
 
     fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError> {
         Ok(self.domain(domain)?.is_some_and(|row| !row.disabled))
+    }
+
+    fn is_hosted_domain(&self, domain: &str) -> Result<bool, LookupError> {
+        Ok(self.domain(domain)?.is_some())
     }
 
     fn copy_to_sent(&self, address: &str) -> Result<bool, LookupError> {
@@ -694,9 +702,18 @@ impl SenderClaim {
             .filter(|(name, _)| name == "from")
             .map(|(_, value)| value)
             .collect();
-        let from = crate::dkim::from_address(message)
-            .filter(|_| froms.len() == 1)
-            .and_then(|a| domain(&a));
+        // Exactly one From that names exactly one mailbox, nothing after it.
+        // Parsed on its own, so a raw byte in another header does not hide it.
+        let from = match froms.as_slice() {
+            [value] => {
+                let field = format!("From:{value}\r\n\r\n");
+                (!crate::dkim::from_has_multiple_mailboxes(field.as_bytes()))
+                    .then(|| crate::dkim::from_address(field.as_bytes()))
+                    .flatten()
+                    .and_then(|a| domain(&a))
+            }
+            _ => None,
+        };
         let from_local = match &from {
             Some(from) => is_local(from),
             None => froms.iter().any(|value| {
@@ -947,16 +964,17 @@ impl SrsRewriter {
 
     /// The original address behind one of our SRS addresses, if valid.
     pub(crate) fn reverse(&self, address: &str) -> Option<Result<String, ()>> {
+        self.reverse_checked(address)
+            .map(|reversed| reversed.map_err(|_| ()))
+    }
+
+    /// [`Self::reverse`] with the check that failed.
+    fn reverse_checked(&self, address: &str) -> Option<Result<String, crate::srs::SrsError>> {
         let (_, domain) = address.rsplit_once('@')?;
         if !domain.eq_ignore_ascii_case(&self.domain) || !crate::srs::is_srs_address(address) {
             return None;
         }
-        Some(
-            self.srs
-                .reverse(address, Self::now())
-                .map(|r| r.address)
-                .map_err(|_| ()),
-        )
+        Some(self.srs.reverse(address, Self::now()).map(|r| r.address))
     }
 
     pub(crate) fn forward(&self, sender: &str) -> Result<String, ()> {
@@ -1332,7 +1350,10 @@ impl MxSink {
             return RcptResult::Accepted;
         }
         // A bounce to one of our SRS addresses goes back to the original sender.
-        let targets = if let Some(reversed) = self.srs.as_ref().and_then(|srs| srs.reverse(address))
+        let targets = if let Some(reversed) = self
+            .srs
+            .as_ref()
+            .and_then(|srs| srs.reverse_checked(address))
         {
             // Only bounces (null sender) may use the reverse path; anything
             // else would make every valid SRS address an open relay.
@@ -1342,18 +1363,28 @@ impl MxSink {
                     "Recipient address rejected",
                 ));
             }
-            let Ok(original) = reversed else {
-                // Guessing the hash costs the client like guessing recipients.
-                self.karma(crate::connection_checks::KARMA_BAD_RECIPIENT);
-                return RcptResult::Rejected(Failure::permanent("5.1.1", "Invalid SRS address"));
+            let original = match reversed {
+                Ok(original) => original,
+                Err(error) => {
+                    // Guessing the hash costs the client like guessing
+                    // recipients; a late (expired) genuine bounce does not.
+                    if error == crate::srs::SrsError::HashMismatch {
+                        self.karma(crate::connection_checks::KARMA_BAD_RECIPIENT);
+                    }
+                    return RcptResult::Rejected(Failure::permanent(
+                        "5.1.1",
+                        "Invalid SRS address",
+                    ));
+                }
             };
-            // A local original obeys the directory like any other recipient
-            // (disabled or internal-only mailboxes stay closed).
+            // An original in a domain hosted here (disabled ones too) obeys
+            // the directory like any other recipient: disabled domains and
+            // mailboxes, internal-only mailboxes stay closed.
             let domain = original.rsplit_once('@').map_or("", |(_, d)| d);
             let unavailable = || {
                 RcptResult::Rejected(Failure::temporary("4.3.0", "Recipient lookup unavailable"))
             };
-            match self.directory.is_local_domain(domain) {
+            match self.directory.is_hosted_domain(domain) {
                 Ok(false) => vec![original],
                 Ok(true) => match self.directory.route(&original) {
                     Ok(Route::Deliver(targets)) => targets,
@@ -2055,26 +2086,29 @@ pub(crate) fn strip_own_authentication_results(message: &[u8], authserv_id: &str
     crate::spam_policy::strip_headers(message, |name, value| {
         // RFC 8601 allows comments and a version beside the id (`id (x) 1;`),
         // and the id may be quoted: clients read all of those as ours.
-        let mut depth = 0usize;
-        let id: String = value
-            .split(';')
-            .next()
-            .unwrap_or("")
+        // Comments go first (they may hold `;`), nested and with `\` escapes.
+        let (mut depth, mut escaped) = (0usize, false);
+        let uncommented: String = value
             .chars()
-            .filter(|c| match c {
-                '(' => {
-                    depth += 1;
-                    false
+            .filter(|&c| {
+                if escaped {
+                    escaped = false;
+                    return false;
                 }
-                ')' => {
-                    depth = depth.saturating_sub(1);
-                    false
+                match c {
+                    '\\' if depth > 0 => escaped = true,
+                    '(' => depth += 1,
+                    ')' if depth > 0 => depth -= 1,
+                    _ => return depth == 0,
                 }
-                _ => depth == 0,
+                false
             })
             .collect();
         name.trim().eq_ignore_ascii_case("authentication-results")
-            && id
+            && uncommented
+                .split(';')
+                .next()
+                .unwrap_or("")
                 .split_whitespace()
                 .next()
                 .is_some_and(|id| id.trim_matches('"').eq_ignore_ascii_case(authserv_id))
@@ -2235,19 +2269,9 @@ pub const MAX_CONNECTIONS: usize = 128;
 /// every session slot.
 /// IMAP counts only connections not yet logged in (see
 /// `imap::LoginSlot`).
-/// An IPv6 client counts by its /64 ([`slot_ip`]).
+/// An IPv6 /64 together gets [`crate::lmtp::PREFIX_SHARE`] times this
+/// ([`PeerSlots::acquire_client`]).
 pub const MAX_CONNECTIONS_PER_IP: usize = 16;
-
-/// The key of a client's connection slots: its IPv4 address, or its IPv6 /64
-/// (one subscriber's prefix), so rotating within the prefix gains no slots.
-pub(crate) fn slot_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
-    match ip.to_canonical() {
-        std::net::IpAddr::V6(v6) => {
-            std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64)).into()
-        }
-        v4 => v4,
-    }
-}
 
 /// `SMTP_MAX_CONNECTIONS` (1..=4096) and `SMTP_MAX_CONNECTIONS_PER_IP`
 /// (1..=total) for every SMTP listener; unset keeps the defaults above.
@@ -2300,6 +2324,28 @@ impl<K: std::hash::Hash + Eq + Clone> PeerSlots<K> {
             slots: self.clone(),
             key,
         })
+    }
+
+    /// One client's slots: `limit` per address and, for IPv6, `limit` ×
+    /// [`crate::lmtp::PREFIX_SHARE`] for its whole /64, so rotating within a
+    /// prefix gains little while a provider's many hosts are not starved.
+    /// `key` turns an address into the map key.
+    pub(crate) fn acquire_client(
+        self: &Arc<Self>,
+        ip: std::net::IpAddr,
+        limit: usize,
+        key: impl Fn(std::net::IpAddr) -> K,
+    ) -> Option<Vec<PeerSlot<K>>> {
+        let ip = ip.to_canonical();
+        let mut held = vec![self.acquire(key(ip), limit)?];
+        if let std::net::IpAddr::V6(v6) = ip {
+            // The /64 with a zero interface id is the subnet-router anycast
+            // address, never a client's own source address.
+            let prefix = std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64));
+            let shared = limit.saturating_mul(crate::lmtp::PREFIX_SHARE);
+            held.push(self.acquire(key(prefix.into()), shared)?);
+        }
+        Some(held)
     }
 }
 
@@ -2394,7 +2440,7 @@ where
                     continue;
                 };
                 let peer_slot = match capped(peer.ip()) {
-                    true => match peer_slots.acquire(slot_ip(peer.ip()), per_ip) {
+                    true => match peer_slots.acquire_client(peer.ip(), per_ip, |ip| ip) {
                         Some(slot) => Some(slot),
                         None => {
                             if mode == TlsMode::StartTls {
@@ -2542,7 +2588,8 @@ async fn run<T: AsyncRead + AsyncWrite + Unpin, S: RecipientSink + Send + 'stati
     let driven = tokio::time::timeout_at(deadline, async move {
         let mut buf = [0u8; 8192];
         while !session.is_closed() && !session.starttls_requested() {
-            let read = match tokio::time::timeout(IDLE_TIMEOUT, io.read(&mut buf)).await {
+            let wait = session.read_timeout(IDLE_TIMEOUT);
+            let read = match tokio::time::timeout(wait, io.read(&mut buf)).await {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                 Ok(Ok(read)) => read,
             };
@@ -2675,17 +2722,40 @@ mod tests {
         let second = b"From: x@attacker.test\r\nFrom: ceo@example.org\r\n\r\nb\r\n";
         let second = SenderClaim::of(second, Some("x@attacker.test"), local);
         assert!(second.from_local && !second.aligned);
+        // Text after the angle-addr is shown by clients: still our claim.
+        let trailing = SenderClaim::of(
+            &msg("<a@attacker.test> ceo@example.org"),
+            Some("a@attacker.test"),
+            local,
+        );
+        assert!(trailing.from_local && !trailing.aligned);
+        // A raw byte in another header does not break alignment.
+        let aligned = SenderClaim::of(raw, Some("bounce@example.org"), local);
+        assert!(aligned.from_local && aligned.envelope_local && aligned.aligned);
     }
 
     use super::*;
 
     #[test]
-    fn connection_slots_count_an_ipv6_client_by_its_prefix() {
-        let ip = |text: &str| slot_ip(text.parse().unwrap());
-        assert_eq!(ip("2001:db8:1:2:3:4:5:6"), ip("2001:db8:1:2::9"));
-        assert_ne!(ip("2001:db8:1:2::1"), ip("2001:db8:1:3::1"));
-        assert_ne!(ip("192.0.2.7"), ip("192.0.2.8"));
-        assert_eq!(ip("::ffff:192.0.2.7"), ip("192.0.2.7"));
+    fn connection_slots_count_an_ipv6_client_by_address_and_prefix() {
+        let slots = Arc::new(PeerSlots::default());
+        let take = |ip: &str| slots.acquire_client(ip.parse().unwrap(), 2, |ip| ip);
+        // Each host of a /64 has its own 2 slots, the /64 together 2 × 4.
+        let held: Vec<_> = (1..=4)
+            .flat_map(|n| {
+                let ip = format!("2001:db8:1:2::{n}");
+                [take(&ip).unwrap(), take(&ip).unwrap()]
+            })
+            .collect();
+        assert!(take("2001:db8:1:2::1").is_none(), "per address");
+        assert!(take("2001:db8:1:2::5").is_none(), "per /64");
+        assert!(take("2001:db8:1:3::1").is_some(), "another /64");
+        // IPv4 counts per address only; a mapped address is the same client.
+        let v4: Vec<_> = (0..2).map(|_| take("::ffff:192.0.2.7").unwrap()).collect();
+        assert!(take("192.0.2.7").is_none());
+        assert!(take("192.0.2.8").is_some());
+        drop((held, v4));
+        assert!(slots.0.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2735,6 +2805,44 @@ mod tests {
             RcptResult::Rejected(f) if f.status == "5.1.1"
         ));
         assert_eq!(rcpt(&mut sink, "x@sender.example"), RcptResult::Accepted);
+        // A hosted but disabled domain is not "remote": the directory refuses it.
+        assert!(matches!(
+            rcpt(&mut sink, "x@disabled.example"),
+            RcptResult::Rejected(f) if f.status == "5.1.2"
+        ));
+        // Only a wrong hash costs karma; a late genuine bounce does not.
+        let checks =
+            crate::connection_checks::ConnectionChecks::new(Duration::ZERO, Vec::new(), None, -3)
+                .unwrap();
+        sink.checks = Some(checks.clone());
+        sink.client.0 = Some("192.0.2.33".parse().unwrap());
+        let expired = crate::srs::Srs::with_secrets(
+            vec![secret.to_owned()],
+            crate::srs::SrsConfig {
+                hash_length: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .forward(
+            "x@sender.example",
+            "mx.test",
+            SrsRewriter::now() - 40 * 86_400,
+        )
+        .unwrap()
+        .address;
+        let invalid = |sink: &mut MxSink, address: &str| matches!(sink.rcpt(address), RcptResult::Rejected(f) if f.text == "Invalid SRS address");
+        assert!(invalid(&mut sink, &expired));
+        assert!(checks.karma_entries(10).is_empty());
+        let mut forged = signed.clone();
+        let other = if signed[5..6].eq_ignore_ascii_case("a") {
+            "B"
+        } else {
+            "A"
+        };
+        forged.replace_range(5..6, other);
+        assert!(invalid(&mut sink, &forged));
+        assert_eq!(checks.karma_entries(10).len(), 1);
         // A sender SRS cannot carry is forwarded with the null sender.
         sink.sender = Some(format!("{}@sender.example", "v".repeat(65)));
         assert_eq!(
@@ -2797,6 +2905,9 @@ mod tests {
             "mx.example.com (x); dkim=pass",
             "(x) mx.example.com; dkim=pass",
             "\"mx.example.com\"; dkim=pass",
+            "(a;b) mx.example.com; dkim=pass",
+            "(a \\) b) mx.example.com; dkim=pass",
+            "(a (b; c) d) mx.example.com; dkim=pass",
         ] {
             let message = format!("Authentication-Results: {forged}\r\nSubject: hi\r\n\r\nb\r\n");
             assert_eq!(
@@ -2810,6 +2921,12 @@ mod tests {
         assert_eq!(
             strip_own_authentication_results(other, "mx.example.com"),
             other
+        );
+        // Exact match only: a longer id is someone else's.
+        let longer = b"Authentication-Results: mx.example.com.evil; dkim=pass\r\n\r\nb\r\n";
+        assert_eq!(
+            strip_own_authentication_results(longer, "mx.example.com"),
+            longer
         );
     }
 
@@ -2865,11 +2982,17 @@ mod tests {
                 a if a.ends_with("@other.example") => {
                     Route::Rejected(Failure::permanent("5.7.1", "Relay access denied"))
                 }
+                a if a.ends_with("@disabled.example") => {
+                    Route::Rejected(Failure::permanent("5.1.2", "Domain is disabled"))
+                }
                 _ => Route::Rejected(Failure::permanent("5.1.1", "No such user here")),
             })
         }
         fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError> {
             Ok(domain == "example.test")
+        }
+        fn is_hosted_domain(&self, domain: &str) -> Result<bool, LookupError> {
+            Ok(domain == "example.test" || domain == "disabled.example")
         }
     }
 

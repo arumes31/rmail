@@ -103,13 +103,16 @@ const MAX_SESSION_ERRORS: u8 = 10;
 
 /// DATA bytes buffered right now by all sessions of this process.
 static INFLIGHT_DATA_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// DATA bytes buffered right now per unauthenticated SMTP client
-/// ([`crate::failure_throttle::client_bucket`]: an IPv4 address, an IPv6 /64).
+/// DATA bytes buffered right now per unauthenticated SMTP client address,
+/// and per IPv6 /64 ([`crate::failure_throttle::client_bucket`]).
 static INFLIGHT_PEER_BYTES: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Maximum-size messages one unauthenticated client may buffer at once,
 /// so a few trickling sessions of one host cannot fill the process budget.
 pub const PEER_DATA_MESSAGES: usize = 2;
+/// One IPv6 /64 together may hold this many times a single address's share:
+/// large providers send from many hosts inside one prefix.
+pub const PREFIX_SHARE: usize = 4;
 /// An unauthenticated SMTP client holding more than [`SLOW_DATA_HELD`] must
 /// send [`SLOW_DATA_BYTES`] per [`SLOW_DATA_WINDOW`], or it gets 421: a
 /// buffered message is not parked in the budget by a trickle.
@@ -359,8 +362,9 @@ struct DataState {
     charged: usize,
     /// Process budget this session may fill: [`Session::data_budget`].
     budget: usize,
-    /// Unauthenticated SMTP client and its cap.
-    peer: Option<(String, usize)>,
+    /// Unauthenticated SMTP client: its address and, for IPv6, its /64,
+    /// each with its cap. Empty for every other session.
+    peers: Vec<(String, usize)>,
     /// Octets received since `window` began: [`SLOW_DATA_WINDOW`].
     window: std::time::Instant,
     window_bytes: usize,
@@ -381,19 +385,21 @@ impl DataState {
     fn release(&mut self) {
         self.message = Vec::new();
         INFLIGHT_DATA_BYTES.fetch_sub(self.charged, Ordering::Relaxed);
-        if let Some((peer, _)) = &self.peer {
+        if !self.peers.is_empty() {
             let mut held = peer_bytes();
-            if let Some(bytes) = held.get_mut(peer) {
-                *bytes = bytes.saturating_sub(self.charged);
-                if *bytes == 0 {
-                    held.remove(peer);
+            for (peer, _) in &self.peers {
+                if let Some(bytes) = held.get_mut(peer) {
+                    *bytes = bytes.saturating_sub(self.charged);
+                    if *bytes == 0 {
+                        held.remove(peer);
+                    }
                 }
             }
         }
         self.charged = 0;
     }
 
-    fn new(budget: usize, peer: Option<(String, usize)>) -> Self {
+    fn new(budget: usize, peers: Vec<(String, usize)>) -> Self {
         Self {
             message: Vec::new(),
             line: Vec::new(),
@@ -404,7 +410,7 @@ impl DataState {
             over_budget: false,
             charged: 0,
             budget,
-            peer,
+            peers,
             window: std::time::Instant::now(),
             window_bytes: 0,
             started: std::time::Instant::now(),
@@ -436,16 +442,21 @@ impl DataState {
             self.over_budget = true;
             return self.release();
         }
-        if let Some((peer, cap)) = &self.peer {
+        if !self.peers.is_empty() {
             let mut held = peer_bytes();
-            let entry = held.entry(peer.clone()).or_default();
-            if *entry + bytes > *cap {
+            let full = self
+                .peers
+                .iter()
+                .any(|(peer, cap)| held.get(peer).copied().unwrap_or(0) + bytes > *cap);
+            if full {
                 drop(held);
                 INFLIGHT_DATA_BYTES.fetch_sub(bytes, Ordering::Relaxed);
                 self.over_budget = true;
                 return self.release();
             }
-            *entry += bytes;
+            for (peer, _) in &self.peers {
+                *held.entry(peer.clone()).or_default() += bytes;
+            }
         }
         self.charged += bytes;
         self.message.extend_from_slice(line);
@@ -593,26 +604,27 @@ where
             self.transaction = Transaction::default();
             return out;
         }
-        if let Some(data) = self.data.as_mut().filter(|data| data.peer.is_some()) {
-            if data.window.elapsed() >= SLOW_DATA_WINDOW {
-                if data.charged > SLOW_DATA_HELD && data.window_bytes < SLOW_DATA_BYTES {
-                    reply(&mut out, 421, "4.4.2", "DATA too slow, closing connection");
-                    self.closed = true;
-                    self.data = None;
-                    self.transaction = Transaction::default();
-                    return out;
-                }
-                data.window = std::time::Instant::now();
-                data.window_bytes = 0;
+        if let Some(data) = self.data.as_mut().filter(|data| !data.peers.is_empty())
+            && data.window.elapsed() >= SLOW_DATA_WINDOW
+        {
+            if data.charged > SLOW_DATA_HELD && data.window_bytes < SLOW_DATA_BYTES {
+                reply(&mut out, 421, "4.4.2", "DATA too slow, closing connection");
+                self.closed = true;
+                self.data = None;
+                self.transaction = Transaction::default();
+                return out;
             }
-            data.window_bytes = data.window_bytes.saturating_add(input.len());
+            data.window = std::time::Instant::now();
+            data.window_bytes = 0;
         }
         for &byte in input {
             // STARTTLS ends cleartext parsing; pipelined bytes are discarded.
             if self.closed || self.starttls_pending {
                 break;
             }
-            if self.data.is_some() {
+            if let Some(data) = self.data.as_mut() {
+                // Counted here, so a body pipelined behind DATA counts too.
+                data.window_bytes = data.window_bytes.saturating_add(1);
                 self.consume_data_byte(byte, &mut out);
             } else {
                 self.consume_command_byte(byte, &mut out);
@@ -623,6 +635,18 @@ where
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// How long the transport may wait for the next read: `idle`, but only
+    /// [`SLOW_DATA_WINDOW`] while an unauthenticated client holds more than
+    /// [`SLOW_DATA_HELD`], so a silent one cannot park its buffer.
+    pub fn read_timeout(&self, idle: std::time::Duration) -> std::time::Duration {
+        match &self.data {
+            Some(data) if !data.peers.is_empty() && data.charged > SLOW_DATA_HELD => {
+                idle.min(SLOW_DATA_WINDOW)
+            }
+            _ => idle,
+        }
     }
 
     pub fn sink(&self) -> &S {
@@ -1020,12 +1044,13 @@ where
             return;
         }
         let budget = self.data_budget();
-        let peer = self.data_peer();
-        if INFLIGHT_DATA_BYTES.load(Ordering::Relaxed) >= budget
-            || peer
-                .as_ref()
-                .is_some_and(|(peer, cap)| peer_bytes().get(peer).is_some_and(|held| held >= cap))
-        {
+        let peers = self.data_peers();
+        let held = peer_bytes();
+        let peer_full = peers
+            .iter()
+            .any(|(peer, cap)| held.get(peer).is_some_and(|held| held >= cap));
+        drop(held);
+        if INFLIGHT_DATA_BYTES.load(Ordering::Relaxed) >= budget || peer_full {
             self.transaction = Transaction::default();
             return reply(out, 451, "4.3.2", "System busy, try again later");
         }
@@ -1034,7 +1059,7 @@ where
             self.count(crate::stats::Counter::SmtpRejected);
             return reply(out, failure.code, &failure.status, &failure.text);
         }
-        let mut data = DataState::new(budget, peer);
+        let mut data = DataState::new(budget, peers);
         // A slow but honest uplink still gets a declared large message in.
         data.deadline += std::time::Duration::from_secs(
             self.transaction.declared_size.unwrap_or(0) / MIN_DATA_RATE,
@@ -1055,11 +1080,23 @@ where
             .max(self.config.limits.max_message_bytes)
     }
 
-    fn data_peer(&self) -> Option<(String, usize)> {
+    /// The DATA caps of an unauthenticated SMTP client: its address, and for
+    /// IPv6 also its /64 with [`PREFIX_SHARE`] times the room.
+    fn data_peers(&self) -> Vec<(String, usize)> {
         let cap = PEER_DATA_MESSAGES.saturating_mul(self.config.limits.max_message_bytes);
-        self.peer
+        let Some(ip) = self
+            .peer
             .filter(|_| self.config.smtp && !self.authenticated)
-            .map(|ip| (crate::failure_throttle::client_bucket(ip), cap))
+        else {
+            return Vec::new();
+        };
+        let ip = ip.to_canonical();
+        let mut peers = vec![(ip.to_string(), cap)];
+        if ip.is_ipv6() {
+            let prefix = crate::failure_throttle::client_bucket(ip);
+            peers.push((prefix, cap.saturating_mul(PREFIX_SHARE)));
+        }
+        peers
     }
 
     fn handle_rset(&mut self, out: &mut Vec<u8>) {
@@ -1700,17 +1737,47 @@ mod session_limit_tests {
         assert!(peer_bytes().get("2001:db8:0:0::/64").is_none());
         assert!(text(session.feed(b".\r\n")).starts_with("552 "));
 
-        // Past SLOW_DATA_HELD, a window with too few octets ends the session.
+        // Hosts of one /64 each have their own share; together PREFIX_SHARE
+        // times one share (8 × 9,000 fits 80,000, a ninth message does not).
+        let hosts: Vec<_> = (1..=9)
+            .map(|n| {
+                let mut session = open(&config);
+                session.peer = Some(format!("2001:db8::{n}").parse().unwrap());
+                assert!(text(session.feed(b"DATA\r\n")).starts_with("354 "));
+                session.feed(line.as_bytes());
+                session
+            })
+            .collect();
+        let refused: Vec<bool> = hosts
+            .iter()
+            .map(|s| s.data.as_ref().unwrap().over_budget)
+            .collect();
+        assert_eq!(
+            refused,
+            [false, false, false, false, false, false, false, false, true]
+        );
+        assert_eq!(peer_bytes().get("2001:db8:0:0::/64"), Some(&72_000));
+        assert_eq!(peer_bytes().get("2001:db8::1"), Some(&9_000));
+        drop(hosts);
+        assert!(peer_bytes().get("2001:db8:0:0::/64").is_none());
+        assert!(peer_bytes().get("2001:db8::1").is_none());
+
+        // Past SLOW_DATA_HELD, a window with too few octets ends the session;
+        // a body pipelined behind DATA counts as progress.
         let mut session = open(&Config::smtp("mx.test", false));
         session.peer = Some("192.0.2.9".parse().unwrap());
-        assert!(text(session.feed(b"DATA\r\n")).starts_with("354 "));
         let stale = |session: &mut Session<InMemorySink>| {
             session.data.as_mut().unwrap().window = std::time::Instant::now()
                 .checked_sub(SLOW_DATA_WINDOW)
                 .unwrap();
         };
         let megabyte = format!("{}\r\n", "x".repeat(900)).repeat(1_200);
-        session.feed(megabyte.as_bytes());
+        let idle = std::time::Duration::from_secs(300);
+        assert_eq!(session.read_timeout(idle), idle);
+        let pipelined = [b"DATA\r\n".as_slice(), megabyte.as_bytes()].concat();
+        assert!(text(session.feed(&pipelined)).starts_with("354 "));
+        // A silent client holding the megabyte is cut off after one window.
+        assert_eq!(session.read_timeout(idle), SLOW_DATA_WINDOW);
         stale(&mut session);
         // The window that brought the megabyte counts as progress.
         assert!(session.feed(b"x\r\n").is_empty());

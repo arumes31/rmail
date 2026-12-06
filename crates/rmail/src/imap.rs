@@ -9172,7 +9172,7 @@ pub(crate) struct UserSlot(Option<crate::mx::PeerSlot<SlotKey>>);
 pub(crate) struct LoginSlot {
     slots: std::sync::Arc<ConnectionSlots>,
     peer: std::net::IpAddr,
-    _held: Option<crate::mx::PeerSlot<SlotKey>>,
+    _held: Vec<crate::mx::PeerSlot<SlotKey>>,
     authenticated: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -9184,11 +9184,10 @@ impl LoginSlot {
     ) -> Option<Self> {
         let peer = peer.to_canonical();
         let held = match peer.is_loopback() {
-            true => None,
-            false => Some(slots.acquire(
-                (None, crate::mx::slot_ip(peer)),
-                crate::mx::MAX_CONNECTIONS_PER_IP,
-            )?),
+            true => Vec::new(),
+            false => {
+                slots.acquire_client(peer, crate::mx::MAX_CONNECTIONS_PER_IP, |ip| (None, ip))?
+            }
         };
         Some(Self {
             slots: slots.clone(),
@@ -9218,7 +9217,7 @@ impl LoginSlot {
     /// The login completed: hold the (user, IP) slot instead of the pre-login one.
     pub(crate) fn commit(&mut self, reserved: UserSlot) {
         if let Some(slot) = reserved.0 {
-            self._held = Some(slot);
+            self._held = vec![slot];
         }
         self.authenticated
             .store(true, std::sync::atomic::Ordering::Relaxed);
