@@ -103,9 +103,17 @@ impl axum::serve::Listener for Bounded {
             // Further clients wait in the kernel backlog until a slot frees.
             let permit = self.permits.clone().acquire_owned().await;
             let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
-            // One address over its share is closed (dropped) at once.
-            let Some(slot) = self.clients.acquire(addr.ip(), self.per_client) else {
-                continue;
+            // One address over its share is closed (dropped) at once. A
+            // reverse proxy (loopback or a private network) carries every
+            // validation from one address, so it is only under the total cap.
+            let ip = addr.ip().to_canonical();
+            let slot = if crate::lmtp_server::trusted_network(ip) {
+                None
+            } else {
+                let Some(slot) = self.clients.acquire(ip, self.per_client) else {
+                    continue;
+                };
+                Some(slot)
             };
             let conn = Conn {
                 stream,
@@ -126,7 +134,7 @@ pub struct Conn {
     stream: TcpStream,
     deadline: Pin<Box<Sleep>>,
     _permit: Option<OwnedSemaphorePermit>,
-    _slot: crate::mx::PeerSlot,
+    _slot: Option<crate::mx::PeerSlot>,
 }
 
 impl Conn {
@@ -270,22 +278,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_address_over_its_share_is_closed_at_once() {
-        use tokio::io::AsyncReadExt;
+    async fn the_per_client_cap_spares_a_proxy_but_not_a_public_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let listener = bounded(listener, 8, 1, Duration::from_secs(30));
             axum::serve(listener, ChallengeTokens::default().router()).await
         });
+        // Loopback (a reverse proxy): more than one connection is served.
         let _held = TcpStream::connect(addr).await.unwrap();
-        let mut extra = TcpStream::connect(addr).await.unwrap();
-        // Closed long before the 30 s lifetime: EOF or a reset.
-        let mut rest = Vec::new();
-        let closed = tokio::time::timeout(Duration::from_secs(5), extra.read_to_end(&mut rest))
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        second
+            .write_all(b"GET /.well-known/acme-challenge/x HTTP/1.1\r\nHost: a\r\n\r\n")
             .await
-            .expect("the extra connection was not closed");
-        assert!(closed.is_err() || rest.is_empty());
+            .unwrap();
+        let mut reply = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(5), second.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 404");
         server.abort();
+
+        // A public address gets `per_client` slots, a mapped one included.
+        let slots = Arc::new(crate::mx::PeerSlots::default());
+        let public: std::net::IpAddr = "::ffff:203.0.113.7".parse().unwrap();
+        assert!(!crate::lmtp_server::trusted_network(public.to_canonical()));
+        let first = slots.acquire(public.to_canonical(), 1);
+        assert!(first.is_some());
+        assert!(slots.acquire("203.0.113.7".parse().unwrap(), 1).is_none());
+        let private: std::net::IpAddr = "::ffff:10.0.0.5".parse().unwrap();
+        assert!(crate::lmtp_server::trusted_network(private.to_canonical()));
     }
 }

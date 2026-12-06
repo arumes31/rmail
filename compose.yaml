@@ -302,7 +302,7 @@ services:
       - sh
       - -c
       - |
-        pw=$$(printf %s "$$REDIS_PASSWORD" | sed 's/[\\"]/\\&/g')
+        pw=$$(printf %s "$$REDIS_PASSWORD" | sed -e 's/[\]/&&/g' -e 's/"/\\"/g')
         exec docker-entrypoint.sh redis-server - --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction <<EOF
         requirepass "$$pw"
         EOF

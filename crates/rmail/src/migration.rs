@@ -437,14 +437,13 @@ fn migrations() -> Migrator {
     migrator
 }
 
-/// The newest migration this build carries.
-pub fn latest() -> i64 {
+/// Every migration version this build carries.
+pub fn versions() -> Vec<i64> {
     migrations()
         .migrations
         .iter()
         .map(|migration| migration.version)
-        .max()
-        .unwrap_or(0)
+        .collect()
 }
 
 /// Explicit maintenance operation. Serving never invokes this function.

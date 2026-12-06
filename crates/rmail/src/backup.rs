@@ -90,6 +90,9 @@ pub struct BackupSummary {
     pub files: usize,
     pub directories: usize,
     pub bytes: u64,
+    /// Files listed but gone when read (moved or expunged during the run);
+    /// not written to the manifest.
+    pub skipped: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -439,12 +442,15 @@ fn walk(
         return Err(BackupError::TooLarge);
     }
     // Mail keeps moving under a running backup (delivery, flag renames,
-    // expunge): a listed child that is gone when reached is skipped, and is
-    // picked up under its new name by the next run. The roots must exist.
+    // expunge): a listed child that is gone when reached is skipped and
+    // counted (`walk_maildir_cur` looks for a renamed one). Roots must exist.
     let vanished = |error: &io::Error| depth > 0 && error.kind() == io::ErrorKind::NotFound;
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if vanished(&error) => return Ok(()),
+        Err(error) if vanished(&error) => {
+            summary.skipped += 1;
+            return Ok(());
+        }
         Err(_) => return Err(BackupError::Io),
     };
     if metadata.file_type().is_symlink() {
@@ -454,7 +460,10 @@ fn walk(
         validate_relative(relative, limits)?;
         let listing = match fs::read_dir(path) {
             Ok(listing) => listing,
-            Err(error) if vanished(&error) => return Ok(()),
+            Err(error) if vanished(&error) => {
+                summary.skipped += 1;
+                return Ok(());
+            }
             Err(_) => return Err(BackupError::Io),
         };
         entries.push(Entry {
@@ -490,8 +499,17 @@ fn walk(
             validate_component(name)?;
             children.push((format!("{relative}/{name}"), entry.path()));
         }
-        children.sort_by(|left, right| left.0.cmp(&right.0));
+        // In a Maildir, new/ before cur/: a message moved new -> cur after
+        // new/ was read is then still in cur/ when cur/ is listed.
+        let maildir = ["cur", "new"].iter().all(|part| path.join(part).is_dir());
+        children.sort_by_cached_key(|(child_relative, child_path)| {
+            let cur_last = maildir && child_path.file_name().is_some_and(|name| name == "cur");
+            (cur_last, child_relative.clone())
+        });
+        let in_cur = path.file_name().is_some_and(|name| name == "cur")
+            && path.with_file_name("new").is_dir();
         for (child_relative, child_path) in children {
+            let skipped = summary.skipped;
             walk(
                 &child_path,
                 &child_relative,
@@ -501,6 +519,18 @@ fn walk(
                 entries,
                 summary,
             )?;
+            if in_cur && summary.skipped > skipped {
+                walk_renamed(
+                    path,
+                    relative,
+                    &child_path,
+                    depth + 1,
+                    limits,
+                    writer,
+                    entries,
+                    summary,
+                )?;
+            }
         }
         return Ok(());
     }
@@ -519,7 +549,10 @@ fn walk(
         None => match writer.store(path, remaining) {
             // The source was gone when opened for the copy: skipped like one
             // gone before the stat. Store write errors still fail the run.
-            Err(BackupError::Missing) if depth > 0 => return Ok(()),
+            Err(BackupError::Missing) if depth > 0 => {
+                summary.skipped += 1;
+                return Ok(());
+            }
             stored => stored?,
         },
     };
@@ -535,6 +568,51 @@ fn walk(
         dev,
         inode,
     });
+    Ok(())
+}
+
+/// A message in a Maildir `cur/` that vanished was usually renamed by a flag
+/// change (`<base>:2,` -> `<base>:2,S`): list `cur/` once more and store the
+/// file with the same base name instead, which then no longer counts as
+/// skipped. A second disappearance stays skipped.
+#[allow(clippy::too_many_arguments)]
+fn walk_renamed(
+    cur: &Path,
+    relative: &str,
+    gone: &Path,
+    depth: u32,
+    limits: BackupLimits,
+    writer: &mut Writer<'_>,
+    entries: &mut Vec<Entry>,
+    summary: &mut BackupSummary,
+) -> Result<(), BackupError> {
+    let base = |name: &str| name.split(':').next().unwrap_or_default().to_owned();
+    let Some(gone_base) = gone.file_name().and_then(|name| name.to_str()).map(base) else {
+        return Ok(());
+    };
+    let Ok(listing) = fs::read_dir(cur) else {
+        return Ok(());
+    };
+    let renamed = listing.flatten().find_map(|entry| {
+        let name = entry.file_name().into_string().ok()?;
+        (base(&name) == gone_base && validate_component(&name).is_ok()).then_some(name)
+    });
+    let Some(name) = renamed else {
+        return Ok(());
+    };
+    let files = summary.files;
+    walk(
+        &cur.join(&name),
+        &format!("{relative}/{name}"),
+        depth,
+        limits,
+        writer,
+        entries,
+        summary,
+    )?;
+    if summary.files > files {
+        summary.skipped -= 1;
+    }
     Ok(())
 }
 
@@ -875,6 +953,7 @@ fn parse_manifest(text: &str, limits: BackupLimits) -> Result<Parsed, BackupErro
             files,
             directories,
             bytes,
+            skipped: 0,
         },
     ))
 }
@@ -1120,6 +1199,7 @@ mod tests {
             files: entries.len(),
             directories: 0,
             bytes: 0,
+            skipped: 0,
         };
         assert!(render_manifest(&entries, summary).is_ok());
     }
@@ -1309,6 +1389,77 @@ mod tests {
             ),
             Err(BackupError::Missing)
         );
+    }
+
+    #[test]
+    fn a_message_moved_during_the_walk_is_stored_under_its_new_name() {
+        let (root, source) = source();
+        let maildir = source.join("mail/example.test/alice/Maildir");
+        fs::create_dir_all(maildir.join("cur")).unwrap();
+        // new/ is read before cur/, so a message moved new -> cur in between
+        // is found in cur/.
+        let backup = root.path().join("backup");
+        create(&source, &backup, &["mail"], BackupLimits::default()).unwrap();
+        let manifest = Manifest::read(&backup, BackupLimits::default()).unwrap();
+        let at = |part: &str| {
+            manifest
+                .entries
+                .iter()
+                .position(|entry| entry.path == format!("mail/example.test/alice/Maildir/{part}"))
+                .unwrap()
+        };
+        assert!(at("new") < at("cur"));
+
+        // Listed as `1:2,`, renamed to `1:2,S` (a flag change) before it was
+        // read: stored under the new name, not counted as skipped.
+        fs::write(maildir.join("cur/1:2,S"), b"Subject: x\r\n\r\nbody\r\n").unwrap();
+        let store = root.path().join("store");
+        fs::create_dir(&store).unwrap();
+        let mut writer = Writer {
+            store: &store,
+            previous: Previous::new(),
+            dirty: BTreeSet::new(),
+        };
+        let (mut entries, mut summary) = (Vec::new(), BackupSummary::default());
+        let relative = "mail/example.test/alice/Maildir/cur";
+        walk(
+            &maildir.join("cur/1:2,"),
+            &format!("{relative}/1:2,"),
+            5,
+            BackupLimits::default(),
+            &mut writer,
+            &mut entries,
+            &mut summary,
+        )
+        .unwrap();
+        assert_eq!(summary.skipped, 1);
+        walk_renamed(
+            &maildir.join("cur"),
+            relative,
+            &maildir.join("cur/1:2,"),
+            5,
+            BackupLimits::default(),
+            &mut writer,
+            &mut entries,
+            &mut summary,
+        )
+        .unwrap();
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(summary.files, 1);
+        assert_eq!(entries[0].path, format!("{relative}/1:2,S"));
+        // Gone for good: stays skipped.
+        walk_renamed(
+            &maildir.join("cur"),
+            relative,
+            &maildir.join("cur/9:2,"),
+            5,
+            BackupLimits::default(),
+            &mut writer,
+            &mut entries,
+            &mut summary,
+        )
+        .unwrap();
+        assert_eq!(summary.files, 1);
     }
 
     #[test]

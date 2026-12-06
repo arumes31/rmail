@@ -166,37 +166,68 @@ async fn database(pool: Option<&PgPool>) -> Finding {
         .hint(HINT);
     }
     // The runtime role may not read the migration table: then only the contract is known.
+    // Every version, not the newest: migrations are not always applied in order.
     let applied = tokio::time::timeout(
         DB_TIMEOUT,
-        sqlx::query_scalar::<_, Option<i64>>("SELECT max(version) FROM rmail._sqlx_migrations")
-            .fetch_one(pool),
+        sqlx::query_scalar::<_, i64>("SELECT version FROM rmail._sqlx_migrations WHERE success")
+            .fetch_all(pool),
     )
     .await;
     database_finding(
-        applied.ok().and_then(Result::ok).flatten(),
-        crate::migration::latest(),
+        applied.ok().and_then(Result::ok).as_deref(),
+        &crate::migration::versions(),
     )
 }
 
-fn database_finding(applied: Option<i64>, latest: i64) -> Finding {
+fn database_finding(applied: Option<&[i64]>, known: &[i64]) -> Finding {
     const HINT: &str = "Run `rmail migrate` with MIGRATION_DATABASE_URL.";
+    let list = |versions: Vec<i64>| {
+        versions
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     match applied {
-        Some(applied) if applied < latest => finding(
-            "Database",
-            "fail",
-            format!("reachable, schema version {applied}, this build needs {latest}"),
-        )
-        .hint(HINT),
-        Some(applied) if applied > latest => finding(
-            "Database",
-            "warn",
-            format!("reachable, schema version {applied} is newer than this build ({latest})"),
-        )
-        .hint("An older image runs against a newer schema; update the image."),
+        Some(applied) if known.iter().any(|version| !applied.contains(version)) => {
+            let missing = known
+                .iter()
+                .copied()
+                .filter(|version| !applied.contains(version))
+                .collect();
+            finding(
+                "Database",
+                "fail",
+                format!(
+                    "reachable, this build needs migrations {} applied",
+                    list(missing)
+                ),
+            )
+            .hint(HINT)
+        }
+        Some(applied) if applied.iter().any(|version| !known.contains(version)) => {
+            let newer = applied
+                .iter()
+                .copied()
+                .filter(|version| !known.contains(version))
+                .collect();
+            finding(
+                "Database",
+                "warn",
+                format!(
+                    "reachable, migrations {} are newer than this build",
+                    list(newer)
+                ),
+            )
+            .hint("An older image runs against a newer schema; update the image.")
+        }
         Some(applied) => finding(
             "Database",
             "ok",
-            format!("reachable, schema version {applied}"),
+            format!(
+                "reachable, schema version {}",
+                applied.iter().max().copied().unwrap_or_default()
+            ),
         ),
         None => finding(
             "Database",
@@ -661,12 +692,20 @@ mod tests {
 
     #[test]
     fn database_schema_versions() {
-        assert_eq!(database_finding(Some(61), 61).status, "ok");
-        let old = database_finding(Some(50), 61);
+        let known = [59, 60, 61];
+        assert_eq!(database_finding(Some(&[59, 60, 61]), &known).status, "ok");
+        let old = database_finding(Some(&[59]), &known);
         assert_eq!(old.status, "fail");
         assert!(old.hint.contains("rmail migrate"));
-        assert_eq!(database_finding(Some(62), 61).status, "warn");
-        assert_eq!(database_finding(None, 61).status, "ok");
+        // 61 applied, 60 still pending: not ok although 61 is the newest.
+        let gap = database_finding(Some(&[59, 61]), &known);
+        assert_eq!(gap.status, "fail");
+        assert!(gap.detail.contains("60"), "{}", gap.detail);
+        assert_eq!(
+            database_finding(Some(&[59, 60, 61, 62]), &known).status,
+            "warn"
+        );
+        assert_eq!(database_finding(None, &known).status, "ok");
     }
 
     #[test]
