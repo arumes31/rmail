@@ -11,7 +11,7 @@ services:
   # A throwaway CA (tls/ca.pem in the device-tls volume) signs the server
   # certificate; trust it on test devices, passkeys need a trusted certificate.
   certs:
-    image: alpine:3.22
+    image: alpine:3.24
     command:
       - sh
       - -c
