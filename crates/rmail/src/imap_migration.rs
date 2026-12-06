@@ -640,6 +640,7 @@ fn local_name(remote: &str, remote_delimiter: Option<char>) -> String {
 }
 
 async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + RUN_DEADLINE;
     let password = job
         .password
         .clone()
@@ -670,7 +671,6 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
         .iter()
         .filter_map(parse_list)
         .collect();
-    let deadline = tokio::time::Instant::now() + RUN_DEADLINE;
     let mut progress = job.progress.clone();
     let mut copied = job.copied;
     let mut done_folders = 0;
