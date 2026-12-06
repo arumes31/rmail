@@ -97,6 +97,17 @@ pub fn config_from_lookup(
             SidecarEndpoint::parse(raw).map_err(|_| "invalid ANTISPAM endpoint URL")
         }
     };
+    // Mail content, verdicts and the bearer may cross plain http only to a
+    // local sidecar: on the open network anyone on the path reads and
+    // answers for it.
+    let endpoint = |raw: &str| {
+        endpoint(raw).and_then(|endpoint| {
+            if endpoint.tls().is_none() && !private_host(endpoint.host()) {
+                return Err("a plain-http ANTISPAM endpoint needs a private host; use https");
+            }
+            Ok(endpoint)
+        })
+    };
     let mut classifier = endpoint(&classifier_url)?;
     if let Some(token) = read("ANTISPAM_TOKEN_FILE")? {
         // A bearer over plain http may only travel to a local sidecar.
@@ -653,10 +664,16 @@ impl fmt::Debug for AntispamConfig {
 
 /// Score one bounded snapshot with the configured local sidecars.
 ///
+/// Longest wait for the LLM slot. A longer queue would only time out later:
+/// the message is held and retried instead.
+const LLM_SLOT_WAIT: Duration = Duration::from_secs(2);
+
 /// The call is bounded by `limits.total_timeout`, acquires one of
 /// `limits.permits` permits, and never performs I/O other than the two
 /// configured HTTP requests. A tier-1 failure is `Unavailable`; a tier-2
-/// failure keeps the tier-1 result and sets `degraded`.
+/// failure is [`Verdict::Unavailable`] for [`Tier::Llm`] with `degraded` set
+/// and the tier-1 evidence kept: the caller holds and retries the message
+/// as for a tier-1 outage, so failing the review cannot be used to skip it.
 pub async fn evaluate(
     config: &AntispamConfig,
     snapshot: &MessageSnapshot,
@@ -801,10 +818,12 @@ pub async fn evaluate(
         latency_ms: classifier_latency,
     };
 
+    // Tier 1 is done: a queue for the one LLM slot must not hold its permits.
+    drop(permit);
+
     let mut llm_answer = None;
     let mut llm_evidence = None;
     let mut tier2_invoked = false;
-    let mut degraded = false;
     if policy::needs_llm(&config.thresholds, spam, phishing)
         && let Some(endpoint) = config.llm.as_ref()
     {
@@ -816,7 +835,7 @@ pub async fn evaluate(
         {
             Some(llm_deadline) => {
                 match tokio::time::timeout_at(
-                    llm_deadline,
+                    (llm_started + LLM_SLOT_WAIT).min(llm_deadline),
                     config.llm_permits.clone().acquire_owned(),
                 )
                 .await
@@ -840,17 +859,17 @@ pub async fn evaluate(
                                     .ok()
                                     .and_then(Result::ok)
                                     .and_then(|response| llm::parse_response(&response.body).ok())
-                                    .ok_or(()),
-                                    Err(_) => Err(()),
+                                    .ok_or(UnavailableReason::InvalidAnswer),
+                                    Err(_) => Err(UnavailableReason::Connect),
                                 }
                             }
-                            Err(_) => Err(()),
+                            Err(_) => Err(UnavailableReason::Protocol),
                         }
                     }
-                    _ => Err(()),
+                    _ => Err(UnavailableReason::Busy),
                 }
             }
-            None => Err(()),
+            None => Err(UnavailableReason::Timeout),
         };
         match result {
             Ok(answer) => {
@@ -864,23 +883,34 @@ pub async fn evaluate(
                 });
                 llm_answer = Some(answer);
             }
-            Err(()) => degraded = true,
+            Err(reason) => {
+                return Ok(AntispamOutcome {
+                    verdict: Verdict::Unavailable {
+                        tier: Tier::Llm,
+                        reason,
+                    },
+                    evidence: Evidence {
+                        digest: snapshot.digest(),
+                        snapshot_bytes: snapshot.state_bytes().len(),
+                        heuristics,
+                        classifier: Some(classifier_evidence),
+                        llm: None,
+                        tier2_invoked,
+                        degraded: true,
+                        elapsed_ms: elapsed_millis(started),
+                    },
+                });
+            }
         }
     }
 
-    let mut verdict = policy::decide(PolicyInput {
+    let verdict = policy::decide(PolicyInput {
         thresholds: &config.thresholds,
         heuristics: &heuristics,
         spam,
         phishing,
         llm: llm_answer.as_ref(),
     });
-    // A gray-band case whose tier-2 review failed must not become Clean just
-    // because the negative heuristic delta crossed the suspect boundary.
-    if degraded && verdict == Verdict::Clean {
-        verdict = Verdict::Suspect;
-    }
-    drop(permit);
 
     Ok(AntispamOutcome {
         verdict,
@@ -891,7 +921,7 @@ pub async fn evaluate(
             classifier: Some(classifier_evidence),
             llm: llm_evidence,
             tier2_invoked,
-            degraded,
+            degraded: false,
             elapsed_ms: elapsed_millis(started),
         },
     })
@@ -1155,6 +1185,29 @@ mod tests {
         };
         assert!(config("http://laya:8080/v1/systemone").is_ok());
         assert!(config("http://laya.example.com:8080/v1/systemone").is_err());
+        // Without a token too, and for the LLM endpoint.
+        let config = |classifier: &'static str, llm: &'static str| {
+            config_from_lookup(move |key| match key {
+                "ANTISPAM_CLASSIFIER_URL" => Some(classifier.to_owned()),
+                "ANTISPAM_LLM_URL" => Some(llm.to_owned()),
+                _ => None,
+            })
+        };
+        assert!(
+            config(
+                "http://laya:8080/v1/systemone",
+                "http://llama:8080/completion"
+            )
+            .is_ok()
+        );
+        assert!(config("http://8.8.8.8:8080/v1/systemone", "").is_err());
+        assert!(
+            config(
+                "http://laya:8080/v1/systemone",
+                "http://llm.example.com/completion"
+            )
+            .is_err()
+        );
     }
 
     #[test]

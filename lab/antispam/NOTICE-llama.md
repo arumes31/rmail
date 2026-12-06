@@ -137,7 +137,7 @@ Get-FileHash -Algorithm SHA256 lab\antispam\models\qwen2.5-0.5b-instruct-q4_k_m.
 ## Runtime assumptions and limits
 
 - CPU only: the pinned `:server` build is the CPU variant. `LLAMA_THREADS` (default 4) must
-  match the container cpuset; the server is started with one slot and `--ctx-size 4096`.
+  match the container cpuset; the server is started with one slot and `--ctx-size 16384`.
 - No authentication and no TLS are configured. Binding `0.0.0.0:8080` is only acceptable on
   an isolated lab network or behind a loopback-only proxy.
 - `GET /health` returns 503 while the model is loading and 200 when it is ready. The

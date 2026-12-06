@@ -1812,7 +1812,7 @@ impl Session {
                     match mailbox.copy_mapped(from, &[uid], to, true) {
                         Ok((moved, pairs)) if moved.contains(&uid) => {
                             if let Some((learner, spam, raw)) = learn {
-                                learner.offer(spam, &raw);
+                                learner.offer(&self.address, spam, &raw);
                             }
                             match pairs.iter().find(|(source, _)| *source == uid) {
                                 Some(&(_, target)) => {

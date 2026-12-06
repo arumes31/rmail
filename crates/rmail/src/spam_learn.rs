@@ -2,7 +2,9 @@
 //! out of Junk (except into Trash) trains it as ham. IMAP sessions only queue
 //! the message; one background worker talks to the rspamd controller.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -13,6 +15,10 @@ use crate::rspamd::{RspamdClient, RspamdConfig};
 pub(crate) const QUEUE: usize = 256;
 /// Larger messages are skipped: they say little about spam and cost memory.
 pub(crate) const MAX_LEARN_BYTES: usize = 2 * 1024 * 1024;
+/// Messages one account may train per day. Every account trains the one
+/// shared Bayes corpus, so without a cap a single mailbox could reshape the
+/// statistics for all of them.
+pub(crate) const DAILY_PER_ACCOUNT: u32 = 20;
 /// Wait before the one retry of a failed learn.
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 
@@ -38,12 +44,18 @@ struct Learn {
 #[derive(Clone, Debug)]
 pub struct Learner {
     tx: mpsc::Sender<Learn>,
+    /// The day (days since the epoch) and what each account trained on it.
+    trained: Arc<Mutex<(u64, HashMap<String, u32>)>>,
 }
 
 impl Learner {
-    /// Queue one message without waiting; a full queue drops it.
-    pub fn offer(&self, spam: bool, message: &[u8]) {
-        if message.len() <= MAX_LEARN_BYTES {
+    /// Queue one message without waiting; a full queue drops it, and so
+    /// does an `account` past [`DAILY_PER_ACCOUNT`] for today. An empty
+    /// `account` (an administrator's release) is not counted.
+    /// shortcut: the callers name the account as their protocol knows it
+    /// (login or address), so one mailbox may get a few times the cap.
+    pub fn offer(&self, account: &str, spam: bool, message: &[u8]) {
+        if message.len() <= MAX_LEARN_BYTES && self.allowed(account) {
             let queued = self.tx.try_send(Learn {
                 spam,
                 message: message.to_vec(),
@@ -52,6 +64,20 @@ impl Learner {
                 lost(&DROPPED, "dropped: queue full");
             }
         }
+    }
+
+    fn allowed(&self, account: &str) -> bool {
+        if account.is_empty() {
+            return true;
+        }
+        let today = crate::util::unix_now() / 86_400;
+        let mut trained = self.trained.lock().unwrap_or_else(|p| p.into_inner());
+        if trained.0 != today {
+            *trained = (today, HashMap::new());
+        }
+        let count = trained.1.entry(account.to_ascii_lowercase()).or_insert(0);
+        *count = count.saturating_add(1);
+        *count <= DAILY_PER_ACCOUNT
     }
 
     #[cfg(test)]
@@ -161,7 +187,10 @@ pub fn from_lookup(
     };
     let (tx, rx) = mpsc::channel(QUEUE);
     Ok(Some((
-        Learner { tx },
+        Learner {
+            tx,
+            trained: Arc::default(),
+        },
         LearnWorker {
             client,
             password,
@@ -226,9 +255,27 @@ mod tests {
             .unwrap();
         let before = DROPPED.load(Ordering::Relaxed);
         for _ in 0..=QUEUE {
-            learner.offer(true, b"x");
+            learner.offer("", true, b"x");
         }
         assert!(DROPPED.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn an_account_trains_a_bounded_number_of_messages_a_day() {
+        let (learner, _worker) = from_lookup(|key| (key == "RSPAMD_HOST").then(|| "rspamd".into()))
+            .unwrap()
+            .unwrap();
+        let cap = DAILY_PER_ACCOUNT as usize;
+        for _ in 0..cap + 30 {
+            learner.offer("Ann@Example.test", true, b"x");
+        }
+        assert_eq!(learner.queued(), cap);
+        // Another account, and a new day, start at zero.
+        learner.offer("bob@example.test", false, b"x");
+        assert_eq!(learner.queued(), cap + 1);
+        learner.trained.lock().unwrap().0 -= 1;
+        learner.offer("ann@example.test", true, b"x");
+        assert_eq!(learner.queued(), cap + 2);
     }
 
     #[tokio::test]
@@ -261,7 +308,7 @@ mod tests {
         .unwrap();
         let (_stop_tx, stop) = tokio::sync::watch::channel(false);
         let running = tokio::spawn(worker.run(stop));
-        learner.offer(false, b"ham body");
+        learner.offer("a@example.test", false, b"ham body");
         tokio::time::timeout(Duration::from_secs(10), server)
             .await
             .expect("retried")
@@ -300,7 +347,7 @@ mod tests {
         .unwrap();
         let (stop_tx, stop) = tokio::sync::watch::channel(false);
         let running = tokio::spawn(worker.run(stop));
-        learner.offer(true, b"spam body");
+        learner.offer("a@example.test", true, b"spam body");
         let request = server.await.unwrap();
         assert!(request.starts_with("POST /learnspam HTTP/1.1\r\n"));
         assert!(request.contains("\r\nPassword: secret\r\n"));

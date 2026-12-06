@@ -259,7 +259,7 @@ impl QuarantineStore {
                 .publish(sender, &targets, &message)
                 .map_err(|_| QuarantineError::Unavailable)?;
             if let Some(learner) = learn {
-                learner.offer(false, &job.payload);
+                learner.offer(recipient.unwrap_or(""), false, &job.payload);
             }
         }
         // After a release the message is already queued: say so, not "unavailable".

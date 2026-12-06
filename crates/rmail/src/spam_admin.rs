@@ -211,6 +211,14 @@ async fn update_domains(
     match saved {
         Ok(_) => {
             state.settings.invalidate();
+            crate::admin_audit::record_global(
+                &headers,
+                None,
+                "antispam.domains",
+                crate::spam_policy::DOMAIN_OVERRIDES_KEY,
+                json!({ "domains": domains }),
+            )
+            .await;
             Json(json!({ "domains": domains })).into_response()
         }
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable"),
@@ -332,6 +340,14 @@ async fn update(
     match result {
         Ok(_) => {
             state.settings.invalidate();
+            crate::admin_audit::record_global(
+                &headers,
+                None,
+                "antispam.settings",
+                "antispam",
+                json!(thresholds),
+            )
+            .await;
             Json(thresholds).into_response()
         }
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable"),

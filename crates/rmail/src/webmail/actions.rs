@@ -114,7 +114,8 @@ pub(crate) fn move_and_learn(
     let moved = mailbox.copy(from, uids, to, true)?;
     if let Some(learner) = learner {
         for (spam, raw) in bodies {
-            learner.offer(spam, &raw);
+            let account = mailbox.own_maildir().map(|path| path.to_string_lossy());
+            learner.offer(account.as_deref().unwrap_or("?"), spam, &raw);
         }
     }
     // Best effort: the move is done; without the lookup there is just no Undo.

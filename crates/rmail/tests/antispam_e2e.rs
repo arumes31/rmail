@@ -432,7 +432,7 @@ async fn gray_classifier_with_spam_llm_is_quarantined() {
 }
 
 #[tokio::test]
-async fn gray_classifier_with_unreachable_llm_is_degraded_not_clean() {
+async fn gray_classifier_with_unreachable_llm_is_held_not_clean() {
     let snapshot = clean_snapshot();
     let (classifier, server) = spawn_classifier(0.50, 0.0).await;
     let llm = closed_endpoint(LLM_PATH).await;
@@ -440,9 +440,14 @@ async fn gray_classifier_with_unreachable_llm_is_degraded_not_clean() {
 
     let outcome = evaluate(&config, &snapshot).await.expect("evaluate");
 
-    assert_eq!(outcome.verdict, Verdict::Suspect);
-    assert_eq!(outcome.verdict.disposition(), Disposition::StampOnly);
-    assert_ne!(outcome.verdict, Verdict::Clean);
+    // Not delivered on the tier-1 score alone: the caller holds and retries.
+    assert!(matches!(
+        outcome.verdict,
+        Verdict::Unavailable {
+            tier: Tier::Llm,
+            ..
+        }
+    ));
     assert!(outcome.evidence.tier2_invoked);
     assert!(outcome.evidence.degraded);
     assert!(outcome.evidence.llm.is_none());
@@ -460,8 +465,13 @@ async fn degraded_low_gray_edge_never_becomes_clean() {
 
     let outcome = evaluate(&config, &snapshot).await.expect("evaluate");
 
-    assert_eq!(outcome.verdict, Verdict::Suspect);
-    assert_ne!(outcome.verdict, Verdict::Clean);
+    assert!(matches!(
+        outcome.verdict,
+        Verdict::Unavailable {
+            tier: Tier::Llm,
+            ..
+        }
+    ));
     assert!(outcome.evidence.degraded);
     assert!(outcome.evidence.tier2_invoked);
 

@@ -17,7 +17,10 @@ use super::{HeuristicReport, MessageSnapshot};
 const MODEL_NAME: &str = "qwen2.5-0.5b-instruct-q4_k_m";
 
 /// Hard bound on the rendered prompt. The request envelope is slightly larger
-/// because it also carries the grammar.
+/// because it also carries the grammar. A token is at least one byte, so the
+/// prompt and the answer fit a context of 16384 tokens: the server must run
+/// with at least that (`--ctx-size` in lab/antispam/entrypoint-llama.sh), or
+/// a long message overflows the context and the review fails.
 const MAX_PROMPT_BYTES: usize = 12 * 1024;
 
 /// Hard bound on a completion body. Mirrors `Limits::max_response_bytes`.

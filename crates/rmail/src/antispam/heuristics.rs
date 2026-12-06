@@ -462,6 +462,8 @@ fn host_is_shortener(host: &str) -> bool {
 /// directory prefix.
 fn extensions(name: &str) -> (Option<&str>, Option<&str>) {
     let file = name.rsplit(['/', '\\']).next().unwrap_or("");
+    // Windows drops trailing dots and spaces when it saves the file.
+    let file = file.trim_end_matches(['.', ' ']);
     let Some((stem, last)) = file.rsplit_once('.') else {
         return (None, None);
     };
@@ -700,6 +702,14 @@ mod tests {
         });
         assert!(!safe.signals.executable_attachment);
         assert!(!safe.signals.double_extension_attachment);
+
+        for name in ["invoice.exe.", "invoice.pdf.exe. ", "invoice.pdf.exe . ."] {
+            let report = analyze_parts(SnapshotParts {
+                attachments: vec![attachment(name)],
+                ..SnapshotParts::default()
+            });
+            assert!(report.signals.executable_attachment, "{name}");
+        }
     }
 
     #[test]
