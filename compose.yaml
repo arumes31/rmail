@@ -117,6 +117,9 @@ services:
       DKIM_KEY_DIR: /data/domains
       # Sender Rewriting Scheme for forwarded mail; empty disables it.
       SRS_SECRET: "${SRS_SECRET:-}"
+      # Shortest SRS hash accepted (4 to 8; empty: 4). Set 8 three weeks
+      # after upgrading to a release that signs with 8 characters.
+      SRS_HASH_MIN: "${SRS_HASH_MIN:-}"
       SMTP_BIND: "0.0.0.0:25"
       SMTPS_BIND: "0.0.0.0:465"
       SUBMISSION_BIND: "0.0.0.0:587"
@@ -173,7 +176,7 @@ services:
       POSTMASTER_ADDRESS: "${POSTMASTER_ADDRESS:-}"
       OUTBOUND_POSTMASTER: "${OUTBOUND_POSTMASTER:-}"
       # LMTP is off here; to enable it add LMTP_BIND (private address) and
-      # optionally LMTP_ALLOW=<cidr list> to this environment block.
+      # LMTP_ALLOW=<cidr list> (required off loopback) to this environment block.
     depends_on:
       migrate:
         condition: service_completed_successfully

@@ -48,8 +48,10 @@ All base images are pinned by digest.
   `POP3_BIND` and `POP3S_BIND` from older deployments are ignored.
   LMTP has no authentication
   and delivers to any local mailbox: it must bind to loopback or a private
-  network unless `LMTP_ALLOW_PUBLIC=true`. MX, submission, IMAP,
-  ManageSieve and LMTP accept at most 16 connections per client IP. On IMAP
+  network unless `LMTP_ALLOW_PUBLIC=true`, and off loopback it needs
+  `LMTP_ALLOW`. MX, submission, IMAP,
+  ManageSieve and LMTP accept at most 16 connections per client IP (on SMTP,
+  LMTP and IMAP before login an IPv6 /64 together at most 64). On IMAP
   that counts only connections not
   yet logged in; after login the limit is 20 per user and IP. Loopback clients
   are exempt, and LMTP and submission also exempt private networks.
