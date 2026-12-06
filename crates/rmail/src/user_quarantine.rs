@@ -485,6 +485,12 @@ impl UserQuarantineState {
             .with_state(self)
     }
 
+    /// Sign `token` out, as `DELETE /session` does (tests only).
+    #[cfg(test)]
+    pub(crate) fn end_session_for_test(&self, token: &str) {
+        self.sessions.revoke(token);
+    }
+
     /// A session for `address` without a password check (tests only).
     #[cfg(test)]
     pub(crate) fn session_for_test(&self, address: &str) -> String {
@@ -1064,11 +1070,14 @@ async fn act(
     let store = state.store.clone();
     let result = tokio::task::spawn_blocking(move || {
         if deliver {
-            // Policy and phishing holds are an administrator's to release,
-            // as from a digest link.
-            if store
-                .get(&id)
-                .is_ok_and(|held| !link_releasable(&held, &address))
+            // Policy and phishing holds are an administrator's to release, as
+            // from a digest link. Another user's item stays an unknown id.
+            if let Ok(held) = store.get(&id)
+                && held
+                    .recipients
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(&address))
+                && !link_releasable(&held, &address)
             {
                 return Err(QuarantineError::Forbidden);
             }
@@ -2208,6 +2217,15 @@ mod tests {
         for message in listed["messages"].as_array().unwrap() {
             assert_eq!(message["releasable"], json!(message["id"] == json!(spam)));
         }
+
+        // Someone else learns nothing about the item: the unknown-id answer.
+        let other = state.session_for_test("eve@example.test");
+        let request = Request::post(format!("/api/v1/user/quarantine/{policy}/release"))
+            .header(header::AUTHORIZATION, format!("Bearer {other}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = state.clone().router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         assert_eq!(call(release(&policy)).await.0, StatusCode::FORBIDDEN);
         assert!(queue.0.lock().unwrap().is_empty());

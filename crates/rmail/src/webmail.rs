@@ -651,12 +651,50 @@ mod tests {
             ),
             "<p>hi</p>"
         );
-        // A `>` inside an attribute hides nothing: what is left is no tag.
-        let left = strip_navigation_tags(
-            "<meta content=\"0;url=https://t.example/?x=>\" http-equiv=\"refresh\"><p>hi</p>",
+        // A `>` inside a quoted value ends no tag, and a stray `<` before a
+        // tag hides nothing: each such tag goes whole, the text stays.
+        for (html, kept) in [
+            (
+                "<meta content=\"0;url=https://t.example/?x=>\" http-equiv=\"refresh\"><p>hi</p>",
+                "<p>hi</p>",
+            ),
+            ("<meta name=\"x\" content='a > b'><p>hi</p>", "<p>hi</p>"),
+            (
+                "<<link rel=preconnect href=https://t.example><p>hi</p>",
+                "<<p>hi</p>",
+            ),
+            ("a < b <meta http-equiv=refresh content=0>c", "a < b c"),
+            ("<p>cut <meta content=\"x>", "<p>cut "),
+        ] {
+            assert_eq!(strip_navigation_tags(html), kept, "{html}");
+        }
+    }
+
+    #[test]
+    fn images_load_unasked_only_for_a_trusted_sender_this_server_proved() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("example.test")).unwrap();
+        let hosted = |domain: &str| hosted_domain(dir.path(), domain);
+        let id = Some("mx.example.test");
+        let mail = |head: &str| format!("{head}Subject: s\r\n\r\nhi\r\n").into_bytes();
+        let passed =
+            mail("Authentication-Results: mx.example.test; dmarc=pass\r\nFrom: a@shop.example\r\n");
+        let failed =
+            mail("Authentication-Results: mx.example.test; dmarc=fail\r\nFrom: a@shop.example\r\n");
+        let foreign =
+            mail("Authentication-Results: evil.example; dmarc=pass\r\nFrom: a@shop.example\r\n");
+        let submitted = mail("From: colleague@example.test\r\n");
+        // A hosted From over the MX carries our results: a claim only.
+        let claimed = mail(
+            "Authentication-Results: mx.example.test; dmarc=none\r\nFrom: ceo@example.test\r\n",
         );
-        assert!(!left.contains('<') || left.ends_with("<p>hi</p>"), "{left}");
-        assert!(!left.to_ascii_lowercase().contains("<meta"), "{left}");
+        assert!(auto_images(true, &passed, id, hosted));
+        assert!(auto_images(true, &submitted, id, hosted));
+        assert!(!auto_images(false, &passed, id, hosted));
+        assert!(!auto_images(true, &failed, id, hosted));
+        assert!(!auto_images(true, &foreign, id, hosted));
+        assert!(!auto_images(true, &claimed, id, hosted));
+        assert!(!auto_images(true, &passed, None, hosted));
     }
 
     #[test]
@@ -740,6 +778,11 @@ mod tests {
     use tower::ServiceExt;
 
     fn setup() -> (tempfile::TempDir, Router, String, PathBuf) {
+        let (dir, state, token, maildir_path) = setup_state();
+        (dir, state.router(), token, maildir_path)
+    }
+
+    fn setup_state() -> (tempfile::TempDir, Arc<WebmailState>, String, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let mail_root = dir.path().join("mail");
         let maildir_path = mail_root.join("example.test").join("alice").join("Maildir");
@@ -789,7 +832,7 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         state.enable_scheduled(
             crate::queue_spool::QueueSpool::open(dir.path().join("queue")).unwrap(),
         );
-        (dir, state.router(), token, maildir_path)
+        (dir, state, token, maildir_path)
     }
 
     async fn call(
@@ -2026,6 +2069,52 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_link_ends_with_its_session_and_the_sender_is_the_raw_from() {
+        let (_dir, state, token, maildir_path) = setup_state();
+        let router = state.clone().router();
+        // An encoded display name that decodes to an address is no address.
+        Maildir::open(&maildir_path)
+            .unwrap()
+            .deliver(
+                b"From: =?UTF-8?Q?News_=3Cnews=40shop.example=3E?= <attacker@evil.example>\r\n\
+Subject: Spoof\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n",
+                MaildirLimits::default(),
+            )
+            .unwrap();
+        let (_, body, _) = call(
+            &router,
+            "GET",
+            "/api/v1/user/mail/messages?folder=INBOX",
+            Some(&token),
+            None,
+        )
+        .await;
+        let uid = json_of(&body)["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["subject"] == "Spoof")
+            .unwrap()["uid"]
+            .as_u64()
+            .unwrap();
+        let uri = format!("/api/v1/user/mail/message?folder=INBOX&uid={uid}");
+        let (_, body, _) = call(&router, "GET", &uri, Some(&token), None).await;
+        let message = json_of(&body);
+        assert_eq!(message["from_address"], "attacker@evil.example");
+        let link = message["html_view"].as_str().unwrap().to_owned();
+        assert_eq!(
+            call(&router, "GET", &link, None, None).await.0,
+            StatusCode::OK
+        );
+        // Signed out: the same, validly signed link opens nothing.
+        state.users.end_session_for_test(&token);
+        assert_eq!(
+            call(&router, "GET", &link, None, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn html_mail_opens_in_the_signed_view_with_remote_content_blocked() {
         let (_dir, router, token, maildir_path) = setup();
         Maildir::open(&maildir_path)
@@ -2097,17 +2186,6 @@ Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
         let tampered = link.replace(&format!("u={uid}"), &format!("u={}", uid + 1));
         assert_eq!(
             call(&router, "GET", &tampered, None, None).await.0,
-            StatusCode::FORBIDDEN
-        );
-        // So is a validly signed link of a session that is gone (signed out).
-        let ended = view_link(
-            "0123456789abcdef",
-            "alice@example.test",
-            "INBOX",
-            uid as u32,
-        );
-        assert_eq!(
-            call(&router, "GET", &ended.unwrap(), None, None).await.0,
             StatusCode::FORBIDDEN
         );
         assert_eq!(headers["x-dns-prefetch-control"], "off");
@@ -3326,7 +3404,6 @@ From: Bob <bob@example.org>\r\nSubject: Checked\r\n\r\nhi\r\n",
             json!({"spf": "fail", "dkim": "pass", "dmarc": "fail"}),
             "{data}"
         );
-        assert_eq!(data["auto_images"], json!(false));
         assert_eq!(
             data["unsubscribe"],
             json!({

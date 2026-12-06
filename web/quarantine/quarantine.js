@@ -41,6 +41,8 @@
       // Nothing of the last user stays in the page.
       el("q-rows").textContent = "";
       el("q-who").textContent = "";
+      el("q-address").value = "";
+      el("q-password").value = "";
     }
   }
 
@@ -69,15 +71,16 @@
         ["Release", "POST", `/quarantine/${encodeURIComponent(message.id)}/release`, "Released to your inbox."],
         ["Delete", "DELETE", `/quarantine/${encodeURIComponent(message.id)}`, "Deleted."],
       ]) {
+        // Policy and phishing holds are an administrator's to release: the
+        // reason in the row instead of a button.
+        if (method === "POST" && !message.releasable) {
+          actions.appendChild(document.createTextNode("An administrator must release this message. "));
+          continue;
+        }
         const button = document.createElement("button");
         button.type = "button";
         button.className = "mt-btn";
         button.textContent = label;
-        // Policy and phishing holds are an administrator's to release.
-        if (method === "POST" && !message.releasable) {
-          button.disabled = true;
-          button.title = "An administrator must release this message.";
-        }
         button.addEventListener("click", async () => {
           try {
             await api(path, method);

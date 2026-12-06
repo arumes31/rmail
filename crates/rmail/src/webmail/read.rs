@@ -89,6 +89,7 @@ pub(super) async fn message(
     let delegated = own != address;
     let session = state.users.session_id(&headers).map(|(id, _)| id);
     let authserv = state.authserv.clone();
+    let mail_root = state.mail_root.clone();
     blocking(move || {
         let message = load(&mailbox, &query.folder, query.uid)?;
         let (head, _) = crate::mime::split(&message.raw);
@@ -96,13 +97,8 @@ pub(super) async fn message(
         // Only our own results count: the MX strips inbound copies of our id.
         let auth = authserv
             .as_deref()
-            .and_then(|id| crate::itip::own_auth(&message.raw, id));
-        // `From` alone can be forged: images load unasked only for a trusted
-        // sender this server authenticated.
-        let authenticated = auth
-            .as_ref()
-            .is_some_and(|[_, _, dmarc]| dmarc.as_deref() == Some("pass"));
-        let auth = auth.map(|[spf, dkim, dmarc]| json!({"spf": spf, "dkim": dkim, "dmarc": dmarc}));
+            .and_then(|id| crate::itip::own_auth(&message.raw, id))
+            .map(|[spf, dkim, dmarc]| json!({"spf": spf, "dkim": dkim, "dmarc": dmarc}));
         let field = |name: &str| {
             crate::mime::header(&fields, name)
                 .map(crate::mime::decode_words)
@@ -150,7 +146,18 @@ pub(super) async fn message(
                 },
             );
         }
-        let trusted = is_trusted(&trusted_senders, &sender_address(&field("from")));
+        // The sender as written, parsed before RFC 2047 decoding (an encoded
+        // display name must not pass for the address) and one mailbox only.
+        let from = crate::dkim::from_address(&message.raw);
+        let trusted = from
+            .as_deref()
+            .is_some_and(|from| is_trusted(&trusted_senders, from));
+        let auto_images = auto_images(trusted, &message.raw, authserv.as_deref(), |domain| {
+            hosted_domain(&mail_root, domain)
+        });
+        // Shown, and offered to trust or block: the parsed sender, else the
+        // address of the undecoded header.
+        let from_address = from.or_else(|| crate::mime::header(&fields, "from").map(sender_address));
         Ok(Json(json!({
             "uid": message.uid,
             "folder": query.folder,
@@ -172,9 +179,9 @@ pub(super) async fn message(
             "html": html,
             "html_view": html_view,
             "remote_images": remote_images,
-            "from_address": sender_address(&field("from")),
+            "from_address": from_address,
             "trusted": trusted,
-            "auto_images": trusted && authenticated,
+            "auto_images": auto_images,
             "inline_images": inline_images,
             "attachments": attachments,
             "security": security_of(&message.raw),
@@ -188,6 +195,29 @@ pub(super) async fn message(
         .into_response())
     })
     .await
+}
+
+/// Remote images load unasked only for a trusted sender whose From this
+/// server proved, by the rule calendar replies use
+/// ([`crate::itip::proven_from`]): DMARC passed under our own id, or a hosted
+/// From that came through submission. Without an authserv-id nothing is.
+pub(super) fn auto_images(
+    trusted: bool,
+    raw: &[u8],
+    authserv: Option<&str>,
+    hosted: impl Fn(&str) -> bool,
+) -> bool {
+    trusted && crate::itip::proven_from(raw, authserv, hosted).is_some()
+}
+
+// shortcut: "hosted here" means a domain directory under the mail root, as
+// delivery decides it (`MaildirSink::hosted`); share one helper if homes move.
+pub(super) fn hosted_domain(mail_root: &std::path::Path, domain: &str) -> bool {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    !domain.is_empty()
+        && !domain.starts_with('.')
+        && !domain.contains(['/', '\\'])
+        && mail_root.join(&domain).is_dir()
 }
 
 /// How long a formatted-view link works after the message was opened.

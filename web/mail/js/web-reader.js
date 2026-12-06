@@ -316,7 +316,7 @@ function renderMessage(data) {
           showBody(true);
         });
         bar.appendChild(load);
-        if (data.from_address && !data.trusted) {
+        if (data.from_address) {
           const trust = node("button", "mt-btn mt-btn--link", t("Always trust {address}", { address: data.from_address }));
           trust.type = "button";
           trust.addEventListener("click", async () => {
