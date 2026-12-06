@@ -18,7 +18,7 @@ serde_json = "1.0"
 # Linear byte search for MIME boundaries (already in the tree via other crates).
 memchr = "2.8.3"
 # Per-account webmail search index (FTS5 in bundled SQLite 3.54; also used by rmail-import).
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 # Accent folding for search (é→e); already in the tree via sqlx (stringprep).
 unicode-normalization = "0.1.26"
 serde = { version = "1.0", features = ["derive"] }
