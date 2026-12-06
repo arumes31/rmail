@@ -311,7 +311,7 @@ where
                 };
                 let peer_slot = match trusted_network(peer.ip()) {
                     true => None,
-                    false => match peer_slots.acquire(peer.ip(), crate::mx::MAX_CONNECTIONS_PER_IP) {
+                    false => match peer_slots.acquire(crate::mx::slot_ip(peer.ip()), crate::mx::MAX_CONNECTIONS_PER_IP) {
                         Some(slot) => Some(slot),
                         None => {
                             let _ = stream.write_all(b"421 4.7.0 Too many connections from your host\r\n").await;

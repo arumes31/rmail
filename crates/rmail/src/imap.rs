@@ -9185,7 +9185,10 @@ impl LoginSlot {
         let peer = peer.to_canonical();
         let held = match peer.is_loopback() {
             true => None,
-            false => Some(slots.acquire((None, peer), crate::mx::MAX_CONNECTIONS_PER_IP)?),
+            false => Some(slots.acquire(
+                (None, crate::mx::slot_ip(peer)),
+                crate::mx::MAX_CONNECTIONS_PER_IP,
+            )?),
         };
         Some(Self {
             slots: slots.clone(),
