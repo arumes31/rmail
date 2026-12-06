@@ -1,4 +1,4 @@
-FROM rust:1.99.1-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825f835c39bd4bd3da50af5b8 AS build
+FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -11,7 +11,7 @@ RUN cargo build --locked --release -p rmail -p rmail-import
 
 # Licence notices of the linked Rust crates (cargo-about), kept out of the build
 # stage so the tool install stays cached across source changes.
-FROM rust:1.99.1-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825f835c39bd4bd3da50af5b8 AS notices
+FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS notices
 RUN cargo install --locked --features cli cargo-about@0.9.3
 WORKDIR /build
 COPY Cargo.toml Cargo.lock about.toml about.hbs ./

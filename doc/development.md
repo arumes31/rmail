@@ -4,7 +4,7 @@
 
 | Area | Choice |
 | --- | --- |
-| Language | Rust, edition 2024, toolchain 1.99.1 (`rust-toolchain.toml`), MSRV 1.94 |
+| Language | Rust, edition 2024, toolchain 1.100.0 (`rust-toolchain.toml`), MSRV 1.94 |
 | Async runtime | tokio 1.53 |
 | HTTP | axum 0.8, axum-server 0.8, hyper-util 0.1 |
 | Database | sqlx 0.9 (PostgreSQL, rustls), PostgreSQL 18 |
@@ -14,7 +14,7 @@
 | SQLite | rusqlite 0.41 with bundled SQLite 3.54: the per-account webmail search index (FTS5), and read-only source access in `rmail-import` |
 | Spam / virus | rspamd 3.13 (with Redis 8), ClamAV 1.4 |
 | Optional antispam sidecars | Laya classifier and llama.cpp (small instruct model) in `lab/antispam`, lab only |
-| Container | multi-stage `Dockerfile`: `rust:1.99.1-bookworm` build, `debian:bookworm-slim` runtime, UID 10001 |
+| Container | multi-stage `Dockerfile`: `rust:1.100.0-bookworm` build, `debian:bookworm-slim` runtime, UID 10001 |
 
 All base images are pinned by digest.
 

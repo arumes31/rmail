@@ -20,7 +20,7 @@
 # layer or in the image history.
 #
 # ---------------------------------------------------------------------------
-# Supply-chain status: both stages pin `python:3.12-slim-bookworm` by digest, the
+# Supply-chain status: both stages pin `python:3.15-slim-bookworm` by digest, the
 # fetch tool is pinned (`huggingface_hub==2.4.0`), `LAYA_REVISION` must be exactly
 # 40 lowercase hex characters, and `multilingual/model.safetensors` is verified
 # against LAYA_WEIGHTS_SHA256 below. The transitive set pulled in by
@@ -31,7 +31,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: fetch the checkpoint into a Hugging Face hub cache.
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df AS model-fetch
+FROM python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c AS model-fetch
 
 ARG LAYA_REPO=convaiinnovations/laya
 # Deliberately no default: a moving `main` would make every build a different model.
@@ -128,7 +128,7 @@ RUN --mount=type=secret,id=hf_token,required=false \
 # ---------------------------------------------------------------------------
 # Stage 2: CPU runtime.
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df AS runtime
+FROM python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c AS runtime
 
 ARG LAYA_REVISION
 

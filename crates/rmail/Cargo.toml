@@ -9,7 +9,7 @@ license.workspace = true
 [dependencies]
 rmail-config = { path = "../rmail-config" }
 rmail-tls = { path = "../rmail-tls" }
-axum-server = { version = "0.8.0", default-features = false, features = ["tls-rustls-no-provider"] }
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring", "migrate", "json"] }
@@ -18,14 +18,14 @@ serde_json = "1.0"
 # Linear byte search for MIME boundaries (already in the tree via other crates).
 memchr = "2.8.3"
 # Per-account webmail search index (FTS5 in bundled SQLite 3.54; also used by rmail-import).
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 # Accent folding for search (é→e); already in the tree via sqlx (stringprep).
 unicode-normalization = "0.1.26"
 serde = { version = "1.0", features = ["derive"] }
 sha-crypt = { version = "=0.6.0", default-features = false, features = ["alloc", "password-hash"] }
-zeroize = "=1.9.1"
-base64 = "=0.22.1"
-sha2 = { version = "=0.11.0", default-features = false }
+zeroize = "=1.9.2"
+base64 = "=0.23.1"
+sha2 = { version = "=0.11.3", default-features = false }
 ring = "0.17.14"
 rsa = { version = "0.9.8", features = ["getrandom"] }
 idna = { version = "=1.1.0", default-features = false, features = ["alloc", "compiled_data"] }
@@ -41,7 +41,7 @@ hyper-rustls = { version = "=0.27.10", default-features = false, features = ["ri
 http-body-util = "0.1.5"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
 time = { version = "0.3.55", default-features = false, features = ["std"] }
-jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { version = "1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
 # Passkey (WebAuthn) sign-in; pure Rust crypto since 0.6 (no OpenSSL). No danger-* features.
 webauthn-rs = { version = "=0.6.2", default-features = false, features = ["conditional-ui"] }
 # QR codes for phone setup links, rendered as SVG on the server (no image crates).
