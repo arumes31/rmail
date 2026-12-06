@@ -120,6 +120,7 @@ struct FlushRequest {
 async fn flush(
     State(state): State<Arc<RedisAdminState>>,
     headers: HeaderMap,
+    client: crate::admin_audit::Client,
     Json(request): Json<FlushRequest>,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
@@ -134,12 +135,22 @@ async fn flush(
         _ => return error_response(StatusCode::BAD_REQUEST, "invalid redis flush scope"),
     };
     match timeout(state.timeout, state.admin.flush(scope.clone())).await {
-        Ok(Ok(removed)) => Json(json!({
-            "flushed": true,
-            "scope": scope.as_str(),
-            "removed": removed,
-        }))
-        .into_response(),
+        Ok(Ok(removed)) => {
+            crate::admin_audit::record_global(
+                &headers,
+                crate::admin_audit::client_ip(client),
+                "redis.flush",
+                &scope.as_str(),
+                json!({ "removed": removed }),
+            )
+            .await;
+            Json(json!({
+                "flushed": true,
+                "scope": scope.as_str(),
+                "removed": removed,
+            }))
+            .into_response()
+        }
         Ok(Err(error)) => {
             let status = match error {
                 RedisAdminError::InvalidScope => StatusCode::BAD_REQUEST,
