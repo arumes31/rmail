@@ -94,9 +94,12 @@ impl Store {
     }
 
     /// Drop expired entries; if a map is still full, evict down to 90%:
-    /// the oldest pending triplets first, then the least recently used passed
-    /// ones (networks: least recently used). Never everything at once, so a
-    /// flood cannot wipe the entries of patient senders.
+    /// pending triplets first (those of the networks holding the most, then
+    /// the oldest), then the least recently used passed ones (networks:
+    /// least recently used). Never everything at once, so a flood cannot
+    /// wipe the entries of patient senders.
+    // shortcut: a flood of one triplet per network looks like patient
+    // senders; cap pending per /48 as well if that is abused.
     fn prune(&mut self, now: u64, max: usize) {
         self.triplets.retain(|_, (first, passed, last)| {
             if *passed {
@@ -109,17 +112,30 @@ impl Store {
             .retain(|_, last| now.saturating_sub(*last) < PASSED_TTL);
         let target = max - max / 10;
         if self.triplets.len() >= max {
-            let mut order: Vec<(bool, u64, String)> = self
+            self.recount();
+            let mut order: Vec<(bool, usize, u64, String)> = self
                 .triplets
                 .iter()
                 .map(|(key, (first, passed, last))| {
-                    (*passed, if *passed { *last } else { *first }, key.clone())
+                    // A flood from rotating networks evicts itself before
+                    // the one triplet of a sender waiting to retry.
+                    let crowd = key
+                        .split_once('|')
+                        .filter(|_| !*passed)
+                        .and_then(|(net, _)| self.pending.get(net))
+                        .map_or(usize::MAX, |held| usize::MAX - held);
+                    (
+                        *passed,
+                        crowd,
+                        if *passed { *last } else { *first },
+                        key.clone(),
+                    )
                 })
                 .collect();
             // Pending (`false`) sort before passed, oldest first.
             order.sort_unstable();
             let excess = self.triplets.len() - target;
-            for (_, _, key) in order.into_iter().take(excess) {
+            for (_, _, _, key) in order.into_iter().take(excess) {
                 self.triplets.remove(&key);
             }
         }
@@ -503,6 +519,23 @@ mod tests {
         // The patient sender's triplet survived the single-network flood.
         assert_eq!(
             greylist.check_bounded(patient, "a@b.example", &rcpt, 1300, bounds),
+            None
+        );
+        // Networks that each hold several pending triplets fill the table
+        // after an older sender started waiting: they evict each other.
+        let waiting: IpAddr = "192.0.2.50".parse().unwrap();
+        assert!(
+            greylist
+                .check_bounded(waiting, "w@b.example", &rcpt, 1350, bounds)
+                .is_some()
+        );
+        for n in 0..300u64 {
+            let ip: IpAddr = format!("42.0.{}.1", n % 30).parse().unwrap();
+            let sender = format!("s{n}@spam.example");
+            let _ = greylist.check_bounded(ip, &sender, &rcpt, 1360, bounds);
+        }
+        assert_eq!(
+            greylist.check_bounded(waiting, "w@b.example", &rcpt, 1700, bounds),
             None
         );
         // Many networks together: the table is evicted, not cleared.

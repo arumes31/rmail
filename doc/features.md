@@ -30,7 +30,9 @@
   that one message to that recipient, trains it as ham, and works once.
   Phishing verdicts, mail-rule (admin policy) holds, imported entries and
   entries held before this marker existed get no link and the endpoint
-  refuses them; mail-rule holds show as reason `policy`.
+  refuses them; mail-rule holds show as reason `policy`. The same holds for
+  a signed-in user: they release their own spam-filter holds and can see
+  and delete the others, which only an administrator releases.
 - **Login protection**: failed logins count per client and account
   (throttle) and per address (IMAP/ManageSieve bans). Password spraying is
   detected over IMAP, SMTP AUTH, webmail, ManageSieve, DAV and ActiveSync:

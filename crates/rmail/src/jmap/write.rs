@@ -447,6 +447,12 @@ pub(super) fn with_names(message: Vec<u8>, field: &str, list: &[(String, String)
         let end = memchr::memmem::find(&message[start..head_end], b"\r\n")
             .map_or(head_end, |end| start + end + 2);
         if message[start..end].starts_with(prefix.as_bytes()) {
+            // The field with its folded continuation lines.
+            let mut end = end;
+            while end < head_end && matches!(message[end], b' ' | b'\t') {
+                end = memchr::memmem::find(&message[end..head_end], b"\r\n")
+                    .map_or(head_end, |next| end + next + 2);
+            }
             let line = format!("{field}: {}\r\n", named_addresses(list));
             return [&message[..start], line.as_bytes(), &message[end..]].concat();
         }

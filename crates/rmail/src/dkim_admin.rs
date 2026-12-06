@@ -27,6 +27,7 @@ use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::admin_audit::{Client, client_ip};
 use crate::admin_auth::AdminAuthorizer;
 use crate::admin_scope::valid_domain;
 use crate::dkim::DkimKey;
@@ -350,6 +351,7 @@ async fn generate(
     State(state): State<Arc<DkimAdminState>>,
     UrlPath(domain): UrlPath<String>,
     headers: HeaderMap,
+    client: Client,
     Json(request): Json<GenerateRequest>,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
@@ -358,8 +360,13 @@ async fn generate(
     let store = state.store.clone();
     let bits = request.bits.unwrap_or(2048);
     let selector = request.selector.unwrap_or_else(default_selector);
+    let detail = json!({ "bits": bits, "selector": selector });
+    let target = domain.clone();
     match blocking(move || store.generate(&domain, bits, &selector)).await {
-        Ok(entry) => Json(entry).into_response(),
+        Ok(entry) => {
+            audit(&headers, client, "dkim.generate", &target, detail).await;
+            Json(entry).into_response()
+        }
         Err(error) => error_response(error),
     }
 }
@@ -368,13 +375,18 @@ async fn activate(
     State(state): State<Arc<DkimAdminState>>,
     UrlPath(domain): UrlPath<String>,
     headers: HeaderMap,
+    client: Client,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
     let store = state.store.clone();
+    let target = domain.clone();
     match blocking(move || store.activate(&domain)).await {
-        Ok(entry) => Json(entry).into_response(),
+        Ok(entry) => {
+            audit(&headers, client, "dkim.activate", &target, json!({})).await;
+            Json(entry).into_response()
+        }
         Err(error) => error_response(error),
     }
 }
@@ -383,15 +395,33 @@ async fn delete(
     State(state): State<Arc<DkimAdminState>>,
     UrlPath(domain): UrlPath<String>,
     headers: HeaderMap,
+    client: Client,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
     let store = state.store.clone();
+    let target = domain.clone();
     match blocking(move || store.delete(&domain)).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            audit(&headers, client, "dkim.delete", &target, json!({})).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => error_response(error),
     }
+}
+
+/// Key changes decide whether a domain's mail is signed: always audited.
+async fn audit(
+    headers: &HeaderMap,
+    client: Client,
+    action: &str,
+    domain: &str,
+    detail: serde_json::Value,
+) {
+    // The store's own form: the path segment may differ in case.
+    let domain = domain.to_ascii_lowercase();
+    crate::admin_audit::record_global(headers, client_ip(client), action, &domain, detail).await;
 }
 
 /// `sYYYYMMDD`, so a rotation gets a fresh selector by default.

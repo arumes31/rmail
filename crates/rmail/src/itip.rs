@@ -1658,7 +1658,7 @@ pub fn apply_reply(
 /// let it send as anyone, so it is trusted here too); a hosted From over the
 /// MX is just a claim. Without an authserv-id nothing can be told apart, so
 /// nothing is proven.
-fn proven_from(
+pub(crate) fn proven_from(
     message: &[u8],
     authserv_id: Option<&str>,
     is_local: impl Fn(&str) -> bool,

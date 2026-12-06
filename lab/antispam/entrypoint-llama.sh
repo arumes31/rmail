@@ -22,7 +22,7 @@ exec llama-server \
     --model /models/model.gguf \
     --host 0.0.0.0 \
     --port 8080 \
-    --ctx-size 4096 \
+    --ctx-size 16384 \
     --parallel 1 \
     --threads "${LLAMA_THREADS:-4}" \
     --no-webui \

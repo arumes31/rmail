@@ -629,6 +629,21 @@ impl QueueSpool {
         Ok(listing)
     }
 
+    /// Payload size of job `id` as its header records it, without reading
+    /// the payload (the jobs of [`Self::list_heads`] hold only a prefix).
+    pub fn payload_bytes(&self, id: &str) -> Option<u64> {
+        validate_id(id).ok()?;
+        let head = read_head(&self.job_path(id)).ok()?;
+        let end = head.windows(2).position(|window| window == b"\n\n")?;
+        let header = std::str::from_utf8(&head[..end]).ok()?;
+        header
+            .lines()
+            .last()?
+            .strip_prefix("payload ")?
+            .parse()
+            .ok()
+    }
+
     fn job_path(&self, id: &str) -> PathBuf {
         self.root.join("jobs").join(format!("{id}.job"))
     }

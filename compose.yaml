@@ -117,6 +117,9 @@ services:
       DKIM_KEY_DIR: /data/domains
       # Sender Rewriting Scheme for forwarded mail; empty disables it.
       SRS_SECRET: "${SRS_SECRET:-}"
+      # Shortest SRS hash accepted (4 to 8; empty: 4). Set 8 three weeks
+      # after upgrading to a release that signs with 8 characters.
+      SRS_HASH_MIN: "${SRS_HASH_MIN:-}"
       SMTP_BIND: "0.0.0.0:25"
       SMTPS_BIND: "0.0.0.0:465"
       SUBMISSION_BIND: "0.0.0.0:587"
@@ -135,6 +138,8 @@ services:
       OUTBOUND_DNS_SERVER: "${OUTBOUND_DNS_SERVER:?}"
       # 1.1.1.1 is tried last unless listed above; "off" disables it.
       OUTBOUND_DNS_FALLBACK: "${OUTBOUND_DNS_FALLBACK:-}"
+      # on also delivers to MX hosts in private networks (split DNS).
+      OUTBOUND_ALLOW_PRIVATE_MX: "${OUTBOUND_ALLOW_PRIVATE_MX:-off}"
       # MTA-STS policy rmail serves at mta-sts.<domain>: testing, enforce or none.
       MTA_STS_MODE: "${MTA_STS_MODE:-testing}"
       # Connection-time IP blocklists (rejects listed senders at MAIL), for
@@ -173,7 +178,7 @@ services:
       POSTMASTER_ADDRESS: "${POSTMASTER_ADDRESS:-}"
       OUTBOUND_POSTMASTER: "${OUTBOUND_POSTMASTER:-}"
       # LMTP is off here; to enable it add LMTP_BIND (private address) and
-      # optionally LMTP_ALLOW=<cidr list> to this environment block.
+      # LMTP_ALLOW=<cidr list> (required off loopback) to this environment block.
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -329,7 +334,7 @@ services:
 
   # Virus scanning; freshclam keeps the signatures current (needs egress).
   clamav:
-    image: clamav/clamav:1.4@sha256:cbc30de94b6e9b33ac14136ff45306cee02a1f9ae522394a3cc5b9215d1affe9
+    image: clamav/clamav:1.5@sha256:cc5dfc094ba3afcec914ce00a860e9263d24ac6625131fc69c943cdd2bae5f56
     # ClamAV streams up to 25 MB by default; mail may be 50 MiB (SMTP SIZE).
     # AlertExceedsMax reports files over the scan limits (zip bombs, huge
     # archives) instead of passing them as clean; AlertEncryptedArchive does

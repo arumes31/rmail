@@ -29,6 +29,8 @@ pub struct UserMailbox {
     active: Option<MaildirMailbox>,
     /// Login address and Maildir root the operator quota is charged to.
     owner: Option<(String, PathBuf)>,
+    /// The authenticated login (`user` or `user@domain`), once activated.
+    login: Option<String>,
     overrides: HomeOverrides,
     allowed_home_roots: Vec<PathBuf>,
     /// Addresses an admin shared with this user (`rmail.mailbox_shares`),
@@ -67,6 +69,7 @@ impl UserMailbox {
             limits,
             active: None,
             owner: None,
+            login: None,
             overrides: HomeOverrides::new(),
             allowed_home_roots: vec![mail_root],
             shared_addresses: Vec::new(),
@@ -84,6 +87,7 @@ impl UserMailbox {
             limits: MaildirMailboxLimits::default(),
             active: None,
             owner: None,
+            login: None,
             overrides: HomeOverrides::new(),
             allowed_home_roots: Vec::new(),
             shared_addresses: Vec::new(),
@@ -254,6 +258,11 @@ impl UserMailbox {
             let folder = rest.strip_prefix(label.as_str())?.strip_prefix('.')?;
             Some((maildir, folder.to_owned(), owner.as_str()))
         })
+    }
+
+    /// The authenticated login, once activated.
+    pub fn login(&self) -> Option<&str> {
+        self.login.as_deref()
     }
 
     /// The account's own Maildir root (never a shared mailbox's), once
@@ -472,6 +481,10 @@ impl Mailbox for UserMailbox {
             .domain
             .as_deref()
             .map(|domain| (format!("{}@{domain}", user.username), path));
+        self.login = Some(match &user.domain {
+            Some(domain) => format!("{}@{domain}", user.username),
+            None => user.username.clone(),
+        });
         Ok(())
     }
 

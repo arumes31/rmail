@@ -11,6 +11,7 @@ export const t = (text, vars) => i18n.t(text, vars);
 // Dates in the interface language: the browser's own locale when it is in that language.
 export const LOCALE = (navigator.language || "").toLowerCase().startsWith(i18n.lang || "en") ? [] : i18n.lang;
 const TOKEN_KEY = "rmail.web.token";
+const ADDRESS_KEY = "rmail.web.address";
 export const PAGE = 50;
 export const FOLDER_ICONS = {
   inbox: "Inbox",
@@ -82,11 +83,37 @@ export function localSetting(key, value) {
   }
 }
 
+// A setting that holds the user's own words (group, list and folder names):
+// kept per address, so the next person at this browser never sees them.
+// Until the address is known (a session restored before it was saved) a
+// write waits here and is stored once it is ([`flushUserSettings`]).
+const pendingUserSettings = new Map();
+export function userSetting(key, value) {
+  if (!state.address) {
+    if (value !== undefined) pendingUserSettings.set(key, value);
+    return pendingUserSettings.has(key) ? pendingUserSettings.get(key) : null;
+  }
+  return localSetting(`${key}:${state.address.toLowerCase()}`, value);
+}
+
+// The address is known now: store what waited for it.
+export function flushUserSettings() {
+  if (!state.address) return;
+  for (const [key, value] of pendingUserSettings) userSetting(key, value);
+  pendingUserSettings.clear();
+}
+
+// The session token and its address, in this tab's sessionStorage.
 export function storage(action, value) {
   try {
     if (action === "get") return window.sessionStorage.getItem(TOKEN_KEY);
     if (action === "set") window.sessionStorage.setItem(TOKEN_KEY, value);
-    if (action === "clear") window.sessionStorage.removeItem(TOKEN_KEY);
+    if (action === "get-address") return window.sessionStorage.getItem(ADDRESS_KEY);
+    if (action === "set-address") window.sessionStorage.setItem(ADDRESS_KEY, value);
+    if (action === "clear") {
+      window.sessionStorage.removeItem(TOKEN_KEY);
+      window.sessionStorage.removeItem(ADDRESS_KEY);
+    }
   } catch (_) {
     // Private mode or blocked storage: the session lasts for this page only.
   }
