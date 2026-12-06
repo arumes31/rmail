@@ -655,11 +655,13 @@ async fn security_functions_contract(app: &sqlx::PgPool) {
     .fetch_all(app)
     .await
     .unwrap();
-    // First sign-in from each address, plus the setting change.
+    // First sign-in from each address, the setting change and (migration 60)
+    // the new API token.
     assert_eq!(
         alerts,
         vec![
             ("security.mfa".to_owned(), Some("192.0.2.2".to_owned())),
+            ("token.create".to_owned(), Some("192.0.2.2".to_owned())),
             ("session.login".to_owned(), Some("192.0.2.2".to_owned())),
             ("session.login".to_owned(), Some("192.0.2.1".to_owned())),
         ]

@@ -65,10 +65,18 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   `rmail.compose.env`, or the sealed values in every database dump are lost.
 - **Step-up for destructive admin actions**: deleting anything, emptying a
   mailbox, wiping a mobile device, flushing Redis or signing in as a user
-  (full admin accounts only) needs the admin's password
+  (full admin accounts only), and what would outlive a stolen session:
+  creating or changing an admin account, creating an API token, uploading a
+  TLS certificate and saving the security settings, needs the admin's password
   (and TOTP code) proven in the last 5 minutes (`POST
   /api/v1/admin/session/reauth`, also open to domain admins); the admin
-  center asks for it and retries. API tokens are not asked. App passwords: at most 20 created per mailbox per
+  center asks for it and retries. API tokens are not asked. Deleting,
+  disabling, demoting or re-keying an admin ends that admin's other sessions
+  at once on the instance that handled it (within a minute elsewhere). A wrong
+  authenticator code after a right password is counted per account (5 per 15
+  minutes, any address), recorded (`session.login.failed`) and listed under
+  security alerts, as are new admin accounts and API tokens. A successful
+  mailbox sign-in no longer clears an address's failed-login count. App passwords: at most 20 created per mailbox per
   hour (webmail, device setup and admin center together).
 - **`ADMIN_REQUIRE_MFA`** (default `true`): an admin who signs in with a
   password and has no TOTP gets a session that can only turn on TOTP or add a
@@ -229,8 +237,10 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
 - **Degraded**: rmail serves mail but needs an operator when the certificate
   has expired or expires within 7 days, rspamd or ClamAV do not answer, or
   the file backup is overdue. `/readyz` still answers 200 with
-  `"status":"degraded"` and `"degraded_reasons"` (`certificate_expired`,
-  `certificate_expiring`, `rspamd_down`, `clamav_down`, `backup_overdue`);
+  `"status":"degraded"`; with the monitoring token
+  (`Authorization: Bearer ...`) it adds `"degraded_reasons"`
+  (`certificate_expired`, `certificate_expiring`, `rspamd_down`,
+  `clamav_down`, `backup_overdue`), which are not shown to anonymous callers;
   `/api/v1/monitoring/health` adds `degraded` and `degraded_reasons`, the
   metrics `rmail_degraded`, and the admin dashboard shows a banner.
 - **Admin notices** (always on, independent of the alerting settings): give

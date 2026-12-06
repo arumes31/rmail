@@ -23,6 +23,12 @@ use crate::admin_auth::AdminAuthorizer;
 
 const KEY: &str = "organization";
 
+/// `/api/v1/branding` is public and unthrottled: its answer is reused this
+/// long, so a flood of requests does not queue on the small database pool.
+const BRANDING_CACHE: std::time::Duration = std::time::Duration::from_secs(5);
+static BRANDING: std::sync::Mutex<Option<(std::time::Instant, Organization)>> =
+    std::sync::Mutex::new(None);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Organization {
     #[serde(default)]
@@ -156,13 +162,33 @@ async fn update(
     .execute(&state.pool)
     .await
     {
-        Ok(_) => Json(org).into_response(),
+        Ok(_) => {
+            if let Ok(mut cached) = BRANDING.lock() {
+                *cached = None;
+            }
+            Json(org).into_response()
+        }
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable"),
     }
 }
 
 async fn branding(State(pool): State<PgPool>) -> Response {
-    let org = load(&pool).await.unwrap_or_default();
+    let cached = BRANDING.lock().ok().and_then(|cached| {
+        cached
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < BRANDING_CACHE)
+            .map(|(_, org)| org.clone())
+    });
+    let org = match cached {
+        Some(org) => org,
+        None => {
+            let org = load(&pool).await.unwrap_or_default();
+            if let Ok(mut cached) = BRANDING.lock() {
+                *cached = Some((std::time::Instant::now(), org.clone()));
+            }
+            org
+        }
+    };
     let mut response = Json(json!({ "name": org.name, "support": org.support })).into_response();
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,

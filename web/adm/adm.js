@@ -120,7 +120,7 @@
   function reauthDialog() {
     return new Promise((resolve) => {
       const wrapper = node("div", "adm-form adm-form--dialog");
-      wrapper.appendChild(node("p", "adm-dialog__text", t("Deleting or wiping data needs your password again (at most every 5 minutes).")));
+      wrapper.appendChild(node("p", "adm-dialog__text", t("This change needs your password again (at most every 5 minutes).")));
       const password = field(wrapper, "Password", input("password", ""));
       password.autocomplete = "current-password";
       const code = field(wrapper, "Authenticator code", input("text", ""), "Only when two-factor sign-in is on.");
@@ -4070,6 +4070,8 @@
         second_factor_removed: "Second factor removed",
         security_setting_changed: "Security setting changed",
         ban_lifted: "Blocked address released",
+        credential_created: "Admin or API token created",
+        sign_in_code_failed: "Admin sign-in: wrong authenticator code",
       };
       const rows = alerts.alerts.map((alert) => ({
         at: new Date(alert.at).toLocaleString(),

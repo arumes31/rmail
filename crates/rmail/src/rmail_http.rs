@@ -32,7 +32,13 @@ const MONITORING_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 struct AppState {
     pool: PgPool,
     settings: Arc<HttpSettings>,
+    /// When `/readyz` last saw the current schema version.
+    ready_at: Arc<std::sync::Mutex<Option<Instant>>>,
 }
+
+/// `/readyz` is public and unthrottled: a good answer is reused this long,
+/// so a flood of probes does not queue on the small database pool.
+const READY_CACHE: Duration = Duration::from_secs(3);
 
 /// Runtime settings for the HTTP surface. `Default` is safe for local tests:
 /// monitoring is disabled and every optional protocol is absent.
@@ -127,6 +133,7 @@ pub fn http_router(pool: PgPool, settings: HttpSettings) -> Router {
     let state = AppState {
         pool,
         settings: Arc::new(settings),
+        ready_at: Arc::default(),
     };
     Router::new()
         .route("/livez", get(liveness))
@@ -168,28 +175,36 @@ async fn liveness() -> Response {
     )
 }
 
-/// Degraded still answers 200 (the container stays healthy); the body names
-/// the reasons as fixed codes.
-async fn readiness(State(state): State<AppState>) -> Response {
-    match runtime_schema_version(&state.pool).await {
-        Ok(version) if version == crate::migration::RUNTIME_SCHEMA_CONTRACT_VERSION => {
-            let reasons = state.settings.health.reasons_async().await;
-            json_response(
-                StatusCode::OK,
-                json!({
-                    "database": "ready",
-                    "production_ready": false,
-                    "status": if reasons.is_empty() { "ok" } else { "degraded" },
-                    "degraded_reasons": reasons,
-                }),
-            )
+/// Degraded still answers 200 (the container stays healthy). Which part is
+/// degraded (fixed codes) tells an outsider when scanning is down, so the
+/// reasons need the monitoring token, like `/version`.
+async fn readiness(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let fresh = |at: &Option<Instant>| at.is_some_and(|at| at.elapsed() < READY_CACHE);
+    let mut ready = state.ready_at.lock().is_ok_and(|at| fresh(&at));
+    if !ready {
+        ready = runtime_schema_version(&state.pool).await
+            == Ok(crate::migration::RUNTIME_SCHEMA_CONTRACT_VERSION);
+        if let Ok(mut at) = state.ready_at.lock() {
+            *at = ready.then(Instant::now);
         }
+    }
+    if !ready {
         // SQL/driver errors may include connection details. Never return them.
-        _ => json_response(
+        return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"database": "unavailable", "production_ready": false}),
-        ),
+        );
     }
+    let reasons = state.settings.health.reasons_async().await;
+    let mut body = json!({
+        "database": "ready",
+        "production_ready": false,
+        "status": if reasons.is_empty() { "ok" } else { "degraded" },
+    });
+    if monitoring_denied(&state.settings.monitoring, &headers).is_none() {
+        body["degraded_reasons"] = json!(reasons);
+    }
+    json_response(StatusCode::OK, body)
 }
 
 /// The exact build is fingerprinting data, so it needs the monitoring token.
@@ -1107,6 +1122,47 @@ mod tests {
             &body[..],
             b"version: STSv1\r\nmode: enforce\r\nmx: mail.example.com\r\nmax_age: 604800\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn readiness_names_its_reasons_only_with_the_monitoring_token() {
+        let health = crate::ops_health::Health::new(None, None);
+        health.set_sidecars_down(vec!["clamav"]);
+        let state = AppState {
+            // Unreachable: the answer comes from the fresh ready state.
+            pool: sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://rmail@127.0.0.1:1/rmail")
+                .unwrap(),
+            settings: Arc::new(HttpSettings {
+                monitoring: MonitoringConfig {
+                    enabled: true,
+                    token: "0123456789abcdef0123456789abcdef".into(),
+                },
+                health,
+                ..HttpSettings::default()
+            }),
+            ready_at: Arc::new(std::sync::Mutex::new(Some(Instant::now()))),
+        };
+        let ask = |token: Option<&'static str>| {
+            let state = state.clone();
+            async move {
+                let mut headers = HeaderMap::new();
+                if let Some(token) = token {
+                    headers.insert(header::AUTHORIZATION, token.parse().unwrap());
+                }
+                let response = readiness(State(state), headers).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 4096).await.unwrap();
+                serde_json::from_slice::<Value>(&body).unwrap()
+            }
+        };
+        for token in [None, Some("Bearer wrong")] {
+            let body = ask(token).await;
+            assert_eq!(body["status"], "degraded");
+            assert!(body.get("degraded_reasons").is_none(), "{body}");
+        }
+        let body = ask(Some("Bearer 0123456789abcdef0123456789abcdef")).await;
+        assert_eq!(body["degraded_reasons"], json!(["clamav_down"]));
     }
 
     #[tokio::test]

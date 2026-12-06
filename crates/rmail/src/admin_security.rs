@@ -518,6 +518,8 @@ fn alert_kind(action: &str) -> &'static str {
         "session.login" | "session.passkey" => "new_sign_in_address",
         "session.totp.disable" | "passkey.delete" => "second_factor_removed",
         "logins.unblock" => "ban_lifted",
+        "admin.create" | "token.create" => "credential_created",
+        "session.login.failed" => "sign_in_code_failed",
         _ => "security_setting_changed",
     }
 }
@@ -958,5 +960,7 @@ mod tests {
         assert_eq!(alert_kind("session.totp.disable"), "second_factor_removed");
         assert_eq!(alert_kind("security.allowlist"), "security_setting_changed");
         assert_eq!(alert_kind("logins.unblock"), "ban_lifted");
+        assert_eq!(alert_kind("token.create"), "credential_created");
+        assert_eq!(alert_kind("session.login.failed"), "sign_in_code_failed");
     }
 }

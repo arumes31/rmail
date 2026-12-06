@@ -49,6 +49,10 @@ use crate::user_quarantine::UserQuarantineState;
 pub const CHALLENGE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Pending ceremonies kept at once per store; the oldest is dropped beyond this.
 pub const MAX_PENDING: usize = 1024;
+/// Pending sign-ins one client (address bucket) may hold: beyond it that
+/// client's own oldest goes, so a flood of option requests cannot evict the
+/// ceremonies of other people.
+pub const MAX_PENDING_PER_CLIENT: usize = 8;
 /// Passkeys per account or mailbox (also enforced in SQL).
 pub const MAX_PASSKEYS: usize = 20;
 pub const MAX_NAME_BYTES: usize = 100;
@@ -78,9 +82,30 @@ impl<T> ChallengeStore<T> {
 
     /// Keep `value` and return its new random id (`None` without randomness).
     pub fn insert(&self, value: T, now_ms: u64) -> Option<String> {
+        self.insert_capped(value, now_ms, usize::MAX, |_| false)
+    }
+
+    /// [`Self::insert`], first dropping the oldest entries matching `same`
+    /// while `cap` or more of them are pending.
+    pub fn insert_capped(
+        &self,
+        value: T,
+        now_ms: u64,
+        cap: usize,
+        same: impl Fn(&T) -> bool,
+    ) -> Option<String> {
         let id = crate::util::random_hex(16)?;
         let mut entries = self.entries.lock().ok()?;
         entries.retain(|_, (expires, _)| *expires > now_ms);
+        let mut own: Vec<(u64, String)> = entries
+            .iter()
+            .filter(|(_, (_, value))| same(value))
+            .map(|(key, (expires, _))| (*expires, key.clone()))
+            .collect();
+        own.sort();
+        for (_, key) in own.iter().take((own.len() + 1).saturating_sub(cap.max(1))) {
+            entries.remove(key);
+        }
         while entries.len() >= self.capacity {
             let oldest = entries
                 .iter()
@@ -120,6 +145,8 @@ enum Pending {
     Login {
         kind: Kind,
         state: DiscoverableAuthentication,
+        /// The asking client's address bucket, when known.
+        client: Option<String>,
     },
 }
 
@@ -531,6 +558,18 @@ impl PasskeyService {
     /// finish step refuses an assertion without the UV flag, which is why a
     /// passkey sign-in counts as both factors. Recheck on a major upgrade.
     pub fn login_start(&self, kind: Kind, now_ms: u64) -> Result<(String, Value), PasskeyError> {
+        self.login_start_from(kind, None, now_ms)
+    }
+
+    /// [`Self::login_start`] for a request from `client`, which holds at
+    /// most [`MAX_PENDING_PER_CLIENT`] pending sign-ins.
+    pub fn login_start_from(
+        &self,
+        kind: Kind,
+        client: Option<std::net::IpAddr>,
+        now_ms: u64,
+    ) -> Result<(String, Value), PasskeyError> {
+        let client = client.map(crate::failure_throttle::client_bucket);
         let (options, state) = self
             .webauthn
             .start_discoverable_authentication()
@@ -540,9 +579,23 @@ impl PasskeyService {
         if let Some(options) = options.as_object_mut() {
             options.remove("mediation");
         }
+        let cap = match client {
+            Some(_) => MAX_PENDING_PER_CLIENT,
+            None => usize::MAX,
+        };
+        let pending = Pending::Login {
+            kind,
+            state,
+            client: client.clone(),
+        };
         let id = self
             .logins(kind)
-            .insert(Pending::Login { kind, state }, now_ms)
+            .insert_capped(
+                pending,
+                now_ms,
+                cap,
+                |other| matches!(other, Pending::Login { client: theirs, .. } if *theirs == client),
+            )
             .ok_or(PasskeyError::Unavailable)?;
         Ok((id, options))
     }
@@ -559,6 +612,7 @@ impl PasskeyService {
         let Some(Pending::Login {
             kind: pending_kind,
             state,
+            ..
         }) = self.logins(kind).take(request, now_ms)
         else {
             return Err(PasskeyError::Expired);
@@ -886,12 +940,12 @@ async fn admin_delete(
     changed_reply(result)
 }
 
-async fn admin_login_start(State(state): State<Arc<AdminPasskeys>>) -> Response {
-    options_reply(
-        state
-            .service
-            .login_start(Kind::Admin, crate::failure_throttle::now_ms()),
-    )
+async fn admin_login_start(State(state): State<Arc<AdminPasskeys>>, client: Client) -> Response {
+    options_reply(state.service.login_start_from(
+        Kind::Admin,
+        client_ip(client),
+        crate::failure_throttle::now_ms(),
+    ))
 }
 
 async fn admin_login_finish(
@@ -1124,12 +1178,12 @@ async fn mail_delete(
     changed_reply(state.service.delete(Kind::Mailbox, &owner, id).await)
 }
 
-async fn mail_login_start(State(state): State<Arc<MailPasskeys>>) -> Response {
-    options_reply(
-        state
-            .service
-            .login_start(Kind::Mailbox, crate::failure_throttle::now_ms()),
-    )
+async fn mail_login_start(State(state): State<Arc<MailPasskeys>>, client: Client) -> Response {
+    options_reply(state.service.login_start_from(
+        Kind::Mailbox,
+        client_ip(client),
+        crate::failure_throttle::now_ms(),
+    ))
 }
 
 async fn mail_login_finish(
