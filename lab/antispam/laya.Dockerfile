@@ -20,7 +20,7 @@
 # layer or in the image history.
 #
 # ---------------------------------------------------------------------------
-# Supply-chain status: both stages pin `python:3.12-slim-bookworm` by digest, the
+# Supply-chain status: both stages pin `python:3.15-slim-bookworm` by digest, the
 # fetch tool is pinned (`huggingface_hub==2.4.0`), `LAYA_REVISION` must be exactly
 # 40 lowercase hex characters, and `multilingual/model.safetensors` is verified
 # against LAYA_WEIGHTS_SHA256 below. The transitive set pulled in by
