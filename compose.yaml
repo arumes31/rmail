@@ -38,7 +38,7 @@ x-logging: &logging
 
 services:
   postgres:
-    image: postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc
+    image: postgres:19-bookworm@sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241
     environment:
       POSTGRES_DB: rmail
       POSTGRES_USER: rmail_bootstrap
@@ -374,7 +374,7 @@ services:
   # age and the run fails instead of writing plaintext when age is missing;
   # mount a static age binary then (see the commented volume below).
   pg-backup:
-    image: postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc
+    image: postgres:19-bookworm@sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241
     # Not root: with every capability dropped, root could not write a
     # directory it does not own anyway.
     user: "999:999"
