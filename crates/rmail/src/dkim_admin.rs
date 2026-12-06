@@ -162,11 +162,10 @@ impl DkimStore {
         if !matches!(bits, 2048 | 4096) || !valid_selector(selector) {
             return Err(DkimAdminError::InvalidRequest);
         }
-        // rsa is used only to generate the key; signing stays on ring, so its
-        // private-key timing advisory (RUSTSEC-2023-0071) does not apply here.
+        // rsa is used only to generate the key; signing stays on ring.
         use rsa::pkcs1::EncodeRsaPrivateKey;
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, bits)
-            .map_err(|_| DkimAdminError::Io)?;
+        let key =
+            rsa::PrivateKey::new(&mut getrandom::SysRng, bits).map_err(|_| DkimAdminError::Io)?;
         let pem = key
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .map_err(|_| DkimAdminError::Io)?;

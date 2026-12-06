@@ -4,11 +4,7 @@ all-features = true
 
 [advisories]
 yanked = "deny"
-ignore = [
-  # rsa: Marvin timing attack on RSA decryption. rmail only generates DKIM
-  # keys with it (dkim_admin.rs); no decryption or signing oracle. Fixed only in rsa 0.10 (API break).
-  { id = "RUSTSEC-2023-0071", reason = "DKIM key generation only, only fixed in the rsa 0.10 line" },
-]
+ignore = []
 
 [licenses]
 confidence-threshold = 0.9

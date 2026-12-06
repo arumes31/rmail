@@ -13,7 +13,10 @@ license = "MIT"
 unsafe_code = "forbid"
 
 # RSA key generation (DKIM admin) is unusably slow without optimization.
-[profile.dev.package.num-bigint-dig]
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
 opt-level = 3
 
 [profile.dev.package.rsa]
