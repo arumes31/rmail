@@ -12,9 +12,10 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::http::{Request, header};
@@ -31,6 +32,7 @@ pub const MAX_POLICY_BYTES: usize = 64 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_MX_PATTERNS: usize = 64;
 const MAX_CACHED_DOMAINS: usize = 10_000;
+const MAX_CACHE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// `MTA_STS_MODE` for the policy rmail serves for its own domains:
 /// `testing` (default), `enforce` or `none`.
@@ -249,13 +251,17 @@ impl PolicySource for HttpsPolicySource {
 struct Cached {
     id: String,
     policy: Policy,
-    expires: Instant,
+    /// Unix seconds: the cache outlives the process.
+    expires: u64,
 }
 
 /// Per-domain policy cache in front of a [`PolicySource`].
 pub struct MtaSts {
     source: Arc<dyn PolicySource>,
     cache: Mutex<HashMap<String, Cached>>,
+    /// Where the cache is kept across restarts.
+    file: Option<PathBuf>,
+    write_lock: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for MtaSts {
@@ -269,7 +275,35 @@ impl MtaSts {
         Self {
             source,
             cache: Mutex::new(HashMap::new()),
+            file: None,
+            write_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Keep the cache in `file` and load what it holds. Without this a
+    /// restart forgets every policy, and whoever can then answer the DNS
+    /// lookup with "no record" downgrades an `enforce` domain (RFC 8461
+    /// §10.2). An unreadable file starts an empty cache.
+    pub fn with_cache_file(mut self, file: PathBuf) -> Self {
+        use std::io::Read as _;
+        // A full cache is about 10 000 lines of a few hundred bytes at most.
+        let mut text = String::new();
+        let _ = std::fs::File::open(&file)
+            .and_then(|opened| opened.take(MAX_CACHE_FILE_BYTES).read_to_string(&mut text));
+        let now = crate::util::unix_now();
+        let loaded = text
+            .lines()
+            .filter_map(parse_cache_line)
+            .filter(|(_, entry)| entry.expires > now)
+            // A clock that went back must not stretch a policy past max_age.
+            .map(|(domain, mut entry)| {
+                entry.expires = entry.expires.min(now.saturating_add(MAX_MAX_AGE_SECS));
+                (domain, entry)
+            })
+            .take(MAX_CACHED_DOMAINS);
+        self.cache = Mutex::new(loaded.collect());
+        self.file = Some(file);
+        self
     }
 
     /// The policy in force for `domain`, or `None` (deliver as configured).
@@ -280,7 +314,7 @@ impl MtaSts {
         if !crate::smtp_checks::valid_hostname(&domain) {
             return None;
         }
-        let now = Instant::now();
+        let now = crate::util::unix_now();
         let cached = self.cached(&domain, now);
         let id = self.source.record_id(&domain).await;
         match (&cached, id) {
@@ -297,6 +331,7 @@ impl MtaSts {
                     .and_then(|text| parse_policy(&text))
                 {
                     self.store(domain, id, policy.clone(), now);
+                    self.save().await;
                     return Some(policy);
                 }
             }
@@ -304,25 +339,56 @@ impl MtaSts {
         cached.map(|(_, policy)| policy)
     }
 
-    fn cached(&self, domain: &str, now: Instant) -> Option<(String, Policy)> {
+    fn cached(&self, domain: &str, now: u64) -> Option<(String, Policy)> {
         let cache = self.cache.lock().ok()?;
         let entry = cache.get(domain).filter(|entry| entry.expires > now)?;
         Some((entry.id.clone(), entry.policy.clone()))
     }
 
-    fn store(&self, domain: String, id: String, policy: Policy, now: Instant) {
+    /// Write the cache file. The snapshot is taken under the write lock, so
+    /// a slow earlier write can never land after, and undo, a newer one.
+    async fn save(&self) {
+        let Some(file) = self.file.clone() else {
+            return;
+        };
+        let _writing = self.write_lock.lock().await;
+        let Ok(text) = self.cache.lock().map(|cache| {
+            cache
+                .iter()
+                .map(|(domain, entry)| cache_line(domain, entry))
+                .collect::<String>()
+        }) else {
+            return;
+        };
+        let written = tokio::task::spawn_blocking(move || {
+            crate::util::write_atomic(&file, text.as_bytes(), 0o600)
+        })
+        .await;
+        if !matches!(written, Ok(Ok(()))) {
+            eprintln!("mta-sts: cannot save the policy cache");
+        }
+    }
+
+    fn store(&self, domain: String, id: String, policy: Policy, now: u64) {
         let Ok(mut cache) = self.cache.lock() else {
             return;
         };
         if cache.len() >= MAX_CACHED_DOMAINS && !cache.contains_key(&domain) {
             cache.retain(|_, entry| entry.expires > now);
-            // shortcut: a full cache of live entries is simply dropped; use an
-            // LRU if more than MAX_CACHED_DOMAINS policy domains become normal.
+            // Full of live policies: only the one closest to its end goes.
+            // Dropping them all would let a flood of throwaway policy
+            // domains erase every `enforce` policy at once.
             if cache.len() >= MAX_CACHED_DOMAINS {
-                cache.clear();
+                let soonest = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires)
+                    .map(|(domain, _)| domain.clone());
+                if let Some(soonest) = soonest {
+                    cache.remove(&soonest);
+                }
             }
         }
-        let expires = now + Duration::from_secs(policy.max_age);
+        let expires = now.saturating_add(policy.max_age);
         cache.insert(
             domain,
             Cached {
@@ -332,6 +398,60 @@ impl MtaSts {
             },
         );
     }
+}
+
+/// `domain id expires mode max_age mx,mx` (none of them can hold a space).
+fn cache_line(domain: &str, entry: &Cached) -> String {
+    let mode = match entry.policy.mode {
+        Mode::Enforce => "enforce",
+        Mode::Testing => "testing",
+        Mode::None => "none",
+    };
+    format!(
+        "{domain} {} {} {mode} {} {}\n",
+        entry.id,
+        entry.expires,
+        entry.policy.max_age,
+        entry.policy.mx.join(",")
+    )
+}
+
+/// The file is this server's own, but a damaged line must not loosen or
+/// invent a policy: anything unexpected drops the line.
+fn parse_cache_line(line: &str) -> Option<(String, Cached)> {
+    let mut fields = line.split(' ');
+    let domain = fields.next()?;
+    let id = fields.next()?.to_owned();
+    let expires = fields.next()?.parse().ok()?;
+    let mode = match fields.next()? {
+        "enforce" => Mode::Enforce,
+        "testing" => Mode::Testing,
+        "none" => Mode::None,
+        _ => return None,
+    };
+    let max_age = fields.next()?.parse::<u64>().ok()?.min(MAX_MAX_AGE_SECS);
+    let mx: Vec<String> = fields
+        .next()?
+        .split(',')
+        .filter(|pattern| !pattern.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let valid = fields.next().is_none()
+        && crate::smtp_checks::valid_hostname(domain)
+        && mx.len() <= MAX_MX_PATTERNS
+        && mx.iter().all(|pattern| valid_pattern(pattern))
+        && (mode == Mode::None || !mx.is_empty());
+    let policy = Policy { mode, mx, max_age };
+    valid.then(|| {
+        (
+            domain.to_owned(),
+            Cached {
+                id,
+                policy,
+                expires,
+            },
+        )
+    })
 }
 
 #[cfg(test)]
@@ -484,5 +604,78 @@ pub(crate) mod tests {
         let none = MtaSts::new(FakeSource::new(None, Some(ENFORCE)));
         assert_eq!(none.policy("example.org").await, None);
         assert_eq!(sts.policy("bad/name").await, None);
+    }
+
+    #[tokio::test]
+    async fn cache_survives_a_restart_and_drops_damaged_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("mta-sts-cache");
+        let source = FakeSource::new(Some("one"), Some(ENFORCE));
+        let sts = MtaSts::new(source).with_cache_file(file.clone());
+        assert!(sts.policy("example.com").await.is_some());
+
+        // After a restart the TXT record is gone (or hidden): still enforced.
+        let source = FakeSource::new(None, None);
+        let restarted = MtaSts::new(source.clone()).with_cache_file(file.clone());
+        let policy = restarted.policy("example.com").await.unwrap();
+        assert_eq!(policy, parse_policy(ENFORCE).unwrap());
+        assert_eq!(source.fetches.load(Ordering::SeqCst), 0);
+
+        let future = crate::util::unix_now() + 1_000;
+        std::fs::write(
+            &file,
+            format!(
+                "old.test one 1 enforce 60 mx.old.test\n\
+                 loose.test one {future} enforce 60 \n\
+                 odd.test one {future} strict 60 mx.odd.test\n\
+                 bad/name one {future} enforce 60 mx.bad.test\n\
+                 extra.test one {future} enforce 60 mx.extra.test more\n\
+                 good.test one {future} testing 60 *.good.test\n"
+            ),
+        )
+        .unwrap();
+        let loaded = MtaSts::new(FakeSource::new(None, None)).with_cache_file(file.clone());
+        assert_eq!(loaded.cache.lock().unwrap().len(), 1);
+        assert_eq!(
+            loaded.policy("good.test").await.unwrap().mode,
+            Mode::Testing
+        );
+
+        // An expiry beyond any max_age (clock set back) is cut to the maximum.
+        std::fs::write(&file, "far.test one 99999999999 enforce 60 mx.far.test\n").unwrap();
+        let loaded = MtaSts::new(FakeSource::new(None, None)).with_cache_file(file);
+        let expires = loaded.cache.lock().unwrap()["far.test"].expires;
+        assert!(expires <= crate::util::unix_now() + MAX_MAX_AGE_SECS);
+    }
+
+    #[tokio::test]
+    async fn concurrent_saves_keep_every_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("mta-sts-cache");
+        let sts =
+            MtaSts::new(FakeSource::new(Some("one"), Some(ENFORCE))).with_cache_file(file.clone());
+        let domains: Vec<String> = (0..20).map(|n| format!("d{n}.test")).collect();
+        futures_util::future::join_all(domains.iter().map(|domain| sts.policy(domain))).await;
+        let reloaded = MtaSts::new(FakeSource::new(None, None)).with_cache_file(file);
+        assert_eq!(reloaded.cache.lock().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn a_full_cache_gives_up_only_its_soonest_expiring_policy() {
+        let sts = MtaSts::new(FakeSource::new(None, None));
+        let policy = |max_age| Policy {
+            mode: Mode::Enforce,
+            mx: vec!["mx.example.com".into()],
+            max_age,
+        };
+        sts.store("first.test".into(), "id".into(), policy(50), 100);
+        for n in 1..MAX_CACHED_DOMAINS {
+            sts.store(format!("d{n}.test"), "id".into(), policy(1_000), 100);
+        }
+        sts.store("new.test".into(), "id".into(), policy(1_000), 100);
+        assert_eq!(sts.cache.lock().unwrap().len(), MAX_CACHED_DOMAINS);
+        assert!(sts.cached("first.test", 100).is_none());
+        assert!(sts.cached("d1.test", 100).is_some());
+        assert!(sts.cached("new.test", 100).is_some());
     }
 }

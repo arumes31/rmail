@@ -1905,7 +1905,7 @@
       return panel;
     }
     const form = node("div", "adm-form");
-    form.appendChild(node("div", "adm-form__notice", t("The first message from an unknown sending network to a recipient is deferred (451); real mail servers retry and get through, most spam bots do not. Allow-listed senders and private networks are never delayed.")));
+    form.appendChild(node("div", "adm-form__notice", t("The first message from an unknown sending network to a recipient is deferred (451); real mail servers retry and get through, most spam bots do not. Allow-listed IP addresses and private networks are never delayed.")));
     const enabled = checkbox(form, "Greylist new senders", data.enabled);
     const delay = field(form, "Delay (seconds)", input("number", String(data.delay_secs)), "30 to 3600; 300 is common.");
     form.appendChild(node("div", "adm-form__notice", `Remembered now: ${data.passed} passed and ${data.pending} waiting sender/recipient pairs, ${data.networks} known networks.`));

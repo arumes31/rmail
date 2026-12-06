@@ -933,16 +933,33 @@ fn lmtp_allow_is_optional_and_must_name_networks() {
 
 #[test]
 fn lmtp_bind_must_be_private_unless_explicitly_public() {
-    for private in ["127.0.0.1:24", "172.18.0.5:24", "[::1]:24", "[fd00::5]:24"] {
-        assert!(parse(&[DB, ("LMTP_BIND", private)]).is_ok(), "{private}");
+    const ALLOW: (&str, &str) = ("LMTP_ALLOW", "172.18.0.0/16");
+    for loopback in ["127.0.0.1:24", "[::1]:24"] {
+        assert!(parse(&[DB, ("LMTP_BIND", loopback)]).is_ok(), "{loopback}");
+    }
+    // Off loopback the peers must be named.
+    for private in ["172.18.0.5:24", "[fd00::5]:24"] {
+        assert_eq!(
+            parse(&[DB, ("LMTP_BIND", private)]).unwrap_err().field,
+            "LMTP_ALLOW",
+            "{private}"
+        );
+        assert!(
+            parse(&[DB, ("LMTP_BIND", private), ALLOW]).is_ok(),
+            "{private}"
+        );
     }
     for public in ["0.0.0.0:24", "203.0.113.5:24", "[::]:24"] {
         assert_eq!(
-            parse(&[DB, ("LMTP_BIND", public)]).unwrap_err().field,
+            parse(&[DB, ("LMTP_BIND", public), ALLOW])
+                .unwrap_err()
+                .field,
             "LMTP_BIND",
             "{public}"
         );
-        assert!(parse(&[DB, ("LMTP_BIND", public), ("LMTP_ALLOW_PUBLIC", "true")]).is_ok());
+        let open = [DB, ("LMTP_BIND", public), ("LMTP_ALLOW_PUBLIC", "true")];
+        assert_eq!(parse(&open).unwrap_err().field, "LMTP_ALLOW", "{public}");
+        assert!(parse(&[open[0], open[1], open[2], ALLOW]).is_ok());
     }
     assert_eq!(
         parse(&[DB, ("LMTP_ALLOW_PUBLIC", "yes")])

@@ -526,7 +526,7 @@ async fn connect(job: &Job, allow_private: bool) -> Result<Client, String> {
 }
 
 #[derive(Debug)]
-struct AnyCertificate;
+pub(crate) struct AnyCertificate;
 
 impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
     fn verify_server_cert(

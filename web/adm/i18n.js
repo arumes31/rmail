@@ -1183,8 +1183,8 @@
     "Tag from score": "Markieren ab Wert",
     "The code or password was not accepted.": "Der Code oder das Passwort wurde nicht akzeptiert.",
     "The connection was lost.": "Die Verbindung wurde unterbrochen.",
-    "The first message from an unknown sending network to a recipient is deferred (451); real mail servers retry and get through, most spam bots do not. Allow-listed senders and private networks are never delayed.":
-      "Die erste Nachricht aus einem unbekannten Absendernetz an einen Empfänger wird zurückgestellt (451); echte Mailserver versuchen es erneut und kommen durch, die meisten Spam-Bots nicht. Absender auf der Zulassungsliste und private Netze werden nie verzögert.",
+    "The first message from an unknown sending network to a recipient is deferred (451); real mail servers retry and get through, most spam bots do not. Allow-listed IP addresses and private networks are never delayed.":
+      "Die erste Nachricht aus einem unbekannten Absendernetz an einen Empfänger wird zurückgestellt (451); echte Mailserver versuchen es erneut und kommen durch, die meisten Spam-Bots nicht. IP-Adressen auf der Zulassungsliste und private Netze werden nie verzögert.",
     "The password or code was not accepted.": "Das Passwort oder der Code wurde nicht akzeptiert.",
     "The stream ended. Start again to continue.": "Der Datenstrom wurde beendet. Starten Sie erneut, um fortzufahren.",
     Then: "Dann",

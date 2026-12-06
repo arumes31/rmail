@@ -122,8 +122,18 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
 - **`LMTP_BIND`** must be a loopback or private address; set
   `LMTP_ALLOW_PUBLIC=true` to bind anything else (LMTP has no authentication).
   `LMTP_ALLOW=<CIDR list>` (e.g. `172.18.0.0/16, 127.0.0.1`) refuses every
-  other peer with `554` at connect; unset, any peer that reaches the port is
-  served.
+  other peer with `554` at connect. It is required unless `LMTP_BIND` is a
+  loopback address (startup fails without it): LMTP mail skips the spam and
+  virus scanners, sender lists and mail rules.
+- **`SRS_HASH_MIN`** (4 to 8, default 4): the shortest hash accepted in a
+  bounce to one of our SRS addresses. New addresses are signed with 8
+  characters; releases before this one signed with 4. Set it to 8 once
+  21 days (the SRS lifetime) have passed since the upgrade.
+- **Connection limits per client** apply per address; an IPv6 /64 together may use 4 times the per-address limit.
+- **Admin-wide allow entries**: an IP or network entry lowers the spam score
+  and skips greylisting. A sender or domain entry matches the envelope
+  sender, which any client can forge, so it lowers the score only when SPF
+  passed for that sender and never skips greylisting.
 - **Quota at RCPT**: the MX refuses a recipient for a full mailbox only when
   every target of that address (all alias and forward targets) is a local
   mailbox at or over its quota; otherwise it accepts and delivery decides.
@@ -442,7 +452,7 @@ without a limit rule notifies the admin only.
 |---|---|---|
 | `OUTBOUND_SCAN` | `on` when rspamd or ClamAV is configured | `off` sends outbound mail unscanned |
 | `OUTBOUND_SCAN_FAIL` | `defer` | Scanner down: `defer` answers `451 4.3.0` (the client retries), `accept` sends unscanned |
-| `SMTP_MAX_INFLIGHT_DATA_MB` | `250` | Process-wide budget (50–16384) for message bodies being received; one unauthenticated client IP may hold 2 × the maximum message size, one message's worth stays reserved for authenticated and LMTP sessions, and the DATA phase has a 10-minute deadline |
+| `SMTP_MAX_INFLIGHT_DATA_MB` | `250` | Process-wide budget (50–16384) for message bodies being received; one unauthenticated client address may hold 2 × the maximum message size (an IPv6 /64 together 8 ×), one message's worth stays reserved for authenticated and LMTP sessions, a message that can only be refused holds nothing, the DATA phase has a 10-minute deadline, and such a client holding more than 1 MiB must send 64 KiB per 30 seconds and is cut off after 30 seconds of silence |
 | `POSTMASTER_ADDRESS` | `OUTBOUND_POSTMASTER`, then `postmaster@<MAIL_HOSTNAME>` | Where `postmaster@` and `abuse@` of every hosted domain go when not provisioned; startup warns if that address is refused |
 | `IMAP_SEARCH_MAX_BYTES` | `1073741824` (1 GiB) | Bytes one IMAP SEARCH may read; over it the command answers `NO [LIMIT]` |
 | `RSPAMD_TIMEOUT_SECS` / `CLAMAV_TIMEOUT_SECS` | `30` | Scanner request timeout (1–300 s); a timeout answers `451` |
@@ -450,6 +460,7 @@ without a limit rule notifies the admin only.
 | `DKIM_REQUIRED` | `false` | `true` defers mail (`451 4.7.5`) when signing fails instead of sending it unsigned |
 | `OUTBOUND_BIND_V4` / `OUTBOUND_BIND_V6` | unset | Source address for outbound SMTP (must have a matching PTR and SPF) |
 | `OUTBOUND_IPV6` | `on` | `off` never delivers over IPv6 |
+| `OUTBOUND_ALLOW_PRIVATE_MX` | `off` | Mail for a domain whose MX hosts resolve only to private, shared (100.64/10), reserved, unique-local or multicast addresses (DNS lookups that failed defer instead) bounces with `5.4.4`; `on` delivers there (split DNS with internal MX hosts). Relay routes are not affected |
 | `QUEUE_EXPIRY_SECS` / `QUEUE_MAX_RETRY_SECS` | `432000` / `14400` | Outbound queue lifetime and longest retry gap; a "delayed" DSN goes out once after 4 h |
 | `ANTISPAM_SUSPECT_THRESHOLD` / `ANTISPAM_SPAM_THRESHOLD` / `ANTISPAM_PHISHING_THRESHOLD` | `0.35` / `0.65` / `0.90` | Local classifier cut-offs; calibrate on your own labelled mail (`antispam-eval`) before relying on them |
 | `ANTISPAM_MODE` | `enforce` | `observe` still runs the local classifier (and LLM) on every MX message but only stamps `X-Rmail-Antispam: <label>`, `X-Rmail-Antispam-Mode: observe` and `X-Rmail-Antispam-Score` (numbers only) and logs one `antispam observe:` line per scan; it never adds `X-Spam`, files in Junk, quarantines or holds mail, even when the sidecar is down |
