@@ -1171,7 +1171,7 @@ mod tests {
         let bare = {
             use rsa::pkcs1::EncodeRsaPublicKey;
             use rsa::pkcs8::DecodePublicKey;
-            rsa::RsaPublicKey::from_public_key_der(&spki)
+            rsa::PublicKey::from_public_key_der(&spki)
                 .unwrap()
                 .to_pkcs1_der()
                 .unwrap()

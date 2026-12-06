@@ -516,8 +516,8 @@ pub(crate) fn verify_field(message: &[u8], at: usize, record: &str) -> Result<()
             use rsa::pkcs8::DecodePublicKey;
             // p= is a SubjectPublicKeyInfo (or, from some tools, a bare
             // RSAPublicKey); ring wants the bare RSAPublicKey.
-            let public = rsa::RsaPublicKey::from_public_key_der(&key)
-                .or_else(|_| rsa::RsaPublicKey::from_pkcs1_der(&key))
+            let public = rsa::PublicKey::from_public_key_der(&key)
+                .or_else(|_| rsa::PublicKey::from_pkcs1_der(&key))
                 .ok()
                 .and_then(|public| public.to_pkcs1_der().ok())
                 .ok_or("the published RSA key cannot be read")?;
@@ -1017,6 +1017,68 @@ mod tests {
         let root = dir.path().join("keys");
         std::fs::create_dir(&root).unwrap();
         assert!(matches!(DkimSigner::new(root.clone()).load(".."), Ok(None)));
+    }
+
+    // A 2048-bit PKCS#1 key (the format DKIM admin writes) with the header and
+    // SPKI produced on the rsa 0.9 tree: a dependency bump must not change them.
+    const GOLDEN_RSA_PKCS1: &str = "-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEAqNSntGjvsfHA+TRmCeI/Lvv4IO8zFmXpC+E14uv43+OGWTtF
+UQEADR7diJxF2jCsAlSjitxwOjLl1qySpjj5hg2qGI/EyD1NJlkU0l4Vg2Moox4R
+9Wczr3ZRLU1YbRPZEmzGo5YbZ40UWUS5uGLY7RH/sYAGInfrocwgISK2Cib6VkHv
+N84DaHWy7J0RIX2xsZ85nHlp7eYUFGGbMQqfXtML9DiCxmbxV4MwSwauSQcNefUC
+TOFRsDU1SSg2m/aa0YcF7dWvBasWdWxks3tbeFC+Z5REVRVng/IQgLFvdN3Bmrkp
+vYYZAnsbniCJyaUVYfpDGoz1/xhNBq3n7Hh0LwIDAQABAoIBAAJnY6WKpAyEhjC9
+cwdlomxmnCJVu2GH2jY1ItXfzxPa1Fnsz/v8mSi5k0gFFOCgHw85+zJSu9NAUC8C
+Lk2jUNtOAPUkqXLCEt8BgCflX91Qu4ierR/ItEHULWYsI57FP0IhZtG9vHQ+82gt
+Er3jlbBOcp5X+LiSSEYFQs19QFpiuGHQrIem0VLAWYlv64MIpD4mTG6cJzysRbn7
+AltiWdy+fXJUJNHZShpXtnOoTWCX6KTCcFXcyxcksqi0dTNKa/dzrDqYBuew0v7w
+t6FaLoMjnzDGE4H5dz9ZOJxxvEmVAKMPg1BPADQ1WfrRsy0AvY90ci1N8HwdqHfz
+r2h6Sl0CgYEA5ACBnU6aRXJskURCdI/5BeVP7+8l3D5DWfZcisICnq4352PaxseH
+rdm3K+3uqaM9stGa+wet4U5+dlUW8dljGDzb5nHUGiH1sNnZN/p5KWAWQLi/hmTN
+uDOSb/e+ed4FUkwNT/rNYE/c/BBPhCsKZ/acsMe5sp91gCEcegRRkvMCgYEAvZAI
+rU2BCfw1+E17tXvqTUgaJ6vLSLlPV3ijXh1bYqqywkYhoyg0qPy7QE5SYadd2J9Z
+vZBV9PT4QYrspQ+yFCRpRLJxbUMODvee/VElctbJIk4mx+A5yDSZQBUuRCbFeE5R
+g4p+nppF7rlQIbi2+tSZd45jY4gMyTzd701uENUCgYEAhtsRzuRN9SOPuYBBOkZp
+ySXv2P9/Sjx9g7lm1R+ZgxeSs0bpgMdFpftvDwmlLysBdEHrw+yv2OKfhAgiERw+
+M3jTrALJrEdH1bmUdDqu7V0K7G8ZwTjgQMIoLBfBzr0WMq4O9a5nST8Tevd+wLLg
+bct8tEb9u/v6+LUc7cKeKScCgYAgL+zJQHfAskqXttBiqH/IT43hXpJN7ulB+QIE
+YQe7YTCpPC9J/PG0H/XLnYDvg/OzbJtYTMHLrizZNDWqcVfTg7s8JvCLlO82K2Wb
+rcOmFEJiyNJc7f3huMyszOvmNo8hNmsw4rtNQvTM7Dpm/25SePb2Df9iTx+cq/Ej
+SQp/YQKBgAbWHHV6LXEa9w0zEqv3ASC/x0AngV63YHJQNRpVlhLwQ1VKENO/eLvu
+UMcr+7/oitm31SUBNNE8n7//mZIVbOpwtqVAQkT9Yo6IpH68MeOTullABupYiHFh
+0TbTD0M46YHVNM6ZGkUpTZuhnLhRGdNG0LDxQyqqqpFq/e1SYdG4
+-----END RSA PRIVATE KEY-----
+";
+    const GOLDEN_RSA_HEADER: &str = "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.test; s=golden;\r\n\tt=1700000000; h=from:from:to:to:cc:subject:subject:reply-to;\r\n\tbh=Ck5SoRNWUpSR4X0COv7R5ub2pUTtl6xz4dTFz++ji4M=;\r\n\tb=iY9cb4iIOw+FM2kcfZySWBJ13WBBW6T823JzodLw8aeftfLUOWGJiDt+7hk4rV6FLUB7HVLwPq/8NexUKGnn10BWcKCPCj1fgxkllTXsVsNUSArmF6pvPWgDdyYgs3r3G2A429OwOlN7ARkYjW45nC05dKRWRauSgHEfiqgEhDD9/wRvlTZEczTIf7f1oANgbom4d4SurjXoxhMlM2Jv+1qPh3lcewJd2YbCngJIhMpMot4ZuXqkzOURxYgIaTJPasuq/L32Pz63nJOvaolVc5hFDIgLtvyU8KfizGfvHQ6N81vE4q+m+Jqyui1NLL8Hsk2yQ/FX3itVoblfLAPclw==\r\n";
+    const GOLDEN_RSA_SPKI: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqNSntGjvsfHA+TRmCeI/Lvv4IO8zFmXpC+E14uv43+OGWTtFUQEADR7diJxF2jCsAlSjitxwOjLl1qySpjj5hg2qGI/EyD1NJlkU0l4Vg2Moox4R9Wczr3ZRLU1YbRPZEmzGo5YbZ40UWUS5uGLY7RH/sYAGInfrocwgISK2Cib6VkHvN84DaHWy7J0RIX2xsZ85nHlp7eYUFGGbMQqfXtML9DiCxmbxV4MwSwauSQcNefUCTOFRsDU1SSg2m/aa0YcF7dWvBasWdWxks3tbeFC+Z5REVRVng/IQgLFvdN3BmrkpvYYZAnsbniCJyaUVYfpDGoz1/xhNBq3n7Hh0LwIDAQAB";
+
+    #[test]
+    fn rsa_signature_and_key_encoding_are_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = dir.path().join("example.test");
+        std::fs::create_dir(&domain).unwrap();
+        std::fs::write(domain.join("private"), GOLDEN_RSA_PKCS1).unwrap();
+        std::fs::write(domain.join("selector"), "golden\n").unwrap();
+        let message =
+            b"From: A <a@example.test>\r\nTo: b@example.test\r\nSubject: s\r\n\r\nbody\r\n";
+        let signed = DkimSigner::new(dir.path())
+            .sign(message, 1_700_000_000)
+            .unwrap()
+            .unwrap();
+        let header = std::str::from_utf8(&signed[..signed.len() - message.len()]).unwrap();
+        assert_eq!(header, GOLDEN_RSA_HEADER);
+        use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, LineEnding};
+        use rsa::pkcs8::EncodePublicKey;
+        let key = rsa::PrivateKey::from_pkcs1_pem(GOLDEN_RSA_PKCS1).unwrap();
+        assert_eq!(
+            key.to_pkcs1_pem(LineEnding::LF).unwrap().as_str(),
+            GOLDEN_RSA_PKCS1
+        );
+        let spki = key.to_public_key().to_public_key_der().unwrap();
+        let spki = base64::engine::general_purpose::STANDARD.encode(spki.as_bytes());
+        assert_eq!(spki, GOLDEN_RSA_SPKI);
+        let record = format!("v=DKIM1; k=rsa; p={spki}");
+        verify_field(&signed, 0, &record).unwrap();
     }
 
     #[test]
