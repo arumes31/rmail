@@ -9,7 +9,7 @@ license.workspace = true
 [dependencies]
 rmail-config = { path = "../rmail-config" }
 rmail-tls = { path = "../rmail-tls" }
-axum-server = { version = "0.8.0", default-features = false, features = ["tls-rustls-no-provider"] }
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring", "migrate", "json"] }
