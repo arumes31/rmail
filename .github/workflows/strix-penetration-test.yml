@@ -2,20 +2,22 @@ name: strix-penetration-test
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # edited: only base-branch changes re-scan (they change the diff without a new commit)
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: strix-${{ github.event.pull_request.number || github.ref }}
+  # title/body edits get their own group so they never cancel an active scan
+  group: strix-${{ github.event.pull_request.number || github.ref }}-${{ (github.event.action == 'edited' && !github.event.changes.base) && github.run_id || 'scan' }}
   cancel-in-progress: true
 
 jobs:
   security-scan:
     name: Strix (advisory)
-    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]')
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && (github.event.action != 'edited' || github.event.changes.base))
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 90
@@ -92,7 +94,8 @@ jobs:
           case "$result" in
             0) message="Strix finished successfully; review the scan report for coverage." ;;
             2) message="Strix reported vulnerabilities; review the scan report." ;;
-            124|137) message="Strix reached its one-hour scan limit." ;;
+            124) message="Strix reached its one-hour scan limit." ;;
+            137) message="Strix was killed (SIGKILL), possibly after the one-hour limit or by the runner." ;;
             *) message="Strix failed with exit code $result; review the scan logs." ;;
           esac
           if [[ "$result" -ne 0 ]]; then
