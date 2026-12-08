@@ -547,7 +547,12 @@ impl AdminAccountsState {
 
     /// End `username`'s sessions on this instance now (see
     /// [`crate::admin_session::SessionStore::drop_account`]).
-    fn drop_sessions(&self, username: &str, headers: &axum::http::HeaderMap, keep_caller: bool) {
+    fn drop_sessions(
+        &self,
+        username: &str,
+        headers: &axum::http::HeaderMap,
+        keep_caller: Option<&str>,
+    ) {
         if let Some((sessions, _)) = &self.gate {
             sessions.drop_account(username, headers, keep_caller);
         }
@@ -739,7 +744,7 @@ async fn save_admin(
         let mut tx = state.pool.begin().await?;
         let created = sqlx::query_scalar::<_, bool>("SELECT rmail.admin_users_upsert($1,$2,$3)")
             .bind(&username)
-            .bind(hash)
+            .bind(hash.as_deref())
             .bind(request.disabled)
             .fetch_one(&mut *tx)
             .await?;
@@ -775,10 +780,10 @@ async fn save_admin(
             )
             .await;
             // Not at the next sweep: a removed or re-keyed admin stops now. Only
-            // a password change keeps the caller's own session.
+            // a password change keeps the caller's own session, on the new hash.
             let cut = request.disabled == Some(true) || request.role.is_some();
             if password_changed || cut {
-                state.drop_sessions(&username, &headers, !cut);
+                state.drop_sessions(&username, &headers, hash.as_deref().filter(|_| !cut));
             }
             (
                 if created {
@@ -823,7 +828,7 @@ async fn delete_admin(
                 serde_json::json!({}),
             )
             .await;
-            state.drop_sessions(&username.to_ascii_lowercase(), &headers, false);
+            state.drop_sessions(&username.to_ascii_lowercase(), &headers, None);
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => web_reply(StatusCode::NOT_FOUND, "no such admin"),

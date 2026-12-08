@@ -834,6 +834,11 @@ async fn delete_mailbox(
         Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
         Err(error) => return db_error(error),
     };
+    // A live webmail session would recreate the Maildir on its next poll,
+    // and the address's next owner would inherit it.
+    if let Some(users) = &state.users {
+        users.sign_out_everywhere(&address).await;
+    }
     crate::last_seen::forget_pending(&address);
     crate::admin_audit::record(
         &state.pool,

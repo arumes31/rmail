@@ -217,6 +217,9 @@ pub enum SessionError {
     /// Password right; two-factor is required and the account's second
     /// factor is a passkey, so it must sign in with that passkey.
     PasskeyRequired,
+    /// Password right; the code was right but its time step already signed
+    /// in once, so the next code is needed.
+    CodeReused,
 }
 
 impl std::fmt::Display for SessionError {
@@ -232,6 +235,7 @@ impl std::fmt::Display for SessionError {
             Self::Verifier => "admin login verifier is unavailable",
             Self::CodeRequired => "enter the code from your authenticator app",
             Self::PasskeyRequired => "sign in with your passkey",
+            Self::CodeReused => "this code was already used; wait for the next code",
         })
     }
 }
@@ -382,18 +386,20 @@ impl SessionStore {
                                     return Err(throttle_error(error));
                                 }
                             };
-                        let step = crate::totp::verify_step(&secret, code, now);
+                        let Some(step) = crate::totp::verify_step(&secret, code, now) else {
+                            code_failed(&identity, client).await;
+                            return Err(SessionError::InvalidCredentials);
+                        };
                         // Each time step signs in at most once: a code seen
                         // on the wire cannot be replayed.
-                        let accepted = match step {
-                            Some(step) => lookup.totp_accept(&username, step).await,
-                            None => Ok(false),
-                        };
-                        match accepted {
+                        match lookup.totp_accept(&username, step).await {
                             Ok(true) => self.failures.clear_shared(&totp_key),
+                            // A right but used code is no guess: no alert, no
+                            // attempt counted.
                             Ok(false) => {
-                                code_failed(&identity, client).await;
-                                return Err(SessionError::InvalidCredentials);
+                                self.failures.release_shared(&totp_key, totp_recorded);
+                                release();
+                                return Err(SessionError::CodeReused);
                             }
                             Err(()) => {
                                 self.failures.release_shared(&totp_key, totp_recorded);
@@ -507,24 +513,9 @@ impl SessionStore {
 
     /// Re-prove the signed-in account's password and, when two-factor sign-in
     /// is on, a fresh authenticator code (a stolen session alone must not add
-    /// a sign-in method). Failures are throttled per username.
-    pub async fn confirm_factors(
-        &self,
-        lookup: &dyn AdminUserLookup,
-        username: &str,
-        password: Option<&[u8]>,
-        code: Option<&str>,
-        now_ms: u64,
-        client: Option<std::net::IpAddr>,
-    ) -> Result<(), SessionError> {
-        self.confirm_factors_with_code(lookup, username, password, code, now_ms, client)
-            .await
-            .map(|_| ())
-    }
-
-    /// [`Self::confirm_factors`]; `Ok(true)` when a two-factor code was
-    /// checked, `Ok(false)` when the account had no second factor.
-    async fn confirm_factors_with_code(
+    /// a sign-in method). Failures are throttled per username. `Ok(true)` when
+    /// a two-factor code was checked, `Ok(false)` when the account had none.
+    pub async fn confirm_factors_with_code(
         &self,
         lookup: &dyn AdminUserLookup,
         username: &str,
@@ -560,18 +551,19 @@ impl SessionStore {
                     Ok(recorded) => recorded,
                     Err(error) => return release(throttle_error(error)),
                 };
-                let accepted = match crate::totp::verify_step(&secret, code, now_ms / 1000) {
-                    Some(step) => lookup.totp_accept(username, step).await,
-                    None => Ok(false),
+                let Some(step) = crate::totp::verify_step(&secret, code, now_ms / 1000) else {
+                    code_failed(&identity, client).await;
+                    return Err(SessionError::InvalidCredentials);
                 };
-                match accepted {
+                match lookup.totp_accept(username, step).await {
                     Ok(true) => {
                         self.failures.clear_shared(&totp_key);
                         true
                     }
+                    // A right but used code is no guess: not counted.
                     Ok(false) => {
-                        code_failed(&identity, client).await;
-                        return Err(SessionError::InvalidCredentials);
+                        self.failures.release_shared(&totp_key, recorded);
+                        return release(SessionError::CodeReused);
                     }
                     Err(()) => {
                         self.failures.release_shared(&totp_key, recorded);
@@ -802,18 +794,25 @@ impl SessionStore {
 
     /// End every session of `username` now (deleted, disabled, demoted or
     /// re-keyed from the admin API) instead of at the next sweep. With
-    /// `keep_caller` the session making the request stays (an admin changing
-    /// their own password); it still ends at its next revalidation, since the
-    /// password changed. Other instances follow at their sweep.
-    pub fn drop_account(&self, username: &str, headers: &HeaderMap, keep_caller: bool) {
-        let keep = bearer(headers).map(hash).filter(|_| keep_caller);
+    /// `keep_caller` (the account's new password hash) the session making the
+    /// request stays (an admin changing their own password) and is re-keyed to
+    /// that hash, so its next revalidation keeps it too. Other instances
+    /// follow at their sweep.
+    pub fn drop_account(&self, username: &str, headers: &HeaderMap, keep_caller: Option<&str>) {
+        let keep = bearer(headers).map(hash).filter(|_| keep_caller.is_some());
+        let renewed = keep_caller.map(fingerprint);
         if let Ok(mut state) = self.state.lock() {
             state.sessions.retain(|key, session| {
-                Some(*key) == keep
-                    || session
-                        .user
-                        .as_ref()
-                        .is_none_or(|user| user.username != username)
+                let Some(user) = session.user.as_mut().filter(|u| u.username == username) else {
+                    return true;
+                };
+                if Some(*key) != keep {
+                    return false;
+                }
+                if let Some(renewed) = renewed {
+                    user.fingerprint = renewed;
+                }
+                true
             });
         }
     }
@@ -861,8 +860,8 @@ impl SessionStore {
     }
 }
 
-/// A wrong or replayed authenticator code after a right password: a
-/// security alert, since only someone with the password gets this far.
+/// A wrong authenticator code after a right password: a security alert,
+/// since only someone with the password gets this far.
 async fn code_failed(identity: &AdminIdentity, client: Option<std::net::IpAddr>) {
     let username = &identity.username;
     crate::admin_audit::record_as_global(
@@ -1118,7 +1117,7 @@ async fn reauth(
     let now = unix_ms();
     let confirmed = state
         .store
-        .confirm_factors(
+        .confirm_factors_with_code(
             state.lookup.as_ref(),
             &username,
             Some(password.as_bytes()),
@@ -1127,7 +1126,7 @@ async fn reauth(
             crate::admin_audit::client_ip(client),
         )
         .await
-        .and_then(|()| state.store.mark_verified(&headers, now));
+        .and_then(|_| state.store.mark_verified(&headers, now));
     match confirmed {
         Ok(()) => Json(json!({"verified": true})).into_response(),
         Err(error) => error_response(error),
@@ -1355,13 +1354,16 @@ pub(crate) fn error_response(error: SessionError) -> Response {
         SessionError::StoreFull => StatusCode::SERVICE_UNAVAILABLE,
         SessionError::Unauthorized => StatusCode::UNAUTHORIZED,
         SessionError::Verifier => StatusCode::SERVICE_UNAVAILABLE,
-        SessionError::CodeRequired | SessionError::PasskeyRequired => StatusCode::UNAUTHORIZED,
+        SessionError::CodeRequired | SessionError::PasskeyRequired | SessionError::CodeReused => {
+            StatusCode::UNAUTHORIZED
+        }
     };
     let message = error.to_string();
     let code_required = error == SessionError::CodeRequired;
+    let code_reused = error == SessionError::CodeReused;
     (
         status,
-        Json(json!({"error": message, "code_required": code_required})),
+        Json(json!({"error": message, "code_required": code_required, "code_reused": code_reused})),
     )
         .into_response()
 }
@@ -1635,8 +1637,9 @@ mod tests {
             let (store, lookup) = (store.clone(), lookup.clone());
             async move {
                 store
-                    .confirm_factors(lookup.as_ref(), ADMIN, password, code, 59_000, None)
+                    .confirm_factors_with_code(lookup.as_ref(), ADMIN, password, code, 59_000, None)
                     .await
+                    .map(|_| ())
             }
         };
         assert_eq!(
@@ -1663,11 +1666,34 @@ mod tests {
             Err(SessionError::InvalidCredentials)
         );
         assert_eq!(confirm(Some(PASSWORD), Some("287082")).await, Ok(()));
-        // The same code cannot be used twice.
+        // The same code cannot be used twice; a replay is told apart and not
+        // counted (the five-guess budget would otherwise run out here).
+        for _ in 0..6 {
+            assert_eq!(
+                confirm(Some(PASSWORD), Some("287082")).await,
+                Err(SessionError::CodeReused)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replayed_code_is_told_apart_and_not_counted() {
+        let (store, lookup) = store(SessionLimits::default());
+        *lookup.totp.lock().unwrap() = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
+        let login = |code| {
+            store.login_with_code(lookup.as_ref(), ADMIN, PASSWORD, Some(code), 59_000, None)
+        };
+        assert!(login("287082").await.is_ok());
+        // More replays than the five-guess budget: none counts against it.
+        for _ in 0..6 {
+            assert_eq!(login("287082").await.unwrap_err(), SessionError::CodeReused);
+        }
         assert_eq!(
-            confirm(Some(PASSWORD), Some("287082")).await,
-            Err(SessionError::InvalidCredentials)
+            login("000000").await.unwrap_err(),
+            SessionError::InvalidCredentials
         );
+        let reply = error_response(SessionError::CodeReused);
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -1707,7 +1733,7 @@ mod tests {
         // A step-up confirmation draws on the same code budget.
         assert_eq!(
             store
-                .confirm_factors(
+                .confirm_factors_with_code(
                     lookup.as_ref(),
                     ADMIN,
                     Some(PASSWORD),
@@ -1737,17 +1763,29 @@ mod tests {
             bearer_headers(&token)
         };
         let (mine, other) = (login().await, login().await);
-        store.drop_account("someone-else", &mine, false);
+        store.drop_account("someone-else", &mine, None);
         assert_eq!(store.len(), 2);
-        // Own password change: the caller's session stays.
-        store.drop_account(ADMIN, &mine, true);
+        // Own password change: the caller's session stays, past the next
+        // revalidation against the new hash too.
+        let renewed = "$6$rounds=5000$new$hash".to_owned();
+        lookup
+            .users
+            .lock()
+            .unwrap()
+            .get_mut(ADMIN)
+            .unwrap()
+            .password_hash = renewed.clone();
+        store.drop_account(ADMIN, &mine, Some(&renewed));
         assert!(store.authorize(&mine, Role::Viewer, 1_000).is_ok());
         assert_eq!(
             store.authorize(&other, Role::Viewer, 1_000).unwrap_err(),
             SessionError::Unauthorized
         );
+        let later = 1_000 + REVALIDATE_INTERVAL.as_millis() as u64;
+        store.revalidate(lookup.as_ref(), later).await;
+        assert!(store.authorize(&mine, Role::Viewer, later).is_ok());
         // Own disable or delete: no session stays.
-        store.drop_account(ADMIN, &mine, false);
+        store.drop_account(ADMIN, &mine, None);
         assert!(store.is_empty());
     }
 
@@ -1902,7 +1940,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err(),
-            SessionError::InvalidCredentials
+            SessionError::CodeReused
         );
     }
 

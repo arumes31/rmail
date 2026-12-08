@@ -111,6 +111,7 @@
       const message = data && typeof data.error === "string" ? data.error : `HTTP ${response.status}`;
       const failure = new ApiError(response.status, message, response.status === 404 && !(data && data.error));
       failure.codeRequired = Boolean(data && data.code_required);
+      failure.codeReused = Boolean(data && data.code_reused);
       throw failure;
     }
     return data;
@@ -137,7 +138,8 @@
             resolve(true);
             return true;
           } catch (error) {
-            if (error.status === 401 && !error.codeRequired) toast("The code or password was not accepted.", "error");
+            if (error.codeReused) toast(CODE_REUSED, "error");
+            else if (error.status === 401 && !error.codeRequired) toast("The code or password was not accepted.", "error");
             else if (error.codeRequired) toast("Enter the code from your authenticator app.", "error");
             else handleError(error);
             return false;
@@ -6152,6 +6154,8 @@
         el("adm-login-code-box").hidden = false;
         el("adm-login-code").focus();
         error.textContent = t("Enter the 6-digit code from your authenticator app.");
+      } else if (failure.codeReused) {
+        error.textContent = t(CODE_REUSED);
       } else if (failure.notConfigured || failure.status === 503) {
         error.textContent = `${t("Admin sign-in is not available on this server.")} ${t(CREATE_ADMIN_HINT)}`;
       } else if (failure.status === 401 && !el("adm-login-code-box").hidden) {
@@ -6291,6 +6295,7 @@
         } catch (error) {
           if (error.status === 401 && error.message === "sign in first") handleError(error);
           else if (error.codeRequired) toast("Enter the code from your authenticator app.", "error");
+          else if (error.codeReused) toast(CODE_REUSED, "error");
           else if (error.status === 401) toast("The password or code was not accepted.", "error");
           else toast(error.message, "error");
           return false;
@@ -6300,6 +6305,7 @@
   }
 
   const CREATE_ADMIN_HINT = "If no admin exists yet, create one on the server with: rmail admin add <username>";
+  const CODE_REUSED = "This code was already used. Wait for the next code.";
 
   async function signOut() {
     try {
