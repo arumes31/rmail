@@ -106,7 +106,8 @@ export function flushUserSettings() {
   for (const key of SHARED_USER_SETTINGS) {
     const old = localSetting(key);
     if (old === null) continue;
-    if (userSetting(key) === null) userSetting(key, old);
+    // A failed write (quota) keeps the old copy for the next sign-in.
+    if (userSetting(key) === null && userSetting(key, old) !== old) continue;
     try {
       window.localStorage.removeItem(key);
     } catch (_) {

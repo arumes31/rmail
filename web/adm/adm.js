@@ -3876,7 +3876,8 @@
             toast("Two-factor sign-in is off.");
             return true;
           } catch (error) {
-            if (error.status === 401) toast("The code or password was not accepted.", "error");
+            if (error.codeReused) toast(CODE_REUSED, "error");
+            else if (error.status === 401) toast("The code or password was not accepted.", "error");
             else handleError(error);
             return false;
           }

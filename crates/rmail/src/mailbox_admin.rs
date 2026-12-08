@@ -836,8 +836,13 @@ async fn delete_mailbox(
     };
     // A live webmail session would recreate the Maildir on its next poll,
     // and the address's next owner would inherit it.
-    if let Some(users) = &state.users {
-        users.sign_out_everywhere(&address).await;
+    if let Some(users) = &state.users
+        && users.sign_out_everywhere(&address).await.is_none()
+    {
+        // The delete stands; other instances end theirs at their next re-check.
+        eprintln!(
+            "rmail: mailbox {address} deleted, but its sessions on other instances may last up to 60 s"
+        );
     }
     crate::last_seen::forget_pending(&address);
     crate::admin_audit::record(

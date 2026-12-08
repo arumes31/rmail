@@ -394,11 +394,12 @@ impl SessionStore {
                         // on the wire cannot be replayed.
                         match lookup.totp_accept(&username, step).await {
                             Ok(true) => self.failures.clear_shared(&totp_key),
-                            // A right but used code is no guess: no alert, no
-                            // attempt counted.
+                            // A right but used code is no guess: kept out of
+                            // the code budget, but the password attempt still
+                            // counts, and it is logged at a lower severity.
                             Ok(false) => {
                                 self.failures.release_shared(&totp_key, totp_recorded);
-                                release();
+                                code_reused(&identity, client).await;
                                 return Err(SessionError::CodeReused);
                             }
                             Err(()) => {
@@ -560,10 +561,12 @@ impl SessionStore {
                         self.failures.clear_shared(&totp_key);
                         true
                     }
-                    // A right but used code is no guess: not counted.
+                    // A right but used code is no guess: kept out of the code
+                    // budget; the password attempt still counts.
                     Ok(false) => {
                         self.failures.release_shared(&totp_key, recorded);
-                        return release(SessionError::CodeReused);
+                        code_reused(&identity, client).await;
+                        return Err(SessionError::CodeReused);
                     }
                     Err(()) => {
                         self.failures.release_shared(&totp_key, recorded);
@@ -870,6 +873,20 @@ async fn code_failed(identity: &AdminIdentity, client: Option<std::net::IpAddr>)
         "session.login.failed",
         username,
         json!({ "reason": "code" }),
+    )
+    .await;
+}
+
+/// A right but already used authenticator code after a right password:
+/// someone has the password and saw a code. An audit record, not an alert.
+async fn code_reused(identity: &AdminIdentity, client: Option<std::net::IpAddr>) {
+    let username = &identity.username;
+    crate::admin_audit::record_as_global(
+        &format!("{}:{username}", identity.role.as_str()),
+        client,
+        "session.login.code_reused",
+        username,
+        json!({ "reason": "code_reused" }),
     )
     .await;
 }
@@ -1666,31 +1683,43 @@ mod tests {
             Err(SessionError::InvalidCredentials)
         );
         assert_eq!(confirm(Some(PASSWORD), Some("287082")).await, Ok(()));
-        // The same code cannot be used twice; a replay is told apart and not
-        // counted (the five-guess budget would otherwise run out here).
-        for _ in 0..6 {
-            assert_eq!(
-                confirm(Some(PASSWORD), Some("287082")).await,
-                Err(SessionError::CodeReused)
-            );
-        }
+        // The same code cannot be used twice; a replay is told apart.
+        assert_eq!(
+            confirm(Some(PASSWORD), Some("287082")).await,
+            Err(SessionError::CodeReused)
+        );
     }
 
     #[tokio::test]
-    async fn a_replayed_code_is_told_apart_and_not_counted() {
+    async fn a_replayed_code_is_told_apart_and_kept_out_of_the_code_budget() {
         let (store, lookup) = store(SessionLimits::default());
         *lookup.totp.lock().unwrap() = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
-        let login = |code| {
-            store.login_with_code(lookup.as_ref(), ADMIN, PASSWORD, Some(code), 59_000, None)
+        let login = |code, client: u8| {
+            let client = Some(std::net::IpAddr::from([10, client, 0, 1]));
+            store.login_with_code(lookup.as_ref(), ADMIN, PASSWORD, Some(code), 59_000, client)
         };
-        assert!(login("287082").await.is_ok());
-        // More replays than the five-guess budget: none counts against it.
-        for _ in 0..6 {
-            assert_eq!(login("287082").await.unwrap_err(), SessionError::CodeReused);
+        assert!(login("287082", 1).await.is_ok());
+        // As many replays as the five-guess code budget: none counts against it.
+        for client in 2..=6 {
+            assert_eq!(
+                login("287082", client).await.unwrap_err(),
+                SessionError::CodeReused
+            );
         }
         assert_eq!(
-            login("000000").await.unwrap_err(),
+            login("000000", 7).await.unwrap_err(),
             SessionError::InvalidCredentials
+        );
+        // Each replay still counts as a password attempt of its client.
+        for _ in 0..5 {
+            assert_eq!(
+                login("287082", 8).await.unwrap_err(),
+                SessionError::CodeReused
+            );
+        }
+        assert_eq!(
+            login("287082", 8).await.unwrap_err(),
+            SessionError::Throttled
         );
         let reply = error_response(SessionError::CodeReused);
         assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
