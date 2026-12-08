@@ -1,0 +1,10 @@
+# Test fixtures only (throwaway keys, dummy tokens); reviewed 2026-12-08.
+72478628be716689d172fe15038ea5e7e0738beb:crates/rmail/src/dkim.rs:private-key:1024
+eec7a1199f1d49d4a44d3c2e4e78b07a8bb0e37a:crates/rmail/src/rmail_http.rs:generic-api-key:1139
+00b2a03c067660d3a65af77f84377e79de3a7ad3:crates/rmail/src/device_setup.rs:generic-api-key:804
+bbeecfb8448b926ce7c90e9bbe2813c8923d2a06:crates/rmail-tls/tests/load.rs:private-key:249
+bbeecfb8448b926ce7c90e9bbe2813c8923d2a06:crates/rmail-config/tests/config.rs:generic-api-key:462
+bbeecfb8448b926ce7c90e9bbe2813c8923d2a06:crates/rmail/tests/antispam_tls.rs:private-key:215
+bbeecfb8448b926ce7c90e9bbe2813c8923d2a06:crates/rmail/tests/dav.rs:generic-api-key:100
+94fe7497f79cf5aa860f9d6cc64336a2e85497b4:crates/mailtron-config/tests/config.rs:generic-api-key:439
+94fe7497f79cf5aa860f9d6cc64336a2e85497b4:crates/mailtron/tests/legacy_http.rs:generic-api-key:23
