@@ -36,7 +36,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.11"
 # ACME (Let's Encrypt) client; ring + rcgen only, no aws-lc, no bundled HTTP client.
-instant-acme = { version = "=0.8.5", default-features = false, features = ["ring", "rcgen"] }
+instant-acme = { version = "=0.8.6", default-features = false, features = ["ring", "rcgen"] }
 # HTTPS client shared by ACME and the DNS-01 provider APIs.
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 hyper-rustls = { version = "=0.27.10", default-features = false, features = ["ring", "http1", "tls12"] }
