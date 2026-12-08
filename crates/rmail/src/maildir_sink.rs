@@ -85,6 +85,8 @@ pub struct MaildirSink {
     quotas: Vec<(String, u64)>,
     domain_quotas: Vec<(String, u64)>,
     domain_usage: Option<Arc<dyn DomainUsageView + Send + Sync>>,
+    /// Read the installed operator quotas per delivery instead of `quotas`.
+    live_quotas: bool,
     aliases: Option<AliasResolver>,
     alias_forwarder: Option<Arc<dyn AliasForwarder + Send + Sync>>,
     sieve: Option<Arc<SieveScripts>>,
@@ -285,8 +287,18 @@ type QuotaConfigs = HashMap<PathBuf, Arc<crate::quota_report::QuotaConfig>>;
 /// APPEND/COPY, webmail and submission Sent/Drafts copies).
 static STORE_QUOTAS: LazyLock<Mutex<QuotaConfigs>> = LazyLock::new(Mutex::default);
 
-/// Apply `config` (the one local delivery loads) to user writes below `mail_root`.
+/// Make `config` the live quotas of local delivery and user writes below
+/// `mail_root`. Entries are normalised once here ([`quota_address`],
+/// [`quota_domain`]), so lookups only normalise what they look for.
 pub fn install_store_quota(mail_root: &Path, config: Arc<crate::quota_report::QuotaConfig>) {
+    let mut config = Arc::unwrap_or_clone(config);
+    for (address, _) in &mut config.users {
+        *address = quota_address(address);
+    }
+    for (domain, _) in &mut config.domains {
+        *domain = quota_domain(domain);
+    }
+    let config = Arc::new(config);
     STORE_QUOTAS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -317,12 +329,27 @@ pub(crate) fn quota_address(address: &str) -> String {
     }
 }
 
-/// The limit of `address` among per-user quota entries.
+/// The form every domain quota is stored and looked up in: trimmed,
+/// lowercase, without a trailing dot.
+pub(crate) fn quota_domain(domain: &str) -> String {
+    domain.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The limit of `domain` among normalised domain quota entries.
+fn domain_quota_of(domains: &[(String, u64)], domain: &str) -> Option<u64> {
+    let domain = quota_domain(domain);
+    domains
+        .iter()
+        .find(|(known, _)| *known == domain)
+        .map(|(_, limit)| *limit)
+}
+
+/// The limit of `address` among normalised per-user quota entries.
 fn user_quota(users: &[(String, u64)], address: &str) -> Option<u64> {
     let address = quota_address(address);
     users
         .iter()
-        .find(|(known, _)| quota_address(known) == address)
+        .find(|(known, _)| *known == address)
         .map(|(_, limit)| *limit)
 }
 
@@ -369,11 +396,8 @@ fn check_store_quota_with(
     };
     let domain = store_domain(address).ok_or(crate::imap::MailboxError::Unavailable)?;
     let user_limit = user_quota(&config.users, address).map(graced);
-    let domain_limit = config
-        .domains
-        .iter()
-        .find(|(known, _)| known.trim_end_matches('.').eq_ignore_ascii_case(&domain))
-        .map(|(_, limit)| (domain.as_str(), graced(*limit)));
+    let domain_limit =
+        domain_quota_of(&config.domains, &domain).map(|limit| (domain.as_str(), graced(limit)));
     if user_limit.is_none() && domain_limit.is_none() {
         return Ok(());
     }
@@ -424,11 +448,7 @@ pub fn store_quota_usage(
             };
         roots.push(("User quota".to_owned(), used, limit));
     }
-    if let Some((_, limit)) = config
-        .domains
-        .iter()
-        .find(|(known, _)| known.trim_end_matches('.').eq_ignore_ascii_case(&domain))
-    {
+    if let Some(limit) = domain_quota_of(&config.domains, &domain) {
         let view = MaildirDomainUsage {
             mail_root: mail_root.to_path_buf(),
             limits: usage_limits,
@@ -436,7 +456,7 @@ pub fn store_quota_usage(
         let used = view
             .used_bytes(&domain)
             .map_err(|_| crate::imap::MailboxError::Unavailable)?;
-        roots.push(("Domain quota".to_owned(), used, *limit));
+        roots.push(("Domain quota".to_owned(), used, limit));
     }
     Ok(roots)
 }
@@ -474,6 +494,7 @@ impl MaildirSink {
             quotas: Vec::new(),
             domain_quotas: Vec::new(),
             domain_usage: None,
+            live_quotas: false,
             aliases: None,
             alias_forwarder: None,
             sieve: None,
@@ -666,15 +687,34 @@ impl MaildirSink {
         Ok(self)
     }
 
+    /// Enforce the quotas installed for the mail root
+    /// ([`install_store_quota`]) as they are at each delivery, so an admin
+    /// edit reaches long-lived LMTP connections too.
+    pub fn with_live_quotas(mut self) -> Self {
+        self.live_quotas = true;
+        if self.domain_usage.is_none() {
+            self.domain_usage = Some(Arc::new(MaildirDomainUsage {
+                mail_root: self.mail_root.clone(),
+                limits: self.usage_limits,
+            }));
+        }
+        self
+    }
+
     fn quota(&self, address: &str) -> Option<u64> {
+        if self.live_quotas {
+            return store_quotas(&self.mail_root)
+                .and_then(|config| user_quota(&config.users, address));
+        }
         user_quota(&self.quotas, address)
     }
 
     fn domain_quota(&self, domain: &str) -> Option<u64> {
-        self.domain_quotas
-            .iter()
-            .find(|(known, _)| known.eq_ignore_ascii_case(domain))
-            .map(|(_, limit)| *limit)
+        if self.live_quotas {
+            return store_quotas(&self.mail_root)
+                .and_then(|config| domain_quota_of(&config.domains, domain));
+        }
+        domain_quota_of(&self.domain_quotas, domain)
     }
 
     fn resolve(&self, address: &str) -> Result<(String, PathBuf), ResolveError> {
@@ -735,8 +775,11 @@ fn merged(outcome: DeliveryResult, result: DeliveryResult) -> DeliveryResult {
 /// exempt: spam must not land in INBOX because the user has many folders.
 fn fileinto_folder(maildir_root: &Path, mailbox: &str) -> Option<PathBuf> {
     // Any case of Junk is the server's Junk (as special-use and retention
-    // match it), so `fileinto "junk"` neither escapes nor bypasses the cap.
-    let mailbox = if mailbox.trim().eq_ignore_ascii_case("Junk") {
+    // match it), so `fileinto "junk"` neither escapes nor bypasses the cap;
+    // a folder the user already has in that exact case is kept.
+    let mailbox = if mailbox.trim().eq_ignore_ascii_case("Junk")
+        && !folder_path(maildir_root, mailbox).is_some_and(|folder| folder.is_dir())
+    {
         "Junk"
     } else {
         mailbox
@@ -1173,13 +1216,16 @@ impl MaildirSink {
         {
             return;
         }
-        let mine: Vec<String> = std::iter::once(address.to_ascii_lowercase())
-            .chain(reply.addresses.iter().map(|a| a.to_ascii_lowercase()))
+        let mine: Vec<String> = std::iter::once(address)
+            .chain(reply.addresses.iter().map(String::as_str))
+            .map(quota_address)
             .collect();
         // Whole addresses (RFC 5230 §4.5): bob@ must not match jimbob@.
-        let visible: Vec<String> = ["to", "cc", "resent-to"]
+        // Every such field: a message may repeat To/Cc or carry Resent-* blocks.
+        let visible: Vec<String> = fields
             .iter()
-            .flat_map(|name| crate::activesync::addresses(&header(name)))
+            .filter(|(name, _)| matches!(name.as_str(), "to" | "cc" | "resent-to" | "resent-cc"))
+            .flat_map(|(_, value)| crate::activesync::addresses(value))
             .collect();
         if !mine.iter().any(|own| visible.contains(own)) {
             return;
@@ -2635,6 +2681,26 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
             1,
             "no reply to lists or Bcc copies"
         );
+        // A group that lists alice is addressed to her.
+        sink.set_sender(Some("erin@example.org"));
+        let group = b"From: erin@example.org\r\nTo: team: alice@example.test, bob@x.example;\r\nSubject: G\r\n\r\nx\r\n";
+        assert_eq!(
+            sink.deliver("alice@example.test", group),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(
+            spool.list(10).unwrap().jobs.len(),
+            2,
+            "reply to a group member"
+        );
+        // A later Resent-Cc block names alice too.
+        sink.set_sender(Some("frank@example.org"));
+        let resent = b"From: frank@example.org\r\nTo: x@x.example\r\nTo: y@x.example\r\nResent-Cc: alice@example.test\r\nSubject: R\r\n\r\nx\r\n";
+        assert_eq!(
+            sink.deliver("alice@example.test", resent),
+            DeliveryResult::Delivered
+        );
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 3, "reply to Resent-Cc");
 
         // Our own Authentication-Results says the sender is forged.
         sink.set_sender(Some("forged@example.org"));
@@ -2643,7 +2709,7 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
             sink.deliver("alice@example.test", forged),
             DeliveryResult::Delivered
         );
-        assert_eq!(spool.list(10).unwrap().jobs.len(), 1, "no reply to forged");
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 3, "no reply to forged");
 
         // Markers past :days are pruned; 100 replies today stop further ones.
         let markers = mail_root
@@ -2671,7 +2737,7 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
             sink.deliver("alice@example.test", dave),
             DeliveryResult::Delivered
         );
-        assert_eq!(spool.list(10).unwrap().jobs.len(), 1, "daily cap reached");
+        assert_eq!(spool.list(10).unwrap().jobs.len(), 3, "daily cap reached");
         assert!(!old.exists());
     }
 
@@ -2927,6 +2993,9 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
         // A script's `fileinto "junk"` at the cap is that same Junk.
         assert_eq!(fileinto_folder(&inbox, "junk"), Some(inbox.join(".Junk")));
         assert_eq!(fileinto_folder(&inbox, "New"), None);
+        // A user's own `junk` folder in that exact case stays the target.
+        std::fs::create_dir_all(inbox.join(".junk").join("cur")).unwrap();
+        assert_eq!(fileinto_folder(&inbox, "junk"), Some(inbox.join(".junk")));
     }
 
     #[test]

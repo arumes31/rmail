@@ -80,7 +80,7 @@ pub struct LocalDelivery {
 impl LocalDelivery {
     /// Load and validate every store once; an invalid store fails startup.
     /// Quotas are the ones installed for `mail_root`
-    /// ([`crate::maildir_sink::install_store_quota`]), read per session.
+    /// ([`crate::maildir_sink::install_store_quota`]), read per delivery.
     pub fn open(
         mail_root: PathBuf,
         alias_store: Option<PathBuf>,
@@ -155,13 +155,9 @@ impl LocalDelivery {
     pub fn sink(&self) -> Result<MaildirSink, &'static str> {
         let sink = MaildirSink::new(&self.mail_root, MaildirLimits::default())
             .map_err(|_| "LMTP Maildir root is unavailable")?;
-        // The live operator quotas: an admin edit applies to the next session.
-        let sink = match crate::maildir_sink::store_quotas(&self.mail_root) {
-            Some(config) => sink
-                .with_quota_config(&config)
-                .map_err(|_| "LMTP quota configuration is invalid")?,
-            None => sink,
-        };
+        // The live operator quotas, read per delivery: admin edits also
+        // reach connections that stay open.
+        let sink = sink.with_live_quotas();
         let sink = match &self.aliases {
             Some(resolver) => sink.with_alias_resolver((**resolver).clone()),
             None => sink,

@@ -655,6 +655,18 @@ mod tests {
             crate::activesync::addresses("a@b.example (Doe, Jane), \"x\\\", y\" <C@D.example>;"),
             vec!["a@b.example", "c@d.example"]
         );
+        // Group members count; a trailing root dot is the same domain.
+        assert_eq!(
+            crate::activesync::addresses(
+                "team: Alice@Example.test., bob@x.example;, \"a:b\" <c@d.example>, \"Support: EU\": e@f.example;"
+            ),
+            vec![
+                "alice@example.test",
+                "bob@x.example",
+                "c@d.example",
+                "e@f.example"
+            ]
+        );
     }
 
     #[test]

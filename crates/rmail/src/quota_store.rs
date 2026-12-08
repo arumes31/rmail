@@ -130,7 +130,7 @@ impl QuotaStore {
         let mut seen_users: Vec<String> = Vec::new();
         for (address, limit) in &config.users {
             validate_address(address)?;
-            let key = address.to_ascii_lowercase();
+            let key = crate::maildir_sink::quota_address(address);
             if seen_users.contains(&key) {
                 return Err(QuotaStoreError::Duplicate);
             }
@@ -143,7 +143,7 @@ impl QuotaStore {
         let mut seen_domains: Vec<String> = Vec::new();
         for (domain, limit) in &config.domains {
             validate_domain(domain)?;
-            let key = domain.to_ascii_lowercase();
+            let key = crate::maildir_sink::quota_domain(domain);
             if seen_domains.contains(&key) {
                 return Err(QuotaStoreError::Duplicate);
             }

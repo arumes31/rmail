@@ -279,6 +279,8 @@ pub fn refresh_state(store: &QuotaStore, mail_root: &Path) -> Result<QuotaReport
         Err(QuotaStoreError::Missing) => QuotaConfig::default(),
         Err(error) => return Err(error),
     };
+    // CLI edits (`rmail quota set-user`) go live with the next refresh.
+    crate::maildir_sink::install_store_quota(mail_root, std::sync::Arc::new(config.clone()));
     let report = report(mail_root, &config, ReportLimits::default())
         .map_err(|_| QuotaStoreError::InvalidRoot)?;
     store.save_state(&report)?;

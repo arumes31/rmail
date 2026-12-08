@@ -184,9 +184,15 @@ impl MaildirMailbox {
         }
         // A flag change renames the file; then look it up by UID again.
         let path = self
-            .current_path(mailbox, message.uid)?
+            .current_path(mailbox, message.uid, false)?
             .ok_or(MailboxError::Unavailable)?;
         read(&path).map_err(|_| MailboxError::Unavailable)
+    }
+
+    /// Drop the UID->path map: anything that hands out new UIDs (snapshot,
+    /// append, copy) may postdate it, and its misses count as gone.
+    fn forget_paths(&self) {
+        *self.paths.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// The path of `uid` now, for a message whose snapshot path is gone. The
@@ -194,8 +200,14 @@ impl MaildirMailbox {
     /// over many files renamed by another writer lists the folder once, not
     /// once per message. A UID the map lacks lists the folder once more (a
     /// file renamed during the first listing is missing from it); after that
-    /// the map's misses count as gone.
-    fn current_path(&self, mailbox: &str, uid: u32) -> Result<Option<PathBuf>, MailboxError> {
+    /// the map's misses count as gone, unless `relist_misses` (a UID from
+    /// outside any snapshot, which may postdate the map) lists on every miss.
+    fn current_path(
+        &self,
+        mailbox: &str,
+        uid: u32,
+        relist_misses: bool,
+    ) -> Result<Option<PathBuf>, MailboxError> {
         let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
         let mut missed = false;
         if let Some((listed, map, relisted)) = paths.as_ref()
@@ -203,7 +215,7 @@ impl MaildirMailbox {
         {
             match map.get(&uid) {
                 Some(path) if path.is_file() => return Ok(Some(path.clone())),
-                None if *relisted => return Ok(None),
+                None if *relisted && !relist_misses => return Ok(None),
                 None => missed = true,
                 // Renamed again since: list once more.
                 Some(_) => {}
@@ -221,6 +233,25 @@ impl MaildirMailbox {
         let found = map.get(&uid).cloned();
         *paths = Some((mailbox.to_owned(), map, missed));
         Ok(found)
+    }
+
+    /// Apply `update` to `uid` found through the cached UID map
+    /// ([`Self::current_path`]).
+    fn flags_by_uid(
+        &self,
+        maildir: &Maildir,
+        mailbox: &str,
+        uid: u32,
+        update: &FlagUpdate,
+        relist_misses: bool,
+    ) -> Result<Option<Vec<String>>, MailboxError> {
+        let Some(entry) = self
+            .current_path(mailbox, uid, relist_misses)?
+            .and_then(|path| maildir.entry_at(&path, self.maildir_limits()))
+        else {
+            return Ok(None);
+        };
+        self.apply_flags(maildir, &entry, update).map(Some)
     }
 
     fn apply_flags(
@@ -415,7 +446,7 @@ impl Mailbox for MaildirMailbox {
 
     fn snapshot(&self, mailbox: &str) -> Result<Option<MailboxSnapshot>, MailboxError> {
         // Messages of this snapshot may postdate the fallback map.
-        *self.paths.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.forget_paths();
         let Some(folder) = self.listing(mailbox)? else {
             return Ok(None);
         };
@@ -550,13 +581,8 @@ impl Mailbox for MaildirMailbox {
             return Ok(None);
         };
         let maildir = Maildir::open(directory).map_err(|_| MailboxError::Unavailable)?;
-        let Some(entry) = self
-            .current_path(mailbox, uid)?
-            .and_then(|path| maildir.entry_at(&path, self.maildir_limits()))
-        else {
-            return Ok(None);
-        };
-        self.apply_flags(&maildir, &entry, update).map(Some)
+        // The UID may postdate the map (another writer delivered it): list on a miss.
+        self.flags_by_uid(&maildir, mailbox, uid, update, true)
     }
 
     /// Use the snapshot's path instead of listing the folder per message;
@@ -577,13 +603,14 @@ impl Mailbox for MaildirMailbox {
         {
             return Ok(Some(flags));
         }
-        self.store_flags(mailbox, message.uid, update)
+        // A snapshot UID the map lacks is gone: no listing per expunged message.
+        self.flags_by_uid(&maildir, mailbox, message.uid, update, false)
     }
 
     /// One listing without building and sorting a message per file.
     fn message_by_uid(&self, mailbox: &str, uid: u32) -> Result<Option<Message>, MailboxError> {
         // Like a snapshot, this may hand out a UID the fallback map predates.
-        *self.paths.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.forget_paths();
         let Some((maildir, entry)) = self.find_entry(mailbox, uid)? else {
             return Ok(None);
         };
@@ -888,6 +915,7 @@ impl Mailbox for MaildirMailbox {
                 return Err(error);
             }
         };
+        self.forget_paths();
         self.last_append = Some((mailbox.to_owned(), uid, stored.path));
         Ok(uid)
     }
@@ -964,6 +992,7 @@ impl MaildirMailbox {
         remove: bool,
         mapped: bool,
     ) -> Result<(Vec<u32>, Option<CopyMap>), MailboxError> {
+        self.forget_paths();
         let target = self.mailbox_directory(to)?.ok_or(MailboxError::NotFound)?;
         let target = Maildir::open(target).map_err(|_| MailboxError::NotFound)?;
         let source = self.listing(from)?.ok_or(MailboxError::NotFound)?;
@@ -1388,39 +1417,47 @@ mod tests {
     }
 
     #[test]
-    fn store_flags_by_uid_follows_its_own_renames() {
+    fn store_flags_finds_uids_appended_after_a_relisted_miss() {
         let (_root, mut mailbox, maildir) = mailbox();
-        for body in [b"one".as_slice(), b"two"] {
-            maildir.deliver(body, MaildirLimits::default()).unwrap();
-        }
-        let uids: Vec<u32> = mailbox
-            .snapshot("INBOX")
-            .unwrap()
-            .unwrap()
-            .messages
-            .iter()
-            .map(|m| m.uid)
-            .collect();
+        maildir.deliver(b"one", MaildirLimits::default()).unwrap();
         let add = |flag: &str| FlagUpdate {
             mode: StoreMode::Add,
             flags: vec![flag.into()],
         };
-        // The second store finds the file the first one renamed; the cached
-        // map still serves the other UID.
-        mailbox
-            .store_flags("INBOX", uids[0], &add("\\Seen"))
-            .unwrap()
-            .unwrap();
+        // Two misses leave a relisted map whose misses count as gone.
+        for _ in 0..2 {
+            assert!(
+                mailbox
+                    .store_flags("INBOX", 999, &add("\\Seen"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // APPEND hands out a UID the map predates (the rollback after a failed
+        // annotation stores \Deleted on it).
+        let uid = mailbox.append("INBOX", b"two", &[]).unwrap();
         let flags = mailbox
-            .store_flags("INBOX", uids[0], &add("\\Flagged"))
-            .unwrap()
+            .store_flags("INBOX", uid, &add("\\Deleted"))
             .unwrap();
-        assert_eq!(flags, vec!["\\Flagged".to_owned(), "\\Seen".to_owned()]);
+        assert_eq!(flags, Some(vec!["\\Deleted".to_owned()]));
+        // A miss on a gone UID, then mail from another writer (LMTP): the
+        // next UID is still found, though the map was relisted.
+        assert!(
+            mailbox
+                .store_flags("INBOX", 999, &add("\\Seen"))
+                .unwrap()
+                .is_none()
+        );
+        maildir.deliver(b"three", MaildirLimits::default()).unwrap();
         let flags = mailbox
-            .store_flags("INBOX", uids[1], &add("\\Seen"))
-            .unwrap()
+            .store_flags("INBOX", uid + 1, &add("\\Seen"))
             .unwrap();
-        assert_eq!(flags, vec!["\\Seen".to_owned()]);
+        assert_eq!(flags, Some(vec!["\\Seen".to_owned()]));
+        let flags = mailbox.store_flags("INBOX", uid, &add("\\Seen")).unwrap();
+        assert_eq!(
+            flags,
+            Some(vec!["\\Deleted".to_owned(), "\\Seen".to_owned()])
+        );
     }
 
     #[test]
