@@ -315,21 +315,6 @@ impl UserMailbox {
         self.active.as_mut().ok_or(MailboxError::NotFound)
     }
 
-    /// [`Mailbox::copy`] that also hands out the `(source UID, target UID)`
-    /// pairs (empty when the backend could not tell them).
-    pub fn copy_mapped(
-        &mut self,
-        from: &str,
-        uids: &[u32],
-        to: &str,
-        remove: bool,
-    ) -> Result<(Vec<u32>, CopyPairs), MailboxError> {
-        self.copy_pairs = Some(Vec::new());
-        let copied = self.copy(from, uids, to, remove);
-        let pairs = self.copy_pairs.take().unwrap_or_default();
-        Ok((copied?, pairs))
-    }
-
     /// COPY out of a shared mailbox: read each message there, append it here.
     fn copy_from_shared(
         &mut self,
@@ -796,6 +781,19 @@ impl Mailbox for UserMailbox {
             .as_mut()
             .ok_or(MailboxError::Unavailable)?
             .set_subscribed(name, subscribed)
+    }
+
+    fn copy_mapped(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> Result<(Vec<u32>, CopyPairs), MailboxError> {
+        self.copy_pairs = Some(Vec::new());
+        let copied = self.copy(from, uids, to, remove);
+        let pairs = self.copy_pairs.take().unwrap_or_default();
+        Ok((copied?, pairs))
     }
 
     fn copy(

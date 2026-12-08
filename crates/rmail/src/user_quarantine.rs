@@ -1081,7 +1081,7 @@ async fn act(
             {
                 return Err(QuarantineError::Forbidden);
             }
-            store.release(&id, Some(&address))
+            store.release_own(&id, &address)
         } else {
             store.delete(&id, Some(&address))
         }
@@ -1336,7 +1336,7 @@ async fn link_release(
     }
     let store = state.store.clone();
     let (id, recipient) = (claim.id.clone(), claim.recipient.clone());
-    match tokio::task::spawn_blocking(move || store.release(&id, Some(&recipient))).await {
+    match tokio::task::spawn_blocking(move || store.release_own(&id, &recipient)).await {
         Ok(Ok(())) => link_page_response(
             StatusCode::OK,
             "Released",

@@ -235,13 +235,13 @@ fn normal_flow_capability_login_list_status_select_logout() {
     );
     assert_eq!(session.state(), SessionState::Selected);
 
-    // A failed re-select leaves the current selection in place.
+    // A failed re-select closes the current selection (RFC 3501 6.3.1).
     let response = reply(&mut session, "a11 EXAMINE Missing\r\n");
     assert!(
         response.contains("a11 NO [NONEXISTENT] Mailbox does not exist\r\n"),
         "{response}"
     );
-    assert_eq!(session.state(), SessionState::Selected);
+    assert_eq!(session.state(), SessionState::Authenticated);
 
     let response = reply(&mut session, "a12 LOGOUT\r\n");
     assert!(response.contains("* BYE Logging out\r\n"), "{response}");
@@ -1343,7 +1343,11 @@ fn copy_and_move_between_mailboxes() {
     select_inbox(&mut session);
 
     let response = reply(&mut session, "c1 COPY 1:2 Archive\r\n");
-    assert!(response.contains("c1 OK COPY completed"), "{response}");
+    // UIDPLUS (RFC 4315): Archive (UIDVALIDITY 2) got UIDs 2 and 3.
+    assert!(
+        response.contains("c1 OK [COPYUID 2 1:2 2:3] COPY completed"),
+        "{response}"
+    );
     let response = reply(&mut session, "c2 STATUS Archive (MESSAGES)\r\n");
     assert!(response.contains("(MESSAGES 3)"), "{response}");
 

@@ -418,6 +418,18 @@ pub trait Mailbox {
     ) -> Result<Vec<u32>, MailboxError> {
         Err(MailboxError::Unavailable)
     }
+    /// [`Self::copy`] that also returns the `(source UID, target UID)` pairs
+    /// for COPYUID (RFC 4315); empty when the backend cannot tell them.
+    #[allow(clippy::type_complexity)]
+    fn copy_mapped(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> Result<(Vec<u32>, Vec<(u32, u32)>), MailboxError> {
+        Ok((self.copy(from, uids, to, remove)?, Vec::new()))
+    }
     /// Store `message` in the existing `mailbox` with `flags` (APPEND) and
     /// return its UID; `NotFound` means the mailbox does not exist.
     fn append(
@@ -858,6 +870,16 @@ impl Mailbox for InMemoryMailbox {
         to: &str,
         remove: bool,
     ) -> Result<Vec<u32>, MailboxError> {
+        Ok(self.copy_mapped(from, uids, to, remove)?.0)
+    }
+
+    fn copy_mapped(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> Result<(Vec<u32>, Vec<(u32, u32)>), MailboxError> {
         let from = self.stored_name(from).ok_or(MailboxError::NotFound)?;
         let to = self.stored_name(to).ok_or(MailboxError::NotFound)?;
         let picked: Vec<Message> = self.mailboxes[&from]
@@ -887,7 +909,7 @@ impl Mailbox for InMemoryMailbox {
         if remove {
             self.expunge(&from, &handled)?;
         }
-        Ok(handled)
+        Ok((handled, pairs))
     }
 
     fn delimiter(&self) -> char {
@@ -3848,10 +3870,12 @@ fn header_value<'a>(header: &'a [u8], field: &str) -> Option<&'a [u8]> {
     None
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct SelectedMailbox {
     name: String,
     read_only: bool,
+    /// The UIDVALIDITY announced at SELECT/EXAMINE.
+    uid_validity: u32,
     /// UIDs and flags the client last saw, in message-number order.
     known: Vec<(u32, Vec<String>)>,
     /// [`Mailbox::change_token`] when `known` was last brought up to date.
@@ -3859,6 +3883,12 @@ struct SelectedMailbox {
     /// Selected with `(ANNOTATE)`: other sessions' annotation changes are
     /// reported (RFC 5257 4.4).
     annotate: bool,
+}
+
+/// What a command needs of [`SelectedMailbox`] while it borrows the session.
+struct SelectedRef {
+    name: String,
+    read_only: bool,
 }
 
 struct PendingAuthentication {
@@ -3879,6 +3909,8 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     pending_auth: Option<PendingAuthentication>,
     auth_failures: u32,
     user: Option<String>,
+    /// `user@domain` as the passdb verified it: the learning-cap key.
+    account: Option<String>,
     secure: bool,
     require_tls: bool,
     starttls_available: bool,
@@ -3941,7 +3973,7 @@ struct NotifyState {
 struct SnapshotCache {
     mailbox: String,
     token: Vec<std::time::SystemTime>,
-    snapshot: MailboxSnapshot,
+    snapshot: std::sync::Arc<MailboxSnapshot>,
 }
 
 /// One login waiting for an asynchronous passdb decision.
@@ -3996,6 +4028,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             pending_auth: None,
             auth_failures: 0,
             user: None,
+            account: None,
             secure: false,
             require_tls: false,
             starttls_available: false,
@@ -4159,6 +4192,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     )];
                 }
                 self.record_login(crate::dovecot_stats::AuthOutcome::Success);
+                self.account = Some(account_name(&user));
                 self.user = Some(user.username);
                 self.state = SessionState::Authenticated;
                 vec![tagged_ok(
@@ -4959,6 +4993,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     return vec![tagged_no(tag, "[UNAVAILABLE] Mailbox is unavailable")];
                 }
                 self.record_login(crate::dovecot_stats::AuthOutcome::Success);
+                self.account = Some(account_name(&user));
                 self.user = Some(user.username);
                 self.state = SessionState::Authenticated;
                 vec![tagged_ok(tag, &format!("{completion} completed"))]
@@ -5058,13 +5093,15 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     }
 
     fn snapshot_for(
-        &self,
-        selected: &SelectedMailbox,
+        &mut self,
+        name: &str,
         tag: &str,
-    ) -> Result<MailboxSnapshot, Vec<Vec<u8>>> {
-        match self.listing(&selected.name, self.mailbox.change_token(&selected.name)) {
+    ) -> Result<std::sync::Arc<MailboxSnapshot>, Vec<Vec<u8>>> {
+        match self.listing(name, self.mailbox.change_token(name)) {
             Ok(Some(snapshot)) => {
-                if snapshot.messages.len() > self.limits.max_messages {
+                if let Some(bye) = self.uid_validity_changed(snapshot.uid_validity) {
+                    Err(bye)
+                } else if snapshot.messages.len() > self.limits.max_messages {
                     Err(vec![tagged_no(
                         tag,
                         "[LIMIT] Mailbox has too many messages",
@@ -5078,6 +5115,31 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
     }
 
+    /// The selected mailbox was deleted and recreated under the session:
+    /// its UIDs no longer name the messages the client knows, so the
+    /// session ends (as Dovecot does) instead of acting on other messages.
+    fn uid_validity_changed(&mut self, uid_validity: u32) -> Option<Vec<Vec<u8>>> {
+        if self
+            .selected
+            .as_ref()
+            .is_none_or(|selected| selected.uid_validity == uid_validity)
+        {
+            return None;
+        }
+        self.selected = None;
+        self.state = SessionState::Logout;
+        Some(vec![untagged("BYE Mailbox recreated")])
+    }
+
+    /// Name and read-only state of the selected mailbox, without copying
+    /// what the client knows of its messages.
+    fn selected_ref(&self) -> Option<SelectedRef> {
+        self.selected.as_ref().map(|selected| SelectedRef {
+            name: selected.name.clone(),
+            read_only: selected.read_only,
+        })
+    }
+
     /// The folder's snapshot, reused while `token` (taken by the caller
     /// before listing) matches the cached one. A `None` token, as right
     /// after a change or for backends without one, always lists afresh.
@@ -5085,7 +5147,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         &self,
         mailbox: &str,
         token: Option<Vec<std::time::SystemTime>>,
-    ) -> Result<Option<MailboxSnapshot>, MailboxError> {
+    ) -> Result<Option<std::sync::Arc<MailboxSnapshot>>, MailboxError> {
         if let Some(token) = &token
             && let Ok(cache) = self.snapshot_cache.lock()
             && let Some(cached) = cache.as_ref()
@@ -5094,7 +5156,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         {
             return Ok(Some(cached.snapshot.clone()));
         }
-        let listed = self.mailbox.snapshot(mailbox);
+        let listed = self
+            .mailbox
+            .snapshot(mailbox)
+            .map(|snapshot| snapshot.map(std::sync::Arc::new));
         if let (Some(token), Ok(Some(snapshot)), Ok(mut cache)) =
             (token, &listed, self.snapshot_cache.lock())
         {
@@ -5833,6 +5898,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let Ok(Some(snapshot)) = self.listing(&selected.name, token.clone()) else {
             return Vec::new();
         };
+        if let Some(bye) = self.uid_validity_changed(snapshot.uid_validity) {
+            return bye;
+        }
+        let Some(selected) = self.selected.as_ref() else {
+            return Vec::new();
+        };
         let current: std::collections::HashMap<u32, &Message> = snapshot
             .messages
             .iter()
@@ -5852,7 +5923,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             HashSet::new()
         } else {
             self.mailbox
-                .expunged(&selected.name, snapshot.uid_validity, &missing)
+                .expunged(&selected.name, selected.uid_validity, &missing)
                 .map_or_else(|_| HashSet::new(), |gone| gone.into_iter().collect())
         };
         let missed = missing.len() > gone.len();
@@ -6317,15 +6388,24 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         // RFC 7162 3.2.11 / RFC 9051 6.3.2: the end of the previous
         // mailbox's responses.
         let closed = (self.qresync || self.rev2) && self.selected.is_some();
+        // RFC 3501 6.3.1: a failed SELECT leaves no mailbox selected, so a
+        // later CLOSE cannot expunge the previous one.
+        self.deselect();
+        let failed = |text: &str| {
+            let mut out = Vec::new();
+            if closed {
+                out.push(untagged("OK [CLOSED] Previous mailbox closed"));
+            }
+            out.push(tagged_no(&tag, text));
+            out
+        };
         let snapshot = match self.mailbox.snapshot(&mailbox) {
             Ok(Some(snapshot)) => snapshot,
-            Ok(None) => {
-                return vec![tagged_no(&tag, "[NONEXISTENT] Mailbox does not exist")];
-            }
-            Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
+            Ok(None) => return failed("[NONEXISTENT] Mailbox does not exist"),
+            Err(error) => return failed(mailbox_error_text(error)),
         };
         if snapshot.messages.len() > self.limits.max_messages {
-            return vec![tagged_no(&tag, "[LIMIT] Mailbox has too many messages")];
+            return failed("[LIMIT] Mailbox has too many messages");
         }
         let count = snapshot.messages.len();
         let uid_next = snapshot
@@ -6425,23 +6505,19 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             }
             for line in changes {
                 if !push_bounded(&mut lines, &mut used, self.limits.max_response_bytes, line) {
-                    return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+                    return failed("[LIMIT] Response exceeds limit");
                 }
             }
         }
         lines.push(tagged_ok(&tag, &format!("[{status}] {command} completed")));
         let total: usize = lines.iter().map(Vec::len).sum();
         if total > self.limits.max_response_bytes {
-            return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+            return failed("[LIMIT] Response exceeds limit");
         }
-        if let Some(old) = self.selected.take() {
-            self.notify_refresh_status(&old.name);
-        }
-        self.saved_search.clear();
-        self.contexts.clear();
         self.selected = Some(SelectedMailbox {
             name: mailbox,
             read_only,
+            uid_validity: snapshot.uid_validity,
             known: snapshot
                 .messages
                 .iter()
@@ -6593,11 +6669,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             resumable,
         } = request;
         let resume_items = items.clone();
-        let Some(selected) = self.selected.clone() else {
+        let Some(selected) = self.selected_ref() else {
             return vec![bad_state(&tag)];
         };
         let mut out = self.qresync_flush(uid);
-        let snapshot = match self.snapshot_for(&selected, &tag) {
+        let snapshot = match self.snapshot_for(&selected.name, &tag) {
             Ok(snapshot) => snapshot,
             Err(responses) => return responses,
         };
@@ -6836,7 +6912,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     /// `* n FETCH (UID u FLAGS (...) MODSEQ (m))` for messages this session
     /// just changed, read back so the new mod-sequences are reported.
     fn modseq_updates(&mut self, mailbox: &str, changed: &[(u32, u32)]) -> Vec<Vec<u8>> {
-        let Ok(Some(snapshot)) = self.mailbox.snapshot(mailbox) else {
+        let Ok(Some(snapshot)) = self.listing(mailbox, self.mailbox.change_token(mailbox)) else {
             return Vec::new();
         };
         let by_uid: std::collections::HashMap<u32, &Message> =
@@ -6869,14 +6945,14 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         silent: bool,
         unchanged_since: Option<u64>,
     ) -> Vec<Vec<u8>> {
-        let Some(selected) = self.selected.clone() else {
+        let Some(selected) = self.selected_ref() else {
             return vec![bad_state(&tag)];
         };
         if selected.read_only {
             return vec![tagged_no(&tag, "[READ-ONLY] Mailbox is read-only")];
         }
         let mut out = self.qresync_flush(uid);
-        let snapshot = match self.snapshot_for(&selected, &tag) {
+        let snapshot = match self.snapshot_for(&selected.name, &tag) {
             Ok(snapshot) => snapshot,
             Err(responses) => return responses,
         };
@@ -6965,7 +7041,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         set: SequenceSet,
         writes: Vec<crate::imap_annotate::AnnotationWrite>,
     ) -> Vec<Vec<u8>> {
-        let Some(selected) = self.selected.clone() else {
+        let Some(selected) = self.selected_ref() else {
             return vec![bad_state(&tag)];
         };
         if selected.read_only {
@@ -6975,7 +7051,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             return vec![tagged_no(&tag, refusal)];
         }
         let mut out = self.qresync_flush(uid);
-        let snapshot = match self.snapshot_for(&selected, &tag) {
+        let snapshot = match self.snapshot_for(&selected.name, &tag) {
             Ok(snapshot) => snapshot,
             Err(responses) => return responses,
         };
@@ -7208,13 +7284,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     }
 
     fn handle_expunge(&mut self, tag: String, uid_set: Option<SequenceSet>) -> Vec<Vec<u8>> {
-        let Some(selected) = self.selected.clone() else {
+        let Some(selected) = self.selected_ref() else {
             return vec![bad_state(&tag)];
         };
         if selected.read_only {
             return vec![tagged_no(&tag, "[READ-ONLY] Mailbox is read-only")];
         }
-        let snapshot = match self.snapshot_for(&selected, &tag) {
+        let snapshot = match self.snapshot_for(&selected.name, &tag) {
             Ok(snapshot) => snapshot,
             Err(responses) => return responses,
         };
@@ -7270,7 +7346,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             let highest = self
                 .selected
                 .as_ref()
-                .and_then(|s| self.mailbox.snapshot(&s.name).ok().flatten())
+                .and_then(|s| {
+                    let token = self.mailbox.change_token(&s.name);
+                    self.listing(&s.name, token).ok().flatten()
+                })
                 .map(|s| s.highest_modseq)
                 .filter(|h| *h > 0 && !gone.is_empty() && done.starts_with("EXPUNGE"));
             out.push(match highest {
@@ -7308,7 +7387,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         destination: String,
         remove: bool,
     ) -> Vec<Vec<u8>> {
-        let Some(selected) = self.selected.clone() else {
+        let Some(selected) = self.selected_ref() else {
             return vec![bad_state(&tag)];
         };
         let done = if remove {
@@ -7325,7 +7404,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if remove && same {
             return vec![tagged_no(&tag, "Cannot move into the same mailbox")];
         }
-        let snapshot = match self.snapshot_for(&selected, &tag) {
+        let snapshot = match self.snapshot_for(&selected.name, &tag) {
             Ok(snapshot) => snapshot,
             Err(responses) => return responses,
         };
@@ -7373,16 +7452,17 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 .collect();
             Some((learner.clone(), spam, bodies))
         });
-        let handled = match self
-            .mailbox
-            .copy(&selected.name, &uids, &destination, remove)
-        {
-            Ok(handled) => handled,
-            Err(MailboxError::NotFound) => {
-                return vec![tagged_no(&tag, "[TRYCREATE] Mailbox does not exist")];
-            }
-            Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
-        };
+        let (handled, mut pairs) =
+            match self
+                .mailbox
+                .copy_mapped(&selected.name, &uids, &destination, remove)
+            {
+                Ok(handled) => handled,
+                Err(MailboxError::NotFound) => {
+                    return vec![tagged_no(&tag, "[TRYCREATE] Mailbox does not exist")];
+                }
+                Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
+            };
         let handled: HashSet<u32> = handled.into_iter().collect();
         // Annotations copied along are this session's own change.
         if self.annotation_seen.is_some() {
@@ -7391,23 +7471,42 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if let Some((learner, spam, bodies)) = learn {
             for (uid, raw) in &bodies {
                 if handled.contains(uid) {
-                    learner.offer(self.user.as_deref().unwrap_or("?"), spam, raw);
+                    learner.offer(self.account.as_deref().unwrap_or("?"), spam, raw);
                 }
             }
         }
+        // RFC 4315 3 / RFC 6851 4.3: COPYUID, untagged before a MOVE's expunges.
+        pairs.sort_unstable();
+        let copyuid = match self.mailbox.uid_validity(&destination) {
+            Ok(Some(validity)) if !pairs.is_empty() => {
+                let (from, to): (Vec<u32>, Vec<u32>) = pairs.into_iter().unzip();
+                Some(format!(
+                    "[COPYUID {validity} {} {}]",
+                    uid_set(&from),
+                    uid_set(&to)
+                ))
+            }
+            _ => None,
+        };
         if remove {
+            if let Some(copyuid) = copyuid {
+                out.push(untagged(&format!("OK {copyuid} Moved UIDs")));
+            }
             return self.report_expunges(&tag, targets, &handled, out, done);
         }
-        out.push(tagged_ok(&tag, done));
+        out.push(tagged_ok(
+            &tag,
+            &copyuid.map_or_else(|| done.to_owned(), |copyuid| format!("{copyuid} {done}")),
+        ));
         out
     }
 
     fn handle_close(&mut self, tag: String) -> Vec<Vec<u8>> {
-        let Some(selected) = self.selected.clone() else {
+        let Some(selected) = self.selected_ref() else {
             return vec![bad_state(&tag)];
         };
         if !selected.read_only {
-            let snapshot = match self.snapshot_for(&selected, &tag) {
+            let snapshot = match self.snapshot_for(&selected.name, &tag) {
                 Ok(snapshot) => snapshot,
                 Err(responses) => return responses,
             };
@@ -8022,7 +8121,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         extra: SearchLoad,
         mut hit: impl FnMut(u32, &Message),
     ) -> Result<Vec<Vec<u8>>, Vec<Vec<u8>>> {
-        let Some(selected) = self.selected.clone() else {
+        let Some(selected) = self.selected_ref() else {
             return Err(vec![bad_state(tag)]);
         };
         let mut out = Vec::new();
@@ -8032,7 +8131,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             }
             out.extend(self.enable_condstore());
         }
-        let snapshot = self.snapshot_for(&selected, tag)?;
+        let snapshot = self.snapshot_for(&selected.name, tag)?;
         let view = self.addressable(&snapshot, &mut out);
         let count = self.star(false, &view);
         let max_uid = self.star(true, &view);
@@ -9112,6 +9211,14 @@ fn bad_state(tag: &str) -> Vec<u8> {
     tagged_bad(tag, "Command not valid in this state")
 }
 
+/// `user@domain`, or the bare login when the passdb gave no domain.
+fn account_name(user: &AuthenticatedUser) -> String {
+    match user.domain.as_deref() {
+        Some(domain) => format!("{}@{domain}", user.username),
+        None => user.username.clone(),
+    }
+}
+
 fn mailbox_error_text(error: MailboxError) -> &'static str {
     match error {
         MailboxError::NotFound => "[NONEXISTENT] Mailbox does not exist",
@@ -9743,14 +9850,10 @@ where
                             .await
                         {
                             Ok(crate::login_passdb::LoginCheck::Verified { username, domain }) => {
-                                if let Some(tracked) = tracked {
-                                    let name = match domain.as_deref() {
-                                        Some(domain) => format!("{username}@{domain}"),
-                                        None => username.clone(),
-                                    };
-                                    tracked.set_user(&name);
-                                }
                                 let user = AuthenticatedUser { username, domain };
+                                if let Some(tracked) = tracked {
+                                    tracked.set_user(&account_name(&user));
+                                }
                                 match home_lookup {
                                     Some(lookup) => match lookup.lookup(&user).await {
                                         Ok(home) => {
@@ -10052,6 +10155,102 @@ mod tests {
         assert!(moved.contains("d OK"), "{moved}");
         // Both moved; only the small one is offered for learning.
         assert_eq!(learner.queued(), 1);
+    }
+
+    type MemorySession = ImapSession<InMemoryMailbox, InMemoryAuthenticator>;
+
+    fn memory_session(mailbox: InMemoryMailbox) -> MemorySession {
+        let mut authenticator = InMemoryAuthenticator::new();
+        assert!(authenticator.add_user("alice", b"secret".to_vec()));
+        let mut session = ImapSession::new(mailbox, authenticator, ImapLimits::default()).unwrap();
+        assert!(memory_reply(&mut session, "a LOGIN alice secret\r\n").contains("a OK"));
+        session
+    }
+
+    fn memory_reply(session: &mut MemorySession, input: &str) -> String {
+        session
+            .receive(input.as_bytes())
+            .into_iter()
+            .map(|unit| String::from_utf8_lossy(&unit).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_recreated_mailbox_ends_the_session_instead_of_reusing_uids() {
+        let mut mailbox = InMemoryMailbox::new();
+        assert!(mailbox.add_mailbox("INBOX"));
+        assert!(mailbox.add_mailbox("Box"));
+        mailbox.add_message("Box", &[], "", b"Subject: old\r\n\r\nold\r\n".to_vec());
+        let mut session = memory_session(mailbox);
+        assert!(memory_reply(&mut session, "b SELECT Box\r\n").contains("b OK"));
+        // Another client deletes and recreates the folder: a new message
+        // gets the old UID 1 under a new UIDVALIDITY.
+        session.mailbox.delete_mailbox("Box").unwrap();
+        assert!(session.mailbox.add_mailbox("Box"));
+        session
+            .mailbox
+            .add_message("Box", &[], "", b"Subject: new\r\n\r\nnew\r\n".to_vec());
+        let stored = memory_reply(&mut session, "c UID STORE 1 +FLAGS (\\Deleted)\r\n");
+        assert_eq!(stored, "* BYE Mailbox recreated\r\n");
+        assert_eq!(session.state(), SessionState::Logout);
+        let snapshot = session.mailbox.snapshot("Box").unwrap().unwrap();
+        assert!(
+            snapshot.messages[0].flags.is_empty(),
+            "new message untouched"
+        );
+    }
+
+    #[test]
+    fn a_failed_select_leaves_no_mailbox_for_close_to_expunge() {
+        let mut mailbox = InMemoryMailbox::new();
+        assert!(mailbox.add_mailbox("INBOX"));
+        mailbox.add_message("INBOX", &[], "", b"Subject: a\r\n\r\na\r\n".to_vec());
+        let mut session = memory_session(mailbox);
+        assert!(memory_reply(&mut session, "b SELECT INBOX\r\n").contains("b OK"));
+        assert!(memory_reply(&mut session, "c STORE 1 +FLAGS (\\Deleted)\r\n").contains("c OK"));
+        let missing = memory_reply(&mut session, "d SELECT Missing\r\n");
+        assert!(missing.contains("d NO [NONEXISTENT]"), "{missing}");
+        let close = memory_reply(&mut session, "e CLOSE\r\n");
+        assert!(close.contains("e BAD"), "{close}");
+        assert_eq!(session.mailbox.message_count("INBOX"), Some(1));
+    }
+
+    #[test]
+    fn the_imap_learning_cap_is_per_address_not_per_local_part() {
+        let (learner, _worker) = crate::spam_learn::from_lookup(|key| {
+            (key == "RSPAMD_HOST").then(|| "127.0.0.1".to_owned())
+        })
+        .unwrap()
+        .unwrap();
+        let cap = crate::spam_learn::DAILY_PER_ACCOUNT as usize;
+        let move_to_junk = |domain: &str, count: usize| {
+            let mut mailbox = InMemoryMailbox::new();
+            assert!(mailbox.add_mailbox("INBOX"));
+            assert!(mailbox.add_mailbox("Junk"));
+            for _ in 0..count {
+                mailbox.add_message("INBOX", &[], "", b"Subject: s\r\n\r\nspam\r\n".to_vec());
+            }
+            let mut authenticator = InMemoryAuthenticator::new();
+            assert!(authenticator.add_user("ann", b"secret".to_vec()));
+            let mut session = ImapSession::new(mailbox, authenticator, ImapLimits::default())
+                .unwrap()
+                .with_tls_policy(true, true)
+                .with_deferred_auth(true)
+                .with_learner(Some(learner.clone()));
+            assert_eq!(memory_reply(&mut session, "a LOGIN ann secret\r\n"), "");
+            let login = session.take_deferred_login().unwrap();
+            let user = AuthenticatedUser {
+                username: "ann".into(),
+                domain: Some(domain.into()),
+            };
+            session.complete_deferred_login(login, DeferredLoginResult::Approved(user));
+            assert!(memory_reply(&mut session, "b SELECT INBOX\r\n").contains("b OK"));
+            assert!(memory_reply(&mut session, "c MOVE 1:* Junk\r\n").contains("c OK"));
+        };
+        move_to_junk("a.test", cap + 1);
+        assert_eq!(learner.queued(), cap);
+        move_to_junk("b.test", 1);
+        assert_eq!(learner.queued(), cap + 1);
     }
 
     #[test]

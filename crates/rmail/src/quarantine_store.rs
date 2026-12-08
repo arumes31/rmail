@@ -184,7 +184,16 @@ impl QuarantineStore {
     /// Deliver to all recipients, or only `recipient`; the delivered share
     /// leaves the quarantine. A person's release trains it as ham.
     pub fn release(&self, id: &str, recipient: Option<&str>) -> Result<(), QuarantineError> {
-        self.take(id, recipient, Some(b""), self.learner.get())
+        // An administrator's release: not counted against an account's cap.
+        let learn = self.learner.get().map(|learner| (learner, ""));
+        self.take(id, recipient, Some(b""), learn)
+    }
+
+    /// [`Self::release`] by the recipient `address` themself: the ham
+    /// training counts toward their daily learning cap.
+    pub fn release_own(&self, id: &str, address: &str) -> Result<(), QuarantineError> {
+        let learn = self.learner.get().map(|learner| (learner, address));
+        self.take(id, Some(address), Some(b""), learn)
     }
 
     /// Deliver to every recipient with `prefix` (header lines) in front.
@@ -236,13 +245,14 @@ impl QuarantineStore {
     }
 
     /// `deliver`: `Some(prefix)` publishes `prefix` + message, `None` drops
-    /// it; a delivered message is offered to `learn` as ham.
+    /// it; a delivered message is offered to `learn` as ham, counted for
+    /// its account (empty: not counted).
     fn take(
         &self,
         id: &str,
         recipient: Option<&str>,
         deliver: Option<&[u8]>,
-        learn: Option<&crate::spam_learn::Learner>,
+        learn: Option<(&crate::spam_learn::Learner, &str)>,
     ) -> Result<(), QuarantineError> {
         let _guard = self.lock.lock().map_err(|_| QuarantineError::Unavailable)?;
         let mut job = self.load(id)?;
@@ -260,8 +270,8 @@ impl QuarantineStore {
             self.queue
                 .publish(sender, &targets, &message)
                 .map_err(|_| QuarantineError::Unavailable)?;
-            if let Some(learner) = learn {
-                learner.offer("", false, &job.payload);
+            if let Some((learner, account)) = learn {
+                learner.offer(account, false, &job.payload);
             }
         }
         // After a release the message is already queued: say so, not "unavailable".
@@ -1031,6 +1041,30 @@ mod tests {
         assert!(!spam_hold(&scored), "no marker: no provenance");
         assert!(!spam_hold(&[POLICY_HOLD.as_bytes(), &marked].concat()));
         assert!(!spam_hold(&[phishing.as_slice(), &marked].concat()));
+    }
+
+    #[test]
+    fn a_users_own_releases_count_toward_the_learning_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::open(root.path(), Arc::new(Queue::default())).unwrap();
+        let (learner, _worker) =
+            crate::spam_learn::from_lookup(|key| (key == "RSPAMD_HOST").then(|| "rspamd".into()))
+                .unwrap()
+                .unwrap();
+        store.set_learner(Some(learner.clone()));
+        let hold = || {
+            store
+                .hold(None, &["ann@a.test".into()], b"Subject: y\r\n\r\nham\r\n")
+                .unwrap()
+        };
+        let cap = crate::spam_learn::DAILY_PER_ACCOUNT as usize;
+        for _ in 0..cap + 5 {
+            store.release_own(&hold(), "ann@a.test").unwrap();
+        }
+        assert_eq!(learner.queued(), cap);
+        // An administrator's release is not counted against anyone.
+        store.release(&hold(), Some("ann@a.test")).unwrap();
+        assert_eq!(learner.queued(), cap + 1);
     }
 
     #[test]
