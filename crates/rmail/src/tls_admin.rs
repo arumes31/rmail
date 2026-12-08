@@ -150,7 +150,6 @@ impl TlsUploader {
             .write_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut written = 0;
         let cert_bytes = match (request.combined, chain) {
             (true, Some(chain)) => {
                 let mut combined = cert.to_vec();
@@ -162,27 +161,47 @@ impl TlsUploader {
             }
             _ => cert.to_vec(),
         };
-        write_atomic(&self.files.cert_file, &cert_bytes, 0o644)?;
-        written += 1;
-        if let (Some(chain), Some(path)) = (chain, self.files.chain_file.as_ref()) {
-            write_atomic(path, chain, 0o644)?;
-            written += 1;
+        // Without TLS_KEY_FILE the key lives in the certificate file (load
+        // reads both from it): one private file holds both.
+        let single = self.files.key_file == self.files.cert_file;
+        let mut cert_bytes = cert_bytes;
+        if single {
+            if !cert_bytes.ends_with(b"\n") {
+                cert_bytes.push(b'\n');
+            }
+            cert_bytes.extend_from_slice(key);
         }
-        write_atomic(&self.files.key_file, key, 0o600)?;
-        written += 1;
+        let cert_mode = if single { 0o600 } else { 0o644 };
+        let mut files = vec![(
+            self.files.cert_file.as_path(),
+            cert_bytes.as_slice(),
+            cert_mode,
+        )];
+        if let (Some(chain), Some(path)) = (chain, self.files.chain_file.as_ref()) {
+            files.push((path.as_path(), chain, 0o644));
+        }
+        if !single {
+            files.push((self.files.key_file.as_path(), key, 0o600));
+        }
+        // All written and synced before the first rename: never a mismatched pair.
+        crate::util::write_atomic_all(&files).map_err(io_error)?;
         Ok(TlsUploadResult {
             fingerprint,
-            files_written: written,
+            files_written: files.len(),
             reload: "the running listeners reload within the configured TLS reload interval",
         })
     }
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), TlsAdminError> {
-    crate::util::write_atomic(path, bytes, mode).map_err(|error| match error.kind() {
+    crate::util::write_atomic(path, bytes, mode).map_err(io_error)
+}
+
+fn io_error(error: std::io::Error) -> TlsAdminError {
+    match error.kind() {
         std::io::ErrorKind::InvalidInput => TlsAdminError::Symlink,
         _ => TlsAdminError::Io,
-    })
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -358,6 +377,58 @@ mod tests {
             .filter(|name| name.starts_with('.'))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_written_leaves_the_old_certificate() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = tls_files(directory.path(), false);
+        fs::write(&files.cert_file, "old").unwrap();
+        // Not a regular file: the key cannot replace it.
+        fs::create_dir(&files.key_file).unwrap();
+        let material = material();
+        assert!(
+            make_uploader(files.clone())
+                .apply(&TlsUploadRequest {
+                    cert_pem: material.cert,
+                    key_pem: material.key,
+                    chain_pem: None,
+                    combined: false,
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&files.cert_file).unwrap(), "old");
+        let leftovers = fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn one_file_for_certificate_and_key_holds_both() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tls.pem");
+        let files = TlsFiles {
+            cert_file: path.clone(),
+            key_file: path.clone(),
+            chain_file: None,
+            policy: rmail_config::TlsPolicy::default(),
+        };
+        let material = material();
+        let result = make_uploader(files.clone())
+            .apply(&TlsUploadRequest {
+                cert_pem: material.cert.clone(),
+                key_pem: material.key.clone(),
+                chain_pem: Some(material.chain.clone()),
+                combined: true,
+            })
+            .unwrap();
+        assert_eq!(result.files_written, 1);
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains(&material.cert) && written.contains(&material.key));
+        rmail_tls::load_pem(&files).unwrap();
     }
 
     #[test]

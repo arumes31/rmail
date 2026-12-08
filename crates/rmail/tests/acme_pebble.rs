@@ -46,7 +46,7 @@ fn config(
             .parse()
             .expect("ACME_TEST_DNS must be IP:port"),
         propagation_timeout_secs: 60,
-        renew_before_days: 7,
+        renew_before_days: 8,
         account_key_file: None,
         ca_bundle: Some(env("ACME_TEST_CA_BUNDLE").into()),
     }

@@ -12,7 +12,7 @@
 | Certificates | instant-acme 0.8 (ACME HTTP-01 / DNS-01), rcgen 0.14 |
 | Crypto | ring 0.17, rsa 0.9 (DKIM), sha-crypt 0.6 (SHA512-CRYPT), zeroize 1.9 |
 | SQLite | rusqlite 0.41 with bundled SQLite 3.54: the per-account webmail search index (FTS5), and read-only source access in `rmail-import` |
-| Spam / virus | rspamd 3.13 (with Redis 8), ClamAV 1.4 |
+| Spam / virus | rspamd 4.2 (with Redis 8), ClamAV 1.4 |
 | Optional antispam sidecars | Laya classifier and llama.cpp (small instruct model) in `lab/antispam`, lab only |
 | Container | multi-stage `Dockerfile`: `rust:1.100.0-bookworm` build, `debian:bookworm-slim` runtime, UID 10001 |
 

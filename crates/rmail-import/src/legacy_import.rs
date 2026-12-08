@@ -453,8 +453,15 @@ fn import_dav(
             });
     }
     for ((owner, collection), list) in shares {
-        summary.shares += list.len();
-        let _ = rmail::dav_server::set_shares(dav_root, &owner, Kind::Calendar, &collection, &list);
+        match rmail::dav_server::set_shares(dav_root, &owner, Kind::Calendar, &collection, &list) {
+            Ok(()) => summary.shares += list.len(),
+            Err(e) => {
+                eprintln!(
+                    "rmail-import: warning: shares of {owner}/{collection} not imported: {e}"
+                );
+                summary.skipped += list.len();
+            }
+        }
     }
     for (sharee, urls) in sharee_urls {
         // Without it the sharee's client rediscovers the calendar once.
@@ -1639,6 +1646,37 @@ mod tests {
                 again.sieve_scripts
             ),
             (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn shares_that_cannot_be_written_are_not_counted() {
+        let legacy = tempfile::tempdir().unwrap();
+        let rmail = tempfile::tempdir().unwrap();
+        let dav = Connection::open(legacy.path().join("dav.db")).unwrap();
+        dav.execute_batch(
+            "CREATE TABLE addressbooks (id INTEGER PRIMARY KEY, principaluri TEXT, uri TEXT);
+             CREATE TABLE cards (id INTEGER PRIMARY KEY, addressbookid INTEGER, carddata BLOB, uri TEXT);
+             CREATE TABLE calendarinstances (id INTEGER PRIMARY KEY, calendarid INTEGER, principaluri TEXT, access INTEGER, uri TEXT);
+             CREATE TABLE calendarobjects (id INTEGER PRIMARY KEY, calendardata BLOB, uri TEXT, calendarid INTEGER);
+             INSERT INTO calendarinstances VALUES (1, 7, 'principals/ann@example.com', 1, 'work');
+             INSERT INTO calendarinstances VALUES (2, 7, 'principals/bob@example.com', 2, 'ann-work');",
+        )
+        .unwrap();
+        let dav_root = rmail.path().join("dav");
+        // A directory where the share list goes: the write fails.
+        std::fs::create_dir_all(dav_root.join("ann@example.com/calendars/work/.shares.json"))
+            .unwrap();
+        let summary = import(
+            legacy.path(),
+            &dav_root,
+            &rmail.path().join("sieve"),
+            &rmail.path().join("quarantine"),
+        )
+        .unwrap();
+        assert_eq!(
+            (summary.calendars, summary.shares, summary.skipped),
+            (1, 0, 1)
         );
     }
 

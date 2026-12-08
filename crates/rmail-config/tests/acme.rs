@@ -110,6 +110,19 @@ fn acme_directory_email_and_bounds() {
         parse(&[("ACME_RENEW_BEFORE_DAYS", "0")]).unwrap_err().field,
         "ACME_RENEW_BEFORE_DAYS"
     );
+    // Renewal must start before the 7-day expiry alert: 1..7 become 8 (they
+    // were valid once, so they must not stop the server).
+    for (value, days) in [("1", 8), ("7", 8), ("8", 8), ("60", 60)] {
+        assert_eq!(
+            parse(&[("ACME_RENEW_BEFORE_DAYS", value)])
+                .unwrap()
+                .acme
+                .unwrap()
+                .renew_before_days,
+            days,
+            "{value}"
+        );
+    }
     assert_eq!(
         parse(&[("ACME_RENEW_BEFORE_DAYS", "90")])
             .unwrap_err()

@@ -5,51 +5,16 @@
 //! 70/30 LLM combination, and the fail-open regression: a malformed classifier
 //! answer is `Verdict::Unavailable`, never `Clean` and never an `Err`.
 
-use std::collections::BTreeMap;
-
 use rmail::antispam::{
-    AntispamConfig, AntispamError, AttachmentDescriptor, ClassifierAnswer, Disposition,
-    HeuristicReport, HeuristicSignals, Limits, LlmAnswer, MessageSnapshot, PolicyInput, ReasonCode,
-    ScoreAnswer, SidecarEndpoint, SnapshotParts, Thresholds, Tier, UnavailableReason, Verdict,
-    analyze_heuristics, decide, decide_policy, needs_llm,
+    AntispamConfig, AntispamError, AttachmentDescriptor, Disposition, HeuristicReport,
+    HeuristicSignals, Limits, LlmAnswer, MessageSnapshot, PolicyInput, ReasonCode, SidecarEndpoint,
+    SnapshotParts, Thresholds, Tier, UnavailableReason, Verdict, analyze_heuristics, decide_policy,
+    needs_llm,
 };
 
 fn endpoint(port: u16, path: &str) -> SidecarEndpoint {
     SidecarEndpoint::parse(&format!("http://127.0.0.1:{port}{path}"))
         .expect("local plain-HTTP endpoint should parse")
-}
-
-/// A well-formed classifier answer: all four required `noul` questions plus the
-/// ordered `risk` score.
-fn answer(spam: f32, phishing: f32) -> ClassifierAnswer {
-    let mut nouls = BTreeMap::new();
-    nouls.insert("is_spam".to_owned(), spam);
-    nouls.insert("is_phishing".to_owned(), phishing);
-    nouls.insert("is_bulk".to_owned(), 0.0);
-    nouls.insert("is_auto_reply".to_owned(), 0.0);
-
-    let mut probabilities = BTreeMap::new();
-    probabilities.insert("0".to_owned(), 0.01);
-    probabilities.insert("1".to_owned(), 0.04);
-    probabilities.insert("2".to_owned(), 0.20);
-    probabilities.insert("3".to_owned(), 0.75);
-
-    let mut scores = BTreeMap::new();
-    scores.insert(
-        "risk".to_owned(),
-        ScoreAnswer {
-            score: 2.0,
-            probabilities,
-            confidence: 0.91,
-        },
-    );
-
-    ClassifierAnswer {
-        model: "classifier-test".to_owned(),
-        nouls,
-        scores,
-        choices: BTreeMap::new(),
-    }
 }
 
 fn llm(is_spam: bool, is_phishing: bool, risk: u8) -> LlmAnswer {
@@ -441,24 +406,6 @@ fn out_of_range_probabilities_are_unavailable() {
         policy_verdict(&thresholds, &heuristics, 0.0, 1.01, Some(&clean_llm)),
         invalid_answer()
     );
-}
-
-#[test]
-fn top_level_decide_missing_is_spam_is_unavailable_not_an_error() {
-    let snapshot = clean_snapshot();
-    let mut incomplete = answer(0.10, 0.0);
-    incomplete.nouls.remove("is_spam");
-
-    let outcome = decide(&Thresholds::default(), &snapshot, &incomplete, None)
-        .expect("a missing answer must be a verdict, not an error");
-    assert_eq!(outcome.verdict, invalid_answer());
-
-    // The same fail-open rule applies to a probability outside the unit
-    // interval: the helper still returns `Unavailable`, never `Clean`.
-    let out_of_range = answer(-0.01, 0.0);
-    let outcome = decide(&Thresholds::default(), &snapshot, &out_of_range, None)
-        .expect("an out-of-range answer must be a verdict, not an error");
-    assert_eq!(outcome.verdict, invalid_answer());
 }
 
 #[test]

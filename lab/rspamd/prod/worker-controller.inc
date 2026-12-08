@@ -2,7 +2,7 @@
 # Learning and stats need the password; rmail sends it (RSPAMD_PASSWORD).
 # The hash comes from RSPAMD_CONTROLLER_PASSWORD_HASH (rspamd exposes
 # RSPAMD_* variables to config templates without the prefix); generate it
-# with: docker run --rm rspamd/rspamd:3.13 rspamadm pw -p '<RSPAMD_PASSWORD>'
+# with: docker run --rm rspamd/rspamd:4.2 rspamadm pw -p '<RSPAMD_PASSWORD>'
 bind_socket = "*:11334";
 password = "{= env.CONTROLLER_PASSWORD_HASH =}";
 enable_password = "{= env.CONTROLLER_PASSWORD_HASH =}";
