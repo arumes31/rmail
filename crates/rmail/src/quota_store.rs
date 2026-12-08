@@ -201,12 +201,13 @@ impl QuotaStore {
                     if records > MAX_QUOTAS * 2 {
                         return Err(QuotaStoreError::TooLarge);
                     }
-                    let key = address.to_ascii_lowercase();
-                    if seen_users.contains(&key) {
-                        return Err(QuotaStoreError::Duplicate);
-                    }
-                    seen_users.push(key);
-                    config.users.push((address.to_owned(), limit));
+                    merge_entry(
+                        &mut config.users,
+                        &mut seen_users,
+                        crate::maildir_sink::quota_address(address),
+                        address,
+                        limit,
+                    );
                 }
                 "domain" => {
                     let domain = fields.next().ok_or(QuotaStoreError::Corrupt)?;
@@ -223,12 +224,13 @@ impl QuotaStore {
                     if records > MAX_QUOTAS * 2 {
                         return Err(QuotaStoreError::TooLarge);
                     }
-                    let key = domain.to_ascii_lowercase();
-                    if seen_domains.contains(&key) {
-                        return Err(QuotaStoreError::Duplicate);
-                    }
-                    seen_domains.push(key);
-                    config.domains.push((domain.to_owned(), limit));
+                    merge_entry(
+                        &mut config.domains,
+                        &mut seen_domains,
+                        crate::maildir_sink::quota_domain(domain),
+                        domain,
+                        limit,
+                    );
                 }
                 _ => return Err(QuotaStoreError::Corrupt),
             }
@@ -440,6 +442,25 @@ fn validate_report(report: &QuotaReport) -> Result<(), QuotaStoreError> {
     Ok(())
 }
 
+/// Add a loaded entry; one equal to an earlier one after normalisation
+/// (`a@x` and `A@x.`) replaces it, as the later edit wins, so an older file
+/// still loads and saves.
+fn merge_entry(
+    entries: &mut Vec<(String, u64)>,
+    keys: &mut Vec<String>,
+    key: String,
+    raw: &str,
+    limit: u64,
+) {
+    if let Some(index) = keys.iter().position(|known| *known == key) {
+        keys.remove(index);
+        let (earlier, _) = entries.remove(index);
+        eprintln!("rmail: quota entry {raw:?} repeats {earlier:?}; the later one wins");
+    }
+    keys.push(key);
+    entries.push((raw.to_owned(), limit));
+}
+
 fn validate_address(address: &str) -> Result<(), QuotaStoreError> {
     let (user, domain) = address
         .split_once('@')
@@ -508,6 +529,24 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = QuotaStore::create(root.path().join("quota")).unwrap();
         (root, store)
+    }
+
+    #[test]
+    fn entries_equal_after_normalising_merge_and_the_later_wins() {
+        let (_root, store) = store();
+        fs::write(
+            store.config_path(),
+            format!(
+                "{CONFIG_HEADER}\nwarn 90\nuser a@example.test 10\nuser A@Example.test. 20\n\
+                 domain example.test 100\ndomain Example.TEST. 200\n"
+            ),
+        )
+        .unwrap();
+        let config = store.load_config().unwrap();
+        assert_eq!(config.users, vec![("A@Example.test.".to_owned(), 20)]);
+        assert_eq!(config.domains, vec![("Example.TEST.".to_owned(), 200)]);
+        // It saves again, so quota API edits keep working on such a file.
+        store.save_config(&config).unwrap();
     }
 
     #[test]

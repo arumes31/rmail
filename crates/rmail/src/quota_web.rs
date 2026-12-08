@@ -41,9 +41,6 @@ pub struct QuotaWebState {
     store: QuotaStore,
     mail_root: PathBuf,
     authorizer: Arc<dyn QuotaAuthorizer + Send + Sync>,
-    /// Serializes config read-modify-write so concurrent edits cannot lose
-    /// each other's changes; the store write itself is temp+rename.
-    edit: tokio::sync::Mutex<()>,
 }
 
 impl QuotaWebState {
@@ -56,7 +53,6 @@ impl QuotaWebState {
             store,
             mail_root,
             authorizer,
-            edit: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -215,7 +211,7 @@ async fn set_user(
     }
     // Stored as delivery resolves it, so every lookup matches one entry.
     let address = crate::maildir_sink::quota_address(&body.address);
-    let _edit = state.edit.lock().await;
+    let _edit = crate::maildir_sink::quota_edit_lock();
     let mut config = match load_or_default(&state.store) {
         Ok(config) => config,
         Err(error) => return error_response(error),
@@ -246,7 +242,7 @@ async fn remove_user(
     {
         return outside();
     }
-    let _edit = state.edit.lock().await;
+    let _edit = crate::maildir_sink::quota_edit_lock();
     let mut config = match load_or_default(&state.store) {
         Ok(config) => config,
         Err(error) => return error_response(error),
@@ -273,7 +269,7 @@ async fn set_domain(
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    let _edit = state.edit.lock().await;
+    let _edit = crate::maildir_sink::quota_edit_lock();
     let mut config = match load_or_default(&state.store) {
         Ok(config) => config,
         Err(error) => return error_response(error),
@@ -300,7 +296,7 @@ async fn remove_domain(
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    let _edit = state.edit.lock().await;
+    let _edit = crate::maildir_sink::quota_edit_lock();
     let mut config = match load_or_default(&state.store) {
         Ok(config) => config,
         Err(error) => return error_response(error),
@@ -327,7 +323,7 @@ async fn set_warn(
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    let _edit = state.edit.lock().await;
+    let _edit = crate::maildir_sink::quota_edit_lock();
     let mut config = match load_or_default(&state.store) {
         Ok(config) => config,
         Err(error) => return error_response(error),
@@ -346,9 +342,6 @@ async fn refresh(State(state): State<Arc<QuotaWebState>>, headers: HeaderMap) ->
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    // The refresh installs the stored config live: not between an edit's
-    // save and its own install.
-    let _edit = state.edit.lock().await;
     let store = state.store.clone();
     let mail_root = state.mail_root.clone();
     match tokio::task::spawn_blocking(move || refresh_state(&store, &mail_root)).await {

@@ -305,6 +305,17 @@ pub fn install_store_quota(mail_root: &Path, config: Arc<crate::quota_report::Qu
         .insert(mail_root.to_path_buf(), config);
 }
 
+static QUOTA_EDIT: Mutex<()> = Mutex::new(());
+
+/// Held around each quota config read-modify-write and install (API edits,
+/// refreshes), so an older config can never be installed over a newer save.
+/// Never hold it across an `.await`.
+pub(crate) fn quota_edit_lock() -> std::sync::MutexGuard<'static, ()> {
+    QUOTA_EDIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The operator quotas installed for `mail_root` (local delivery reads these
 /// per session, so an admin edit applies without a restart).
 pub(crate) fn store_quotas(mail_root: &Path) -> Option<Arc<crate::quota_report::QuotaConfig>> {
