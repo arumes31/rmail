@@ -889,12 +889,46 @@ impl Mailbox for UserMailbox {
     }
 }
 
-/// The conventional Trash names IMAP LIST marks as `\Trash`.
+/// Special-use role of a folder, from its conventional name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Inbox,
+    Sent,
+    Drafts,
+    Trash,
+    Junk,
+    Archive,
+}
+
+impl Role {
+    /// RFC 6154 attribute IMAP LIST shows (INBOX has none).
+    pub(crate) fn special_use(self) -> Option<&'static str> {
+        Some(match self {
+            Role::Inbox => return None,
+            Role::Sent => "\\Sent",
+            Role::Drafts => "\\Drafts",
+            Role::Trash => "\\Trash",
+            Role::Junk => "\\Junk",
+            Role::Archive => "\\Archive",
+        })
+    }
+}
+
+/// The one folder-name -> role mapping IMAP, JMAP and ActiveSync share.
+pub(crate) fn role(name: &str) -> Option<Role> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "inbox" => Role::Inbox,
+        "sent" | "sent items" | "sent messages" => Role::Sent,
+        "drafts" => Role::Drafts,
+        "trash" | "deleted items" | "deleted messages" => Role::Trash,
+        "junk" | "spam" | "junk e-mail" => Role::Junk,
+        "archive" | "archives" => Role::Archive,
+        _ => return None,
+    })
+}
+
 fn is_trash(mailbox: &str) -> bool {
-    matches!(
-        mailbox.to_ascii_lowercase().as_str(),
-        "trash" | "deleted items" | "deleted messages"
-    )
+    role(mailbox) == Some(Role::Trash)
 }
 
 pub(crate) fn valid_user(value: &str) -> bool {

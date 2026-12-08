@@ -40,9 +40,9 @@
 //! map to exceptions (EXDATE / RECURRENCE-ID). Base64-encoded request lines
 //! (Windows clients) are decoded too.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -59,7 +59,7 @@ use crate::admin_auth::AdminAuthorizer;
 use crate::imap::{AuthenticatedUser, FlagUpdate, Mailbox, Message, StoreMode};
 use crate::maildir_mailbox::MaildirMailboxLimits;
 use crate::smtp_auth::SmtpAuthenticator;
-use crate::user_mailbox::UserMailbox;
+use crate::user_mailbox::{Role, UserMailbox, role};
 use crate::wbxml::{self, Element};
 
 const PATH: &str = "/Microsoft-Server-ActiveSync";
@@ -135,6 +135,9 @@ pub struct ActiveSync {
     sieve: Option<Arc<crate::sieve_store::SieveLibrary>>,
     /// Directory for the address book (Search in the GAL).
     pool: Option<sqlx::PgPool>,
+    /// One lock per collection state file: a retried Sync waits for the try
+    /// still running, so it sees what that one sent.
+    collection_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     /// Tests: messages "submitted" (recipients, message) instead of the queue.
     #[cfg(test)]
     outbox: Option<std::sync::Mutex<Vec<Submitted>>>,
@@ -162,11 +165,22 @@ impl ActiveSync {
             learner: None,
             sieve: None,
             pool: None,
+            collection_locks: Mutex::default(),
             #[cfg(test)]
             outbox: None,
             #[cfg(test)]
             send_as: Vec::new(),
         }
+    }
+
+    /// The lock of one collection state file; entries nobody holds are dropped.
+    fn collection_lock(&self, path: &Path) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .collection_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry(path.to_owned()).or_default().clone()
     }
 
     pub fn with_learner(mut self, learner: Option<crate::spam_learn::Learner>) -> Self {
@@ -693,6 +707,9 @@ struct Snapshot {
     key: u32,
     /// UID -> read.
     items: BTreeMap<u32, bool>,
+    /// UIDs the phone holds as flagged.
+    #[serde(default)]
+    flagged: BTreeSet<u32>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -856,7 +873,7 @@ impl Session {
                     .with(Element::text("FolderHierarchy:DisplayName", display))
                     .with(Element::text(
                         "FolderHierarchy:Type",
-                        folder_type(folder).to_string(),
+                        folder_type(folder, &current).to_string(),
                     )),
             );
         }
@@ -924,6 +941,8 @@ impl Session {
                 .with(Element::text("AirSync:Status", status))
         };
         let path = self.collection_path(folder);
+        let lock = self.state.collection_lock(&path);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut state: CollectionState = read_json(&path).unwrap_or_default();
         apply_options(&mut state, request.child("AirSync:Options"));
         let Ok(Some(snapshot)) = mailbox.snapshot(folder) else {
@@ -932,7 +951,7 @@ impl Session {
         if key == "0" {
             state.current = Snapshot {
                 key: 1,
-                items: BTreeMap::new(),
+                ..Snapshot::default()
             };
             state.previous = None;
             state.uid_validity = snapshot.uid_validity;
@@ -961,6 +980,13 @@ impl Session {
             .iter()
             .map(|(&uid, &read)| (state.current(state.shown(uid)), read))
             .collect();
+        let mut held_flagged: BTreeSet<u32> = base
+            .flagged
+            .iter()
+            .map(|&uid| state.current(state.shown(uid)))
+            .collect();
+        // Resolved on the first Delete: the existing folder with the Trash role.
+        let mut trash: Option<String> = None;
         // Sent drafts: deleted on the phone with the next Sync, not this one.
         let mut deferred = HashSet::new();
         // Edited drafts: sent back as a Change (new file references).
@@ -1080,8 +1106,12 @@ impl Session {
                             });
                             held.insert(uid, read);
                         }
+                        // \Flagged after this Change: an edited draft's copy keeps it.
+                        let mut keep_flag =
+                            message.is_some_and(|m| m.flags.iter().any(|f| f == "\\Flagged"));
                         if let Some(flag) = data.and_then(|d| d.child("Email:Flag")) {
                             let flagged = flag.child_text("Email:FlagStatus") == Some("2");
+                            keep_flag = flagged;
                             let _ = store(FlagUpdate {
                                 mode: if flagged {
                                     StoreMode::Add
@@ -1090,6 +1120,11 @@ impl Session {
                                 },
                                 flags: vec!["\\Flagged".into()],
                             });
+                            if flagged {
+                                held_flagged.insert(uid);
+                            } else {
+                                held_flagged.remove(&uid);
+                            }
                         }
                         let send = self.version >= 160 && command.child("Email2:Send").is_some();
                         let edited = (command.child("Email2:Send").is_some() && !send)
@@ -1133,6 +1168,22 @@ impl Session {
                             {
                                 held.remove(&uid);
                                 held.insert(*new, true);
+                                held_flagged.remove(&uid);
+                                // The copy is filed as \Draft \Seen only.
+                                if keep_flag
+                                    && mailbox
+                                        .store_flags(
+                                            folder,
+                                            *new,
+                                            &FlagUpdate {
+                                                mode: StoreMode::Add,
+                                                flags: vec!["\\Flagged".into()],
+                                            },
+                                        )
+                                        .is_ok()
+                                {
+                                    held_flagged.insert(*new);
+                                }
                                 state.aliases.insert(*new, shown);
                                 rebuilt.push(*new);
                             }
@@ -1154,7 +1205,7 @@ impl Session {
                         }
                     }
                     "AirSync:Delete" => {
-                        let trash = "Trash";
+                        let trash = trash.get_or_insert_with(|| trash_folder(mailbox)).as_str();
                         let hard = !deletes_as_moves || folder == trash;
                         if !hard {
                             let moved = mailbox
@@ -1247,6 +1298,7 @@ impl Session {
                 .iter()
                 .map(|m| (m.uid, m.flags.iter().any(|f| f == "\\Seen")))
                 .collect();
+            let present_flagged = flagged_uids(&visible);
             let gone: Vec<u32> = held
                 .keys()
                 .filter(|uid| !present.contains_key(uid) && !deferred.contains(*uid))
@@ -1266,29 +1318,46 @@ impl Session {
                 sent += 1;
             }
             for (&uid, &read) in &present {
-                if let Some(old) = held.get_mut(&uid)
-                    && *old != read
-                {
-                    if sent >= window {
-                        more = true;
-                        break;
-                    }
-                    commands.push(
-                        Element::new("AirSync:Change")
-                            .with(Element::text(
-                                "AirSync:ServerId",
-                                server_id(folder, state.shown(uid)),
-                            ))
-                            .with(
-                                Element::new("AirSync:ApplicationData").with(Element::text(
-                                    "Email:Read",
-                                    if read { "1" } else { "0" },
-                                )),
-                            ),
-                    );
-                    *old = read;
-                    sent += 1;
+                // A rebuilt draft gets one full Change below, not two.
+                let Some(old) = held.get_mut(&uid).filter(|_| !rebuilt.contains(&uid)) else {
+                    continue;
+                };
+                let flagged = present_flagged.contains(&uid);
+                let flag_changed = held_flagged.contains(&uid) != flagged;
+                if *old == read && !flag_changed {
+                    continue;
                 }
+                if sent >= window {
+                    more = true;
+                    break;
+                }
+                let mut data = Element::new("AirSync:ApplicationData");
+                if *old != read {
+                    data.push(Element::text("Email:Read", if read { "1" } else { "0" }));
+                }
+                if flag_changed {
+                    // An empty Flag clears it, as in application_data.
+                    let mut flag = Element::new("Email:Flag");
+                    if flagged {
+                        flag.push(Element::text("Email:FlagStatus", "2"));
+                    }
+                    data.push(flag);
+                }
+                commands.push(
+                    Element::new("AirSync:Change")
+                        .with(Element::text(
+                            "AirSync:ServerId",
+                            server_id(folder, state.shown(uid)),
+                        ))
+                        .with(data),
+                );
+                *old = read;
+                if flagged {
+                    held_flagged.insert(uid);
+                } else {
+                    held_flagged.remove(&uid);
+                }
+                sent += 1;
             }
             for message in visible.iter().filter(|m| rebuilt.contains(&m.uid)) {
                 if sent >= window {
@@ -1305,6 +1374,16 @@ impl Session {
                         ))
                         .with(application_data(&message, &state, folder, self.version)),
                 );
+                // The full item carries Read and Flag: the phone now has them.
+                held.insert(
+                    message.uid,
+                    present.get(&message.uid).copied().unwrap_or(true),
+                );
+                if present_flagged.contains(&message.uid) {
+                    held_flagged.insert(message.uid);
+                } else {
+                    held_flagged.remove(&message.uid);
+                }
                 sent += 1;
             }
             // Newest mail first.
@@ -1330,6 +1409,9 @@ impl Session {
                     message.uid,
                     present.get(&message.uid).copied().unwrap_or(false),
                 );
+                if present_flagged.contains(&message.uid) {
+                    held_flagged.insert(message.uid);
+                }
                 sent += 1;
             }
         }
@@ -1340,9 +1422,11 @@ impl Session {
             in_folder.contains(uid) || held.contains_key(uid) || base.items.contains_key(uid)
         });
         state.previous = Some(base);
+        held_flagged.retain(|uid| held.contains_key(uid));
         state.current = Snapshot {
             key: next,
             items: held,
+            flagged: held_flagged,
         };
         if write_json(&path, &state).is_err() {
             return reply(key, "5");
@@ -2055,13 +2139,17 @@ impl Session {
                 let since = state
                     .filter_days
                     .map(|days| crate::util::unix_now().saturating_sub(days * 86_400));
-                let present: BTreeMap<u32, bool> = snapshot
+                let visible: Vec<&Message> = snapshot
                     .messages
                     .iter()
                     .filter(|m| since.is_none_or(|s| internal_date_secs(&m.internal_date) >= s))
+                    .collect();
+                let present: BTreeMap<u32, bool> = visible
+                    .iter()
                     .map(|m| (m.uid, m.flags.iter().any(|f| f == "\\Seen")))
                     .collect();
-                let changed = present != state.current.items;
+                let changed = present != state.current.items
+                    || flagged_uids(&visible) != state.current.flagged;
                 if let (false, Some(token)) = (changed, token) {
                     tokens.insert(folder.to_string(), token);
                 }
@@ -2545,20 +2633,64 @@ fn sync_status(status: u8) -> Response {
     )
 }
 
-/// Folder type codes (MS-ASCMD 2.2.3.186.3).
-fn folder_type(name: &str) -> u8 {
+/// Folder type codes (MS-ASCMD 2.2.3.186.3) among the account's `folders`:
+/// a default type goes only to the one folder per role the server uses.
+fn folder_type(name: &str, folders: &[String]) -> u8 {
     match name {
         CONTACTS_ID => return 9,
         CALENDAR_ID => return 8,
         _ => {}
     }
-    match name.to_ascii_lowercase().as_str() {
-        "inbox" => 2,
-        "drafts" => 3,
-        "trash" | "deleted items" => 4,
-        "sent" | "sent items" => 5,
-        _ => 12,
+    let Some(wanted) = role(name) else {
+        return 12;
+    };
+    if role_folder(folders, wanted) != Some(name) {
+        return 12;
     }
+    match wanted {
+        Role::Inbox => 2,
+        Role::Drafts => 3,
+        Role::Trash => 4,
+        Role::Sent => 5,
+        Role::Junk | Role::Archive => 12,
+    }
+}
+
+/// The one folder per role the server uses: the canonical name ("Trash",
+/// "Sent", ...) when it exists, else the first folder with that role.
+fn role_folder(folders: &[String], wanted: Role) -> Option<&str> {
+    let canonical = match wanted {
+        Role::Inbox => "INBOX",
+        Role::Sent => "Sent",
+        Role::Drafts => "Drafts",
+        Role::Trash => "Trash",
+        Role::Junk => "Junk",
+        Role::Archive => "Archive",
+    };
+    folders
+        .iter()
+        .find(|name| *name == canonical)
+        .or_else(|| folders.iter().find(|name| role(name) == Some(wanted)))
+        .map(String::as_str)
+}
+
+fn flagged_uids(messages: &[&Message]) -> BTreeSet<u32> {
+    messages
+        .iter()
+        .filter(|m| m.flags.iter().any(|f| f == "\\Flagged"))
+        .map(|m| m.uid)
+        .collect()
+}
+
+/// Where a phone's delete moves mail: the Trash-role folder, else "Trash".
+fn trash_folder(mailbox: &UserMailbox) -> String {
+    let names: Vec<String> = mailbox
+        .entries()
+        .map(|entries| entries.into_iter().map(|e| e.name).collect())
+        .unwrap_or_default();
+    role_folder(&names, Role::Trash)
+        .unwrap_or("Trash")
+        .to_owned()
 }
 
 fn server_id(folder: &str, uid: u32) -> String {
@@ -2770,7 +2902,7 @@ fn application_data(
         if let Some(verb) = verb {
             data.push(Element::text("Email2:LastVerbExecuted", verb));
         }
-        let draft = folder_type(folder) == 3;
+        let draft = role(folder) == Some(Role::Drafts);
         data.push(Element::text(
             "Email2:IsDraft",
             if draft { "1" } else { "0" },
@@ -3617,6 +3749,8 @@ impl Session {
         };
         let _ = std::fs::create_dir_all(&dir);
         let path = self.collection_path(folder);
+        let lock = self.state.collection_lock(&path);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut state: PimCollection = read_json(&path).unwrap_or_default();
         if key == "0" {
             state = PimCollection {
@@ -6838,7 +6972,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             Some("20261120T090000Z")
         );
         assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
-        assert_eq!(folder_type(CALENDAR_ID), 8);
+        assert_eq!(folder_type(CALENDAR_ID, &[]), 8);
 
         // Recurrence and attendees map both ways.
         let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r1\r\nSUMMARY:Standup\r\nDTSTART:20261116T080000Z\r\nRRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,WE,FR;COUNT=10\r\nORGANIZER;CN=Ann:mailto:ann@example.test\r\nATTENDEE;CN=\"Bob B\";ROLE=OPT-PARTICIPANT:mailto:bob@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
@@ -7225,7 +7359,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
             );
         apply_options(&mut state, Some(&options));
         assert_eq!((state.body_type, state.filter_days), (4, Some(7)));
-        assert_eq!(folder_type("INBOX"), 2);
+        assert_eq!(folder_type("INBOX", &["INBOX".to_owned()]), 2);
         assert_eq!(uid_of("INBOX:12", "INBOX"), Some(12));
         assert_eq!(split_id("Work:Projects:9"), Some(("Work:Projects", 9)));
         assert!(!valid_device("../x") && valid_device("ApplF4KX1234"));
@@ -9174,5 +9308,372 @@ DTSTART;TZID=Europe/Vienna:20261102T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             .and_then(|c| c.child("AirSync:Add"))
             .and_then(|a| a.child_text("AirSync:ServerId"));
         assert_eq!(back, Some(id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_retries_send_a_draft_once() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir = root.path().join("mail/example.test/ann/Maildir");
+        crate::maildir::Maildir::create(&maildir).unwrap();
+        crate::maildir::Maildir::create(maildir.join(".Drafts")).unwrap();
+        let session = session_with(root.path(), 161, None);
+        let twin = Session {
+            state: session.state.clone(),
+            address: session.address.clone(),
+            device_dir: session.device_dir.clone(),
+            version: 161,
+            grant: None,
+        };
+        // Deterministic: a Sync waits while its collection's lock is held.
+        let lock = session
+            .state
+            .collection_lock(&session.collection_path("Drafts"));
+        let held = lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let response = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = drafts_request("0", Element::new("AirSync:Commands"));
+                tx.send(twin.sync(Some(&start))).unwrap();
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_millis(300)).is_err(),
+                "waits for the lock"
+            );
+            drop(held);
+            rx.recv().unwrap()
+        });
+        drop(lock);
+        let first = decoded(response).await;
+        let mut key = collection(&first)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        for round in 0..10 {
+            let send = drafts_request(
+                &key,
+                Element::new("AirSync:Commands").with(
+                    Element::new("AirSync:Add")
+                        .with(Element::text("AirSync:ClientId", format!("c{round}")))
+                        .with(
+                            Element::new("AirSync:ApplicationData")
+                                .with(Element::text("Email:To", "bob@example.org"))
+                                .with(Element::text("Email:Subject", "Once"))
+                                .with(
+                                    Element::new("AirSyncBase:Body")
+                                        .with(Element::text("AirSyncBase:Type", "1"))
+                                        .with(Element::text("AirSyncBase:Data", "x")),
+                                ),
+                        )
+                        .with(Element::new("Email2:Send")),
+                ),
+            );
+            // The phone retries with the same SyncKey while the first try runs.
+            let barrier = std::sync::Barrier::new(2);
+            let (one, _two) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| {
+                    barrier.wait();
+                    session.sync(Some(&send))
+                });
+                let b = scope.spawn(|| {
+                    barrier.wait();
+                    twin.sync(Some(&send))
+                });
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            let sent = session.state.outbox.as_ref().unwrap().lock().unwrap().len();
+            assert_eq!(sent, round + 1, "round {round}: sent once");
+            key = collection(&decoded(one).await)
+                .child_text("AirSync:SyncKey")
+                .unwrap()
+                .to_owned();
+        }
+        assert!(
+            session.state.collection_locks.lock().unwrap().len() <= 1,
+            "unheld locks are dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn flags_set_elsewhere_reach_the_phone() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir = root.path().join("mail/example.test/ann/Maildir");
+        crate::maildir::Maildir::create(&maildir)
+            .unwrap()
+            .deliver(
+                b"Subject: flag me\r\n\r\nx\r\n",
+                crate::maildir::MaildirLimits::default(),
+            )
+            .unwrap();
+        let session = test_session(root.path(), None);
+        session.sync(Some(&sync_request("0", None)));
+        let first = decoded(session.sync(Some(&sync_request("1", None)))).await;
+        let id = collection(&first)
+            .child("AirSync:Commands")
+            .and_then(|c| c.child("AirSync:Add"))
+            .and_then(|a| a.child_text("AirSync:ServerId"))
+            .unwrap()
+            .to_owned();
+        let mut key = collection(&first)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let uid = uid_of(&id, "INBOX").unwrap();
+        let folders = ["INBOX".to_owned()];
+        assert!(
+            session
+                .changed_folders(&folders, &mut HashMap::new())
+                .is_empty()
+        );
+        for (mode, status) in [(StoreMode::Add, Some("2")), (StoreMode::Remove, None)] {
+            // As IMAP or webmail would.
+            session
+                .mailbox()
+                .unwrap()
+                .store_flags(
+                    "INBOX",
+                    uid,
+                    &FlagUpdate {
+                        mode,
+                        flags: vec!["\\Flagged".into()],
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                session.changed_folders(&folders, &mut HashMap::new()),
+                folders,
+                "Ping sees the flag change"
+            );
+            let doc = decoded(session.sync(Some(&sync_request(&key, None)))).await;
+            let change = collection(&doc)
+                .child("AirSync:Commands")
+                .and_then(|c| c.child("AirSync:Change"))
+                .unwrap_or_else(|| panic!("{doc:?}"));
+            assert_eq!(change.child_text("AirSync:ServerId"), Some(id.as_str()));
+            let data = change.child("AirSync:ApplicationData").unwrap();
+            // Cleared: an empty Flag element.
+            assert_eq!(
+                data.child("Email:Flag")
+                    .unwrap_or_else(|| panic!("{doc:?}"))
+                    .child_text("Email:FlagStatus"),
+                status
+            );
+            assert!(data.child("Email:Read").is_none(), "read did not change");
+            key = collection(&doc)
+                .child_text("AirSync:SyncKey")
+                .unwrap()
+                .to_owned();
+            assert!(
+                session
+                    .changed_folders(&folders, &mut HashMap::new())
+                    .is_empty()
+            );
+        }
+        // State files written before flags were tracked still load.
+        let old: CollectionState = serde_json::from_str(
+            r#"{"current":{"key":3,"items":{"1":true}},"previous":null,"uid_validity":7,
+                "filter_days":null,"body_type":1,"truncation":null}"#,
+        )
+        .unwrap();
+        assert!(old.current.flagged.is_empty());
+        assert_eq!(old.current.items.get(&1), Some(&true));
+    }
+
+    #[test]
+    fn folder_roles_are_shared() {
+        for (name, kind) in [
+            ("INBOX", 2),
+            ("Drafts", 3),
+            ("Trash", 4),
+            ("Deleted Items", 4),
+            ("Deleted Messages", 4),
+            ("Sent", 5),
+            ("Sent Items", 5),
+            ("Sent Messages", 5),
+            ("Junk", 12),
+            ("Archive", 12),
+            ("Projects", 12),
+        ] {
+            assert_eq!(folder_type(name, &[name.to_owned()]), kind, "{name}");
+        }
+        // One default folder per role: the canonical name wins.
+        let both: Vec<String> = ["Sent", "Sent Messages", "Trash", "Deleted Items"]
+            .map(String::from)
+            .into();
+        assert_eq!(folder_type("Sent", &both), 5);
+        assert_eq!(folder_type("Sent Messages", &both), 12);
+        assert_eq!(folder_type("Trash", &both), 4);
+        assert_eq!(folder_type("Deleted Items", &both), 12);
+    }
+
+    #[tokio::test]
+    async fn deletes_move_to_the_folder_with_the_trash_role() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir = root.path().join("mail/example.test/ann/Maildir");
+        crate::maildir::Maildir::create(&maildir)
+            .unwrap()
+            .deliver(
+                b"Subject: bin me\r\n\r\nx\r\n",
+                crate::maildir::MaildirLimits::default(),
+            )
+            .unwrap();
+        // An Outlook-style account: "Deleted Items", no "Trash".
+        crate::maildir::Maildir::create(maildir.join(".Deleted Items")).unwrap();
+        let session = test_session(root.path(), None);
+        session.sync(Some(&sync_request("0", None)));
+        let first = decoded(session.sync(Some(&sync_request("1", None)))).await;
+        let id = collection(&first)
+            .child("AirSync:Commands")
+            .and_then(|c| c.child("AirSync:Add"))
+            .and_then(|a| a.child_text("AirSync:ServerId"))
+            .unwrap()
+            .to_owned();
+        let key = collection(&first)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let doc = decoded(session.sync(Some(&sync_request(
+            &key,
+            Some(Element::new("AirSync:Commands").with(
+                Element::new("AirSync:Delete").with(Element::text("AirSync:ServerId", id.as_str())),
+            )),
+        ))))
+        .await;
+        assert!(
+            collection(&doc).child("AirSync:Responses").is_none(),
+            "{doc:?}"
+        );
+        assert!(folder_files(&maildir).is_empty());
+        let binned = folder_files(&maildir.join(".Deleted Items"));
+        assert_eq!(binned.len(), 1);
+        assert!(binned[0].contains("Subject: bin me"));
+        assert!(!maildir.join(".Trash").exists());
+    }
+
+    #[tokio::test]
+    async fn flagging_and_editing_a_draft_keeps_the_flag_in_one_change() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir = root.path().join("mail/example.test/ann/Maildir");
+        crate::maildir::Maildir::create(&maildir).unwrap();
+        crate::maildir::Maildir::create(maildir.join(".Drafts")).unwrap();
+        let session = test_session(root.path(), None);
+        session.sync(Some(&drafts_request("0", Element::new("AirSync:Commands"))));
+        let add = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Add")
+                .with(Element::text("AirSync:ClientId", "c1"))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Email:Subject", "A")),
+                ),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request("1", add)))).await;
+        let id = collection(&doc)
+            .child("AirSync:Responses")
+            .and_then(|r| r.child("AirSync:Add"))
+            .and_then(|a| a.child_text("AirSync:ServerId"))
+            .unwrap_or_else(|| panic!("{doc:?}"))
+            .to_owned();
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let change = Element::new("AirSync:Commands").with(
+            Element::new("AirSync:Change")
+                .with(Element::text("AirSync:ServerId", id.as_str()))
+                .with(
+                    Element::new("AirSync:ApplicationData")
+                        .with(Element::text("Email:Subject", "B"))
+                        .with(
+                            Element::new("Email:Flag").with(Element::text("Email:FlagStatus", "2")),
+                        ),
+                ),
+        );
+        let doc = decoded(session.sync(Some(&drafts_request(&key, change)))).await;
+        let commands = collection(&doc)
+            .child("AirSync:Commands")
+            .unwrap_or_else(|| panic!("{doc:?}"));
+        assert_eq!(
+            commands.children.len(),
+            1,
+            "one Change per ServerId: {doc:?}"
+        );
+        let rebuilt = &commands.children[0];
+        assert_eq!(rebuilt.child_text("AirSync:ServerId"), Some(id.as_str()));
+        assert_eq!(
+            rebuilt
+                .child("AirSync:ApplicationData")
+                .and_then(|d| d.child("Email:Flag"))
+                .and_then(|f| f.child_text("Email:FlagStatus")),
+            Some("2")
+        );
+        let stored = session
+            .mailbox()
+            .unwrap()
+            .snapshot("Drafts")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.messages.len(), 1);
+        assert!(
+            stored.messages[0].flags.iter().any(|f| f == "\\Flagged"),
+            "the edited copy keeps \\Flagged"
+        );
+        let key = collection(&doc)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        let next = decoded(session.sync(Some(&drafts_request(
+            &key,
+            Element::new("AirSync:Commands"),
+        ))))
+        .await;
+        assert!(
+            collection(&next).child("AirSync:Commands").is_none(),
+            "nothing left to sync: {next:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deletes_in_a_second_trash_folder_move_to_trash() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir = root.path().join("mail/example.test/ann/Maildir");
+        crate::maildir::Maildir::create(&maildir).unwrap();
+        crate::maildir::Maildir::create(maildir.join(".Trash")).unwrap();
+        crate::maildir::Maildir::create(maildir.join(".Deleted Items"))
+            .unwrap()
+            .deliver(
+                b"Subject: old bin\r\n\r\nx\r\n",
+                crate::maildir::MaildirLimits::default(),
+            )
+            .unwrap();
+        let session = test_session(root.path(), None);
+        let request = |key: &str, commands: Option<Element>| {
+            let mut request = sync_request(key, commands);
+            request.children[0].children[0].children[1] =
+                Element::text("AirSync:CollectionId", "Deleted Items");
+            request
+        };
+        session.sync(Some(&request("0", None)));
+        let first = decoded(session.sync(Some(&request("1", None)))).await;
+        let id = collection(&first)
+            .child("AirSync:Commands")
+            .and_then(|c| c.child("AirSync:Add"))
+            .and_then(|a| a.child_text("AirSync:ServerId"))
+            .unwrap_or_else(|| panic!("{first:?}"))
+            .to_owned();
+        let key = collection(&first)
+            .child_text("AirSync:SyncKey")
+            .unwrap()
+            .to_owned();
+        decoded(session.sync(Some(&request(
+            &key,
+            Some(Element::new("AirSync:Commands").with(
+                Element::new("AirSync:Delete").with(Element::text("AirSync:ServerId", id.as_str())),
+            )),
+        ))))
+        .await;
+        // Trash is the folder phones delete into; this one is not erased.
+        assert!(folder_files(&maildir.join(".Deleted Items")).is_empty());
+        let binned = folder_files(&maildir.join(".Trash"));
+        assert_eq!(binned.len(), 1);
+        assert!(binned[0].contains("Subject: old bin"));
     }
 }

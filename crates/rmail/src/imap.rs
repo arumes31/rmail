@@ -5226,14 +5226,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 entry.attributes.push("\\Subscribed".to_owned());
             }
             // RFC 6154 roles by conventional folder name, and RFC 3348 children.
-            let role = match entry.name.to_ascii_lowercase().as_str() {
-                "sent" | "sent items" | "sent messages" => Some("\\Sent"),
-                "drafts" => Some("\\Drafts"),
-                "trash" | "deleted items" | "deleted messages" => Some("\\Trash"),
-                "junk" | "spam" | "junk e-mail" => Some("\\Junk"),
-                "archive" | "archives" => Some("\\Archive"),
-                _ => None,
-            };
+            let role = crate::user_mailbox::role(&entry.name).and_then(|role| role.special_use());
             // RFC 6154 5.1: the SPECIAL-USE selection lists role folders only.
             if options.select_special && role.is_none() {
                 continue;
