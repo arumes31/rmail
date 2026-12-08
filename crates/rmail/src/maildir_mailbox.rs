@@ -969,12 +969,15 @@ impl MaildirMailbox {
         // Keyword letters index each folder's own `dovecot-keywords`: map
         // them by name, all before any file moves so a full table fails clean.
         let same = source.maildir.root() == target.root();
-        let selected: Vec<(u32, &MaildirEntry)> = source
+        let mut selected: Vec<(u32, &MaildirEntry)> = source
             .entries
             .iter()
             .filter(|(uid, _)| wanted.contains(uid))
             .map(|(uid, entry)| (*uid, entry))
             .collect();
+        // Listed by file name: in source UID order the target UIDs ascend
+        // with them, so COPYUID's two sets still correspond when normalised.
+        selected.sort_unstable_by_key(|(uid, _)| *uid);
         let names: Vec<&str> = if same {
             Vec::new()
         } else {
@@ -2342,6 +2345,32 @@ mod tests {
             (handled.len(), map.unwrap().pairs.len(), files()),
             (2, 2, 2)
         );
+    }
+
+    #[test]
+    fn copied_messages_get_target_uids_in_source_uid_order() {
+        let (_root, mut mailbox, _maildir) = mailbox();
+        let inbox = mailbox.root.join("new");
+        // UID 1 sorts after UID 2 by file name.
+        fs::write(inbox.join("1700000000.b.host"), b"Subject: b\r\n\r\nb\r\n").unwrap();
+        mailbox.snapshot("INBOX").unwrap();
+        fs::write(inbox.join("1700000000.a.host"), b"Subject: a\r\n\r\na\r\n").unwrap();
+        let uids: Vec<u32> = mailbox
+            .snapshot("INBOX")
+            .unwrap()
+            .unwrap()
+            .messages
+            .iter()
+            .map(|message| message.uid)
+            .collect();
+        assert_eq!(uids.len(), 2);
+        mailbox.create_mailbox("Archive").unwrap();
+        let (_, map) = mailbox
+            .copy_mapped("INBOX", &uids, "Archive", false)
+            .unwrap();
+        let mut pairs = map.unwrap().pairs;
+        pairs.sort_unstable();
+        assert!(pairs[0].1 < pairs[1].1, "{pairs:?}");
     }
 
     #[test]

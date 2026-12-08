@@ -340,6 +340,10 @@ impl UserMailbox {
             pairs.push((message.uid, self.append(to, &message.raw, &message.flags)?));
             copied.push(message.uid);
         }
+        // For COPYUID (Mailbox::copy_mapped).
+        if let Some(recorded) = self.copy_pairs.as_mut() {
+            recorded.extend_from_slice(&pairs);
+        }
         if self.annotations.is_some()
             && let (Some(source), Some(target)) = (self.uid_validity(from)?, self.uid_validity(to)?)
         {

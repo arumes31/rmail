@@ -3903,6 +3903,8 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     authenticator: A,
     state: SessionState,
     selected: Option<SelectedMailbox>,
+    /// The selected mailbox was found recreated; the BYE is still to be sent.
+    recreated: bool,
     /// Tag of a running IDLE; input then only ends it with DONE.
     idling: Option<String>,
     idle_line: Vec<u8>,
@@ -4023,6 +4025,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             authenticator,
             state: SessionState::NotAuthenticated,
             selected: None,
+            recreated: false,
             idling: None,
             idle_line: Vec::new(),
             pending_auth: None,
@@ -4310,6 +4313,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 .trim()
                 .eq_ignore_ascii_case("DONE");
             responses.extend(self.mailbox_updates());
+            if self.recreated {
+                return vec![self.bye_recreated()];
+            }
             responses.push(if done {
                 tagged_ok(&tag, "IDLE terminated")
             } else {
@@ -4319,7 +4325,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         self.decoder.push(bytes);
         if let Some(pending) = self.pending_fetch.take() {
-            responses.extend(self.fetch_from(pending));
+            let out = self.fetch_from(pending);
+            if self.recreated {
+                responses.push(self.bye_recreated());
+                return responses;
+            }
+            responses.extend(out);
             if self.pending_fetch.is_some() {
                 self.output_paused = true;
                 return responses;
@@ -4357,7 +4368,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             };
             match event {
                 DecodeEvent::Command(raw) => {
-                    responses.extend(self.dispatch(raw));
+                    let out = self.dispatch(raw);
+                    if self.recreated {
+                        responses.push(self.bye_recreated());
+                        break;
+                    }
+                    responses.extend(out);
                     if self.pending_fetch.is_some() {
                         // The rest of this FETCH goes before any later command.
                         self.output_paused = true;
@@ -5128,7 +5144,18 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         self.selected = None;
         self.state = SessionState::Logout;
-        Some(vec![untagged("BYE Mailbox recreated")])
+        self.recreated = true;
+        Some(Vec::new())
+    }
+
+    /// The BYE for [`Self::uid_validity_changed`]: it replaces the output of
+    /// the command or poll that noticed it, and no further input is read.
+    fn bye_recreated(&mut self) -> Vec<u8> {
+        self.recreated = false;
+        self.decoder.clear();
+        self.pending_fetch = None;
+        self.idling = None;
+        BYE_RECREATED.to_vec()
     }
 
     /// Name and read-only state of the selected mailbox, without copying
@@ -5397,6 +5424,17 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     /// Changes to the selected mailbox while idling, or the events a NOTIFY
     /// SET asked for (RFC 5465 4: IDLE then sends exactly those).
     pub fn idle_poll(&mut self) -> Vec<Vec<u8>> {
+        if self.state == SessionState::Logout {
+            return Vec::new();
+        }
+        let out = self.poll_updates();
+        if self.recreated {
+            return vec![self.bye_recreated()];
+        }
+        out
+    }
+
+    fn poll_updates(&mut self) -> Vec<Vec<u8>> {
         if self.notify.is_some() {
             return self.notify_poll(self.idling.is_some());
         }
@@ -6912,7 +6950,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     /// `* n FETCH (UID u FLAGS (...) MODSEQ (m))` for messages this session
     /// just changed, read back so the new mod-sequences are reported.
     fn modseq_updates(&mut self, mailbox: &str, changed: &[(u32, u32)]) -> Vec<Vec<u8>> {
-        let Ok(Some(snapshot)) = self.listing(mailbox, self.mailbox.change_token(mailbox)) else {
+        let Ok(Some(snapshot)) = self.mailbox.snapshot(mailbox) else {
             return Vec::new();
         };
         let by_uid: std::collections::HashMap<u32, &Message> =
@@ -7346,10 +7384,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             let highest = self
                 .selected
                 .as_ref()
-                .and_then(|s| {
-                    let token = self.mailbox.change_token(&s.name);
-                    self.listing(&s.name, token).ok().flatten()
-                })
+                .and_then(|s| self.mailbox.snapshot(&s.name).ok().flatten())
                 .map(|s| s.highest_modseq)
                 .filter(|h| *h > 0 && !gone.is_empty() && done.starts_with("EXPUNGE"));
             out.push(match highest {
@@ -7458,10 +7493,19 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 .copy_mapped(&selected.name, &uids, &destination, remove)
             {
                 Ok(handled) => handled,
-                Err(MailboxError::NotFound) => {
-                    return vec![tagged_no(&tag, "[TRYCREATE] Mailbox does not exist")];
+                // The EXISTS already announced (`out`) still goes out.
+                // shortcut: a MOVE that failed part way leaves the moved
+                // messages unreported until the next poll expunges them.
+                Err(error) => {
+                    out.push(tagged_no(
+                        &tag,
+                        match error {
+                            MailboxError::NotFound => "[TRYCREATE] Mailbox does not exist",
+                            error => mailbox_error_text(error),
+                        },
+                    ));
+                    return out;
                 }
-                Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
             };
         let handled: HashSet<u32> = handled.into_iter().collect();
         // Annotations copied along are this session's own change.
@@ -9211,6 +9255,9 @@ fn bad_state(tag: &str) -> Vec<u8> {
     tagged_bad(tag, "Command not valid in this state")
 }
 
+/// Sent when the selected mailbox's UIDVALIDITY changed; ends the session.
+const BYE_RECREATED: &[u8] = b"* BYE Mailbox recreated\r\n";
+
 /// `user@domain`, or the bare login when the passdb gave no domain.
 fn account_name(user: &AuthenticatedUser) -> String {
     match user.domain.as_deref() {
@@ -9775,6 +9822,10 @@ where
             .map_err(|_| "imap session worker failed")?;
             session = returned;
             write_units(&mut stream, &mut deflate, updates).await?;
+            // A poll can end the session (BYE: mailbox recreated).
+            if session.state() == SessionState::Logout {
+                break;
+            }
         }
         // RFC 3501 5.4: at least 30 minutes of inactivity before logout.
         let wait = if session.wants_poll() {
@@ -10198,6 +10249,100 @@ mod tests {
             snapshot.messages[0].flags.is_empty(),
             "new message untouched"
         );
+    }
+
+    #[test]
+    fn after_the_recreated_bye_nothing_is_sent_and_no_input_is_read() {
+        // (QRESYNC, commands sent once the folder was recreated.)
+        let cases = [
+            (true, "d UID STORE 1 +FLAGS (\\Deleted)\r\ne NOOP\r\n"),
+            (true, "d UID SEARCH ALL\r\n"),
+            (false, "d SEARCH ALL\r\ne NOOP\r\n"),
+            (false, "d NOOP\r\n"),
+            (false, "d UID FETCH 1 FLAGS\r\n"),
+        ];
+        let start = |qresync: bool| {
+            let mut mailbox = InMemoryMailbox::new();
+            assert!(mailbox.add_mailbox("INBOX"));
+            assert!(mailbox.add_mailbox("Box"));
+            mailbox.add_message("Box", &[], "", b"Subject: old\r\n\r\nold\r\n".to_vec());
+            let mut session = memory_session(mailbox);
+            if qresync {
+                assert!(memory_reply(&mut session, "b ENABLE QRESYNC\r\n").contains("b OK"));
+            }
+            assert!(memory_reply(&mut session, "c SELECT Box\r\n").contains("c OK"));
+            session
+        };
+        let recreate = |session: &mut MemorySession| {
+            session.mailbox.delete_mailbox("Box").unwrap();
+            assert!(session.mailbox.add_mailbox("Box"));
+            session
+                .mailbox
+                .add_message("Box", &[], "", b"Subject: new\r\n\r\nnew\r\n".to_vec());
+        };
+        for (qresync, input) in cases {
+            let mut session = start(qresync);
+            recreate(&mut session);
+            assert_eq!(
+                memory_reply(&mut session, input),
+                "* BYE Mailbox recreated\r\n",
+                "{input}"
+            );
+            assert_eq!(session.state(), SessionState::Logout);
+            assert!(memory_reply(&mut session, "f NOOP\r\n").is_empty());
+            let snapshot = session.mailbox.snapshot("Box").unwrap().unwrap();
+            assert!(snapshot.messages[0].flags.is_empty(), "{input}");
+        }
+        // IDLE: DONE with a pipelined command, and a poll while idling.
+        let mut idle = start(false);
+        assert_eq!(memory_reply(&mut idle, "i IDLE\r\n"), "+ idling\r\n");
+        recreate(&mut idle);
+        assert_eq!(
+            memory_reply(&mut idle, "DONE\r\nj NOOP\r\n"),
+            "* BYE Mailbox recreated\r\n"
+        );
+        let mut polled = start(false);
+        assert_eq!(memory_reply(&mut polled, "i IDLE\r\n"), "+ idling\r\n");
+        recreate(&mut polled);
+        assert_eq!(polled.idle_poll(), [BYE_RECREATED.to_vec()]);
+        assert_eq!(polled.state(), SessionState::Logout);
+        assert!(polled.idle_poll().is_empty());
+    }
+
+    #[test]
+    fn with_qresync_a_failed_select_still_reports_closed() {
+        let mut mailbox = InMemoryMailbox::new();
+        assert!(mailbox.add_mailbox("INBOX"));
+        let mut session = memory_session(mailbox);
+        assert!(memory_reply(&mut session, "b ENABLE QRESYNC\r\n").contains("b OK"));
+        assert!(memory_reply(&mut session, "c SELECT INBOX\r\n").contains("c OK"));
+        let missing = memory_reply(&mut session, "d SELECT Missing\r\n");
+        assert_eq!(
+            missing,
+            "* OK [CLOSED] Previous mailbox closed\r\nd NO [NONEXISTENT] Mailbox does not exist\r\n"
+        );
+        // Nothing selected any more: no second CLOSED.
+        let again = memory_reply(&mut session, "e SELECT Missing\r\n");
+        assert!(!again.contains("CLOSED"), "{again}");
+    }
+
+    #[test]
+    fn with_qresync_move_reports_copyuid_before_vanished() {
+        let mut mailbox = InMemoryMailbox::new();
+        assert!(mailbox.add_mailbox("INBOX"));
+        assert!(mailbox.add_mailbox("Archive"));
+        for _ in 0..3 {
+            mailbox.add_message("INBOX", &[], "", b"Subject: m\r\n\r\nm\r\n".to_vec());
+        }
+        let mut session = memory_session(mailbox);
+        assert!(memory_reply(&mut session, "b ENABLE QRESYNC\r\n").contains("b OK"));
+        assert!(memory_reply(&mut session, "c SELECT INBOX\r\n").contains("c OK"));
+        let moved = memory_reply(&mut session, "d UID MOVE 1,3 Archive\r\n");
+        assert!(
+            moved.contains("* OK [COPYUID 2 1,3 1:2] Moved UIDs\r\n* VANISHED 1,3\r\n"),
+            "{moved}"
+        );
+        assert!(moved.contains("d OK MOVE completed"), "{moved}");
     }
 
     #[test]
