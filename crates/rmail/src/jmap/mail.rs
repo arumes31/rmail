@@ -182,14 +182,14 @@ pub(super) fn mailbox_name(id: &str) -> Option<String> {
 
 /// RFC 8621 role by conventional folder name, like the IMAP LIST roles.
 fn role(name: &str) -> Option<&'static str> {
-    Some(match name.to_ascii_lowercase().as_str() {
-        "inbox" => "inbox",
-        "sent" | "sent items" | "sent messages" => "sent",
-        "drafts" => "drafts",
-        "trash" | "deleted items" | "deleted messages" => "trash",
-        "junk" | "spam" | "junk e-mail" => "junk",
-        "archive" | "archives" => "archive",
-        _ => return None,
+    use crate::user_mailbox::Role;
+    Some(match crate::user_mailbox::role(name)? {
+        Role::Inbox => "inbox",
+        Role::Sent => "sent",
+        Role::Drafts => "drafts",
+        Role::Trash => "trash",
+        Role::Junk => "junk",
+        Role::Archive => "archive",
     })
 }
 
