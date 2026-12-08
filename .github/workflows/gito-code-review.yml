@@ -60,6 +60,17 @@ jobs:
         with:
           python-version: '3.13'
 
+      # The hash lock comes from the base branch, so a PR cannot change what runs with the key.
+      - name: Check out the Gito lock file from the base branch
+        if: steps.configuration.outputs.ready == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: gito-lock
+          sparse-checkout: .github/gito/requirements.txt
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Install Gito
         id: install
         if: steps.configuration.outputs.ready == 'true'
@@ -67,7 +78,8 @@ jobs:
         shell: bash
         run: |
           python -m venv "$RUNNER_TEMP/gito-venv"
-          "$RUNNER_TEMP/gito-venv/bin/python" -m pip install --disable-pip-version-check 'gito.bot==4.5.0'
+          "$RUNNER_TEMP/gito-venv/bin/python" -m pip install --disable-pip-version-check \
+            --require-hashes --only-binary=:all: -r gito-lock/.github/gito/requirements.txt
           "$RUNNER_TEMP/gito-venv/bin/gito" --help > /dev/null
           echo 'Gito 4.5.0 is installed; Strix model and key are configured. Reviews are advisory.' >> "$GITHUB_STEP_SUMMARY"
 
