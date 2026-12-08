@@ -545,7 +545,15 @@ impl Mailbox for MaildirMailbox {
         uid: u32,
         update: &FlagUpdate,
     ) -> Result<Option<Vec<String>>, MailboxError> {
-        let Some((maildir, entry)) = self.find_entry(mailbox, uid)? else {
+        // The cached UID map: a loop over many UIDs lists the folder once.
+        let Some(directory) = self.mailbox_directory(mailbox)? else {
+            return Ok(None);
+        };
+        let maildir = Maildir::open(directory).map_err(|_| MailboxError::Unavailable)?;
+        let Some(entry) = self
+            .current_path(mailbox, uid)?
+            .and_then(|path| maildir.entry_at(&path, self.maildir_limits()))
+        else {
             return Ok(None);
         };
         self.apply_flags(&maildir, &entry, update).map(Some)
@@ -569,13 +577,7 @@ impl Mailbox for MaildirMailbox {
         {
             return Ok(Some(flags));
         }
-        let Some(entry) = self
-            .current_path(mailbox, message.uid)?
-            .and_then(|path| maildir.entry_at(&path, self.maildir_limits()))
-        else {
-            return Ok(None);
-        };
-        self.apply_flags(&maildir, &entry, update).map(Some)
+        self.store_flags(mailbox, message.uid, update)
     }
 
     /// One listing without building and sorting a message per file.
@@ -1383,6 +1385,42 @@ mod tests {
         let maildir = Maildir::create(&path).unwrap();
         let mailbox = MaildirMailbox::open(&path, MaildirMailboxLimits::default()).unwrap();
         (root, mailbox, maildir)
+    }
+
+    #[test]
+    fn store_flags_by_uid_follows_its_own_renames() {
+        let (_root, mut mailbox, maildir) = mailbox();
+        for body in [b"one".as_slice(), b"two"] {
+            maildir.deliver(body, MaildirLimits::default()).unwrap();
+        }
+        let uids: Vec<u32> = mailbox
+            .snapshot("INBOX")
+            .unwrap()
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| m.uid)
+            .collect();
+        let add = |flag: &str| FlagUpdate {
+            mode: StoreMode::Add,
+            flags: vec![flag.into()],
+        };
+        // The second store finds the file the first one renamed; the cached
+        // map still serves the other UID.
+        mailbox
+            .store_flags("INBOX", uids[0], &add("\\Seen"))
+            .unwrap()
+            .unwrap();
+        let flags = mailbox
+            .store_flags("INBOX", uids[0], &add("\\Flagged"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(flags, vec!["\\Flagged".to_owned(), "\\Seen".to_owned()]);
+        let flags = mailbox
+            .store_flags("INBOX", uids[1], &add("\\Seen"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(flags, vec!["\\Seen".to_owned()]);
     }
 
     #[test]

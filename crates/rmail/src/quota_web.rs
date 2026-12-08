@@ -213,6 +213,8 @@ async fn set_user(
     if !crate::quota_store::deliverable(&body.address) {
         return error_response(QuotaWebError::InvalidRequest);
     }
+    // Stored as delivery resolves it, so every lookup matches one entry.
+    let address = crate::maildir_sink::quota_address(&body.address);
     let _edit = state.edit.lock().await;
     let mut config = match load_or_default(&state.store) {
         Ok(config) => config,
@@ -220,15 +222,15 @@ async fn set_user(
     };
     config
         .users
-        .retain(|(known, _)| !known.eq_ignore_ascii_case(&body.address));
-    config.users.push((body.address.clone(), body.limit_bytes));
+        .retain(|(known, _)| crate::maildir_sink::quota_address(known) != address);
+    config.users.push((address.clone(), body.limit_bytes));
     if config.validate().is_err() {
         return error_response(QuotaWebError::InvalidRequest);
     }
-    if let Err(error) = state.store.save_config(&config) {
-        return error_response(error.into());
+    if let Err(error) = save(&state, config) {
+        return error_response(error);
     }
-    ok(json!({"user": body.address, "limit_bytes": body.limit_bytes}))
+    ok(json!({"user": address, "limit_bytes": body.limit_bytes}))
 }
 
 async fn remove_user(
@@ -250,14 +252,15 @@ async fn remove_user(
         Err(error) => return error_response(error),
     };
     let before = config.users.len();
+    let wanted = crate::maildir_sink::quota_address(&address);
     config
         .users
-        .retain(|(known, _)| !known.eq_ignore_ascii_case(&address));
+        .retain(|(known, _)| crate::maildir_sink::quota_address(known) != wanted);
     if config.users.len() == before {
         return error_response(QuotaWebError::MissingEntry);
     }
-    if let Err(error) = state.store.save_config(&config) {
-        return error_response(error.into());
+    if let Err(error) = save(&state, config) {
+        return error_response(error);
     }
     ok(json!({"removed_user": address}))
 }
@@ -282,8 +285,8 @@ async fn set_domain(
     if config.validate().is_err() {
         return error_response(QuotaWebError::InvalidRequest);
     }
-    if let Err(error) = state.store.save_config(&config) {
-        return error_response(error.into());
+    if let Err(error) = save(&state, config) {
+        return error_response(error);
     }
     ok(json!({"domain": body.domain, "limit_bytes": body.limit_bytes}))
 }
@@ -308,8 +311,8 @@ async fn remove_domain(
     if config.domains.len() == before {
         return error_response(QuotaWebError::MissingEntry);
     }
-    if let Err(error) = state.store.save_config(&config) {
-        return error_response(error.into());
+    if let Err(error) = save(&state, config) {
+        return error_response(error);
     }
     ok(json!({"removed_domain": domain}))
 }
@@ -331,8 +334,8 @@ async fn set_warn(
     if config.validate().is_err() {
         return error_response(QuotaWebError::InvalidRequest);
     }
-    if let Err(error) = state.store.save_config(&config) {
-        return error_response(error.into());
+    if let Err(error) = save(&state, config) {
+        return error_response(error);
     }
     ok(json!({"warn_percent": body.warn_percent}))
 }
@@ -353,6 +356,14 @@ async fn refresh(State(state): State<Arc<QuotaWebState>>, headers: HeaderMap) ->
         Ok(Err(error)) => error_response(error.into()),
         Err(_) => error_response(QuotaWebError::Scan),
     }
+}
+
+/// Persist `config` and make it the live one: delivery and user writes
+/// apply it from their next session or write, without a restart.
+fn save(state: &QuotaWebState, config: QuotaConfig) -> Result<(), QuotaWebError> {
+    state.store.save_config(&config)?;
+    crate::maildir_sink::install_store_quota(&state.mail_root, Arc::new(config));
+    Ok(())
 }
 
 fn load_or_default(store: &QuotaStore) -> Result<QuotaConfig, QuotaWebError> {
@@ -599,6 +610,44 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn quota_edits_apply_to_delivery_without_a_restart() {
+        use crate::lmtp::{DeliveryResult, RecipientSink};
+        let root = tempfile::tempdir().unwrap();
+        let (state, store) = state(root.path());
+        let delivery = crate::lmtp_server::LocalDelivery::open(
+            root.path().join("mail"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let router = state.router();
+        let set = |limit: u64| {
+            let body = format!(r#"{{"address":"Alice@Example.TEST.","limit_bytes":{limit}}}"#);
+            request("POST", "/api/v1/admin/quota/user", Some(&body), Some(TOKEN))
+        };
+        let deliver = || {
+            delivery
+                .sink()
+                .unwrap()
+                .deliver("alice@example.test", &[b'x'; 50])
+        };
+
+        assert_eq!(call(&router, set(10)).await.0, StatusCode::OK);
+        // Stored the way delivery resolves the address.
+        assert_eq!(
+            store.load_config().unwrap().users,
+            vec![("alice@example.test".to_owned(), 10)]
+        );
+        assert!(matches!(deliver(), DeliveryResult::Failed(f) if f.code == 452));
+        assert_eq!(call(&router, set(10_000)).await.0, StatusCode::OK);
+        assert_eq!(deliver(), DeliveryResult::Delivered);
+        assert_eq!(call(&router, set(20)).await.0, StatusCode::OK);
+        assert!(matches!(deliver(), DeliveryResult::Failed(f) if f.code == 452));
     }
 
     #[tokio::test]
