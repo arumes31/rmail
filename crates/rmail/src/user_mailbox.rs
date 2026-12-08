@@ -315,21 +315,6 @@ impl UserMailbox {
         self.active.as_mut().ok_or(MailboxError::NotFound)
     }
 
-    /// [`Mailbox::copy`] that also hands out the `(source UID, target UID)`
-    /// pairs (empty when the backend could not tell them).
-    pub fn copy_mapped(
-        &mut self,
-        from: &str,
-        uids: &[u32],
-        to: &str,
-        remove: bool,
-    ) -> Result<(Vec<u32>, CopyPairs), MailboxError> {
-        self.copy_pairs = Some(Vec::new());
-        let copied = self.copy(from, uids, to, remove);
-        let pairs = self.copy_pairs.take().unwrap_or_default();
-        Ok((copied?, pairs))
-    }
-
     /// COPY out of a shared mailbox: read each message there, append it here.
     fn copy_from_shared(
         &mut self,
@@ -354,6 +339,10 @@ impl UserMailbox {
             source.load_body(&folder, &mut message)?;
             pairs.push((message.uid, self.append(to, &message.raw, &message.flags)?));
             copied.push(message.uid);
+        }
+        // For COPYUID (Mailbox::copy_mapped).
+        if let Some(recorded) = self.copy_pairs.as_mut() {
+            recorded.extend_from_slice(&pairs);
         }
         if self.annotations.is_some()
             && let (Some(source), Some(target)) = (self.uid_validity(from)?, self.uid_validity(to)?)
@@ -798,6 +787,19 @@ impl Mailbox for UserMailbox {
             .set_subscribed(name, subscribed)
     }
 
+    fn copy_mapped(
+        &mut self,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+        remove: bool,
+    ) -> Result<(Vec<u32>, CopyPairs), MailboxError> {
+        self.copy_pairs = Some(Vec::new());
+        let copied = self.copy(from, uids, to, remove);
+        let pairs = self.copy_pairs.take().unwrap_or_default();
+        Ok((copied?, pairs))
+    }
+
     fn copy(
         &mut self,
         from: &str,
@@ -889,12 +891,46 @@ impl Mailbox for UserMailbox {
     }
 }
 
-/// The conventional Trash names IMAP LIST marks as `\Trash`.
+/// Special-use role of a folder, from its conventional name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Inbox,
+    Sent,
+    Drafts,
+    Trash,
+    Junk,
+    Archive,
+}
+
+impl Role {
+    /// RFC 6154 attribute IMAP LIST shows (INBOX has none).
+    pub(crate) fn special_use(self) -> Option<&'static str> {
+        Some(match self {
+            Role::Inbox => return None,
+            Role::Sent => "\\Sent",
+            Role::Drafts => "\\Drafts",
+            Role::Trash => "\\Trash",
+            Role::Junk => "\\Junk",
+            Role::Archive => "\\Archive",
+        })
+    }
+}
+
+/// The one folder-name -> role mapping IMAP, JMAP and ActiveSync share.
+pub(crate) fn role(name: &str) -> Option<Role> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "inbox" => Role::Inbox,
+        "sent" | "sent items" | "sent messages" => Role::Sent,
+        "drafts" => Role::Drafts,
+        "trash" | "deleted items" | "deleted messages" => Role::Trash,
+        "junk" | "spam" | "junk e-mail" => Role::Junk,
+        "archive" | "archives" => Role::Archive,
+        _ => return None,
+    })
+}
+
 fn is_trash(mailbox: &str) -> bool {
-    matches!(
-        mailbox.to_ascii_lowercase().as_str(),
-        "trash" | "deleted items" | "deleted messages"
-    )
+    role(mailbox) == Some(Role::Trash)
 }
 
 pub(crate) fn valid_user(value: &str) -> bool {

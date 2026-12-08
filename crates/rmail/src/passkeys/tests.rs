@@ -341,7 +341,7 @@ async fn register_then_sign_in_with_a_soft_authenticator() {
         B64.encode(&key.credential_id)
     );
 
-    let (request, options) = service.login_start(Kind::Admin, 10).unwrap();
+    let (request, options) = service.login_start_from(Kind::Admin, None, 10).unwrap();
     assert!(options.get("mediation").is_none());
     assert!(
         options["publicKey"]["allowCredentials"]
@@ -365,7 +365,7 @@ async fn register_then_sign_in_with_a_soft_authenticator() {
         Err(PasskeyError::Expired)
     );
     // ... and against a new challenge the signature does not match.
-    let (request, _) = service.login_start(Kind::Admin, 13).unwrap();
+    let (request, _) = service.login_start_from(Kind::Admin, None, 13).unwrap();
     assert_eq!(
         service
             .login_finish(Kind::Admin, &request, &assertion, 14)
@@ -380,7 +380,7 @@ async fn a_cloned_authenticator_with_an_old_counter_is_refused() {
     let (service, _) = service();
     let mut key = enroll(&service, Kind::Admin, "ops").await;
     for _ in 0..2 {
-        let (request, options) = service.login_start(Kind::Admin, 10).unwrap();
+        let (request, options) = service.login_start_from(Kind::Admin, None, 10).unwrap();
         let assertion = key.assert(&options, ORIGIN);
         service
             .login_finish(Kind::Admin, &request, &assertion, 11)
@@ -388,7 +388,7 @@ async fn a_cloned_authenticator_with_an_old_counter_is_refused() {
             .unwrap();
     }
     key.counter = 1; // the clone signs with counter 2, already seen
-    let (request, options) = service.login_start(Kind::Admin, 20).unwrap();
+    let (request, options) = service.login_start_from(Kind::Admin, None, 20).unwrap();
     let assertion = key.assert(&options, ORIGIN);
     assert_eq!(
         service
@@ -403,7 +403,7 @@ async fn wrong_origin_kind_owner_or_expired_requests_are_refused() {
     let (service, _) = service();
     let mut key = enroll(&service, Kind::Admin, "ops").await;
     // Another origin (phishing site) does not verify.
-    let (request, options) = service.login_start(Kind::Admin, 0).unwrap();
+    let (request, options) = service.login_start_from(Kind::Admin, None, 0).unwrap();
     let assertion = key.assert(&options, "https://evil.example.org");
     assert_eq!(
         service
@@ -412,7 +412,7 @@ async fn wrong_origin_kind_owner_or_expired_requests_are_refused() {
         Err(PasskeyError::Rejected)
     );
     // An admin passkey does not open a mailbox (separate credentials).
-    let (request, options) = service.login_start(Kind::Mailbox, 0).unwrap();
+    let (request, options) = service.login_start_from(Kind::Mailbox, None, 0).unwrap();
     let assertion = key.assert(&options, ORIGIN);
     assert_eq!(
         service
@@ -421,7 +421,7 @@ async fn wrong_origin_kind_owner_or_expired_requests_are_refused() {
         Err(PasskeyError::Unknown)
     );
     // A request id of the other kind is refused.
-    let (request, options) = service.login_start(Kind::Admin, 0).unwrap();
+    let (request, options) = service.login_start_from(Kind::Admin, None, 0).unwrap();
     let assertion = key.assert(&options, ORIGIN);
     assert_eq!(
         service
@@ -430,7 +430,7 @@ async fn wrong_origin_kind_owner_or_expired_requests_are_refused() {
         Err(PasskeyError::Expired)
     );
     // Expired after the TTL.
-    let (request, options) = service.login_start(Kind::Admin, 0).unwrap();
+    let (request, options) = service.login_start_from(Kind::Admin, None, 0).unwrap();
     let assertion = key.assert(&options, ORIGIN);
     let late = CHALLENGE_TTL.as_millis() as u64;
     assert_eq!(
@@ -848,10 +848,10 @@ async fn sign_in_option_flooding_does_not_evict_a_registration() {
     let mut key = SoftKey::new();
     let (register, options) = service.register_start(Kind::Admin, "ops", 0).await.unwrap();
     let credential = key.register(&options, ORIGIN);
-    let (admin_login, admin_options) = service.login_start(Kind::Admin, 0).unwrap();
+    let (admin_login, admin_options) = service.login_start_from(Kind::Admin, None, 0).unwrap();
     // The open sign-in endpoint of the mailbox side, flooded past the bound.
     for _ in 0..=MAX_PENDING {
-        service.login_start(Kind::Mailbox, 0).unwrap();
+        service.login_start_from(Kind::Mailbox, None, 0).unwrap();
     }
     service
         .register_finish(Kind::Admin, "ops", &register, "Laptop", &credential, 1)
@@ -868,7 +868,7 @@ async fn sign_in_option_flooding_does_not_evict_a_registration() {
     // Flooding admin sign-in options leaves registrations alone too.
     let (register, options) = service.register_start(Kind::Admin, "ops", 3).await.unwrap();
     for _ in 0..=MAX_PENDING {
-        service.login_start(Kind::Admin, 3).unwrap();
+        service.login_start_from(Kind::Admin, None, 3).unwrap();
     }
     let credential = SoftKey::new().register(&options, ORIGIN);
     service
