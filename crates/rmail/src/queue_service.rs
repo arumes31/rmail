@@ -1013,9 +1013,7 @@ body
         let server = spawn_smtp(&["alice@example.test"]);
         let local = LocalRoute {
             directory: Arc::new(LocalDomain),
-            delivery: Arc::new(
-                LocalDelivery::open(mail.clone(), None, None, None, None, None).unwrap(),
-            ),
+            delivery: Arc::new(LocalDelivery::open(mail.clone(), None, None, None, None).unwrap()),
         };
         let service =
             QueueService::new(spool, Arc::new(resolver()), client(server.port()), config())
@@ -1080,7 +1078,7 @@ ORGANIZER:mailto:ann@local.test\r\nATTENDEE:mailto:room@local.test\r\nEND:VEVENT
         let local = LocalRoute {
             directory: Arc::new(Rooms),
             delivery: Arc::new(
-                LocalDelivery::open(mail.clone(), None, None, None, None, None)
+                LocalDelivery::open(mail.clone(), None, None, None, None)
                     .unwrap()
                     .with_dav_root(dav.clone()),
             ),

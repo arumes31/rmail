@@ -67,7 +67,6 @@ pub struct HomeDelivery {
 /// shared by the LMTP listener and the queue worker's local route.
 pub struct LocalDelivery {
     mail_root: PathBuf,
-    quota: Option<Arc<crate::quota_report::QuotaConfig>>,
     aliases: Option<Arc<crate::alias_resolver::AliasResolver>>,
     alias_forwarder: Option<Arc<dyn AliasForwarder + Send + Sync>>,
     sieve: Option<Arc<SieveLibrary>>,
@@ -80,25 +79,15 @@ pub struct LocalDelivery {
 
 impl LocalDelivery {
     /// Load and validate every store once; an invalid store fails startup.
+    /// Quotas are the ones installed for `mail_root`
+    /// ([`crate::maildir_sink::install_store_quota`]), read per delivery.
     pub fn open(
         mail_root: PathBuf,
-        quota_store: Option<PathBuf>,
         alias_store: Option<PathBuf>,
         alias_forwarder: Option<Arc<dyn AliasForwarder + Send + Sync>>,
         sieve_store: Option<PathBuf>,
         home: Option<HomeDelivery>,
     ) -> Result<Self, &'static str> {
-        let quota = match quota_store {
-            Some(path) => {
-                let store = crate::quota_store::QuotaStore::open(path)
-                    .map_err(|_| "LMTP quota store is unavailable")?;
-                let config = store
-                    .load_config()
-                    .map_err(|_| "LMTP quota configuration is invalid")?;
-                Some(Arc::new(config))
-            }
-            None => None,
-        };
         let aliases = match alias_store {
             Some(path) => {
                 let store =
@@ -119,7 +108,6 @@ impl LocalDelivery {
         };
         let delivery = Self {
             mail_root,
-            quota,
             aliases,
             alias_forwarder,
             sieve,
@@ -167,12 +155,9 @@ impl LocalDelivery {
     pub fn sink(&self) -> Result<MaildirSink, &'static str> {
         let sink = MaildirSink::new(&self.mail_root, MaildirLimits::default())
             .map_err(|_| "LMTP Maildir root is unavailable")?;
-        let sink = match &self.quota {
-            Some(config) => sink
-                .with_quota_config(config)
-                .map_err(|_| "LMTP quota configuration is invalid")?,
-            None => sink,
-        };
+        // The live operator quotas, read per delivery: admin edits also
+        // reach connections that stay open.
+        let sink = sink.with_live_quotas();
         let sink = match &self.aliases {
             Some(resolver) => sink.with_alias_resolver((**resolver).clone()),
             None => sink,
@@ -218,9 +203,15 @@ pub async fn serve(
     registry: Option<Arc<crate::connection_registry::ConnectionRegistry>>,
     stop: watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
+    if let Some(path) = quota_store {
+        let config = crate::quota_store::QuotaStore::open(path)
+            .map_err(|_| "LMTP quota store is unavailable")?
+            .load_config()
+            .map_err(|_| "LMTP quota configuration is invalid")?;
+        crate::maildir_sink::install_store_quota(&mail_root, Arc::new(config));
+    }
     let delivery = Arc::new(LocalDelivery::open(
         mail_root,
-        quota_store,
         alias_store,
         alias_forwarder,
         sieve_store,
@@ -466,8 +457,7 @@ mod tests {
     #[tokio::test]
     async fn lmtp_allow_refuses_peers_outside_the_list() {
         let (_root, mail_root) = root();
-        let delivery =
-            Arc::new(LocalDelivery::open(mail_root, None, None, None, None, None).unwrap());
+        let delivery = Arc::new(LocalDelivery::open(mail_root, None, None, None, None).unwrap());
         for (acl, expected) in [("10.0.0.0/8", "554 "), ("127.0.0.1", "220 ")] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();

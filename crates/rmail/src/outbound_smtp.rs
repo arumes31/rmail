@@ -473,7 +473,7 @@ impl SmtpClient {
         if message.len() > self.limits.max_message_bytes {
             return DomainDelivery {
                 target: None,
-                statuses: statuses(
+                statuses: statuses_for_accepted(
                     recipients,
                     RecipientOutcome::Failed,
                     "5.3.4 message too large",
@@ -490,7 +490,7 @@ impl SmtpClient {
         if usable == 0 && !plan.targets.is_empty() {
             return DomainDelivery {
                 target: None,
-                statuses: statuses(
+                statuses: statuses_for_accepted(
                     recipients,
                     RecipientOutcome::Failed,
                     "5.4.6 MX loops back to this host",
@@ -539,7 +539,7 @@ impl SmtpClient {
                             Err(SessionFailure::Permanent(reason)) => {
                                 return DomainDelivery {
                                     target: Some(target.host.clone()),
-                                    statuses: statuses(
+                                    statuses: statuses_for_accepted(
                                         recipients,
                                         RecipientOutcome::Failed,
                                         &reason,
@@ -582,7 +582,11 @@ impl SmtpClient {
                         Err(SessionFailure::Permanent(reason)) => {
                             return DomainDelivery {
                                 target: Some(target.host.clone()),
-                                statuses: statuses(recipients, RecipientOutcome::Failed, &reason),
+                                statuses: statuses_for_accepted(
+                                    recipients,
+                                    RecipientOutcome::Failed,
+                                    &reason,
+                                ),
                             };
                         }
                         Err(SessionFailure::Retryable(reason)) => {
@@ -592,7 +596,11 @@ impl SmtpClient {
                     Err(SessionFailure::Permanent(reason)) => {
                         return DomainDelivery {
                             target: Some(target.host.clone()),
-                            statuses: statuses(recipients, RecipientOutcome::Failed, &reason),
+                            statuses: statuses_for_accepted(
+                                recipients,
+                                RecipientOutcome::Failed,
+                                &reason,
+                            ),
                         };
                     }
                     Err(SessionFailure::Retryable(reason)) => keep_reason(&mut last_reason, reason),
@@ -601,7 +609,7 @@ impl SmtpClient {
         }
         DomainDelivery {
             target: None,
-            statuses: statuses(recipients, RecipientOutcome::Deferred, &last_reason),
+            statuses: statuses_for_accepted(recipients, RecipientOutcome::Deferred, &last_reason),
         }
     }
 
@@ -1188,7 +1196,7 @@ async fn deliver_job_within(
                             .filter(|recipient| domain_of(&recipient.address) == domain.domain)
                             .map(|recipient| recipient.address.clone())
                             .collect();
-                        statuses.extend(self::statuses(
+                        statuses.extend(statuses_for_accepted(
                             &recipients,
                             RecipientOutcome::Deferred,
                             "4.7.5 no MX host matches the MTA-STS policy",
@@ -1289,14 +1297,6 @@ fn failure_statuses(
     recipients: &[String],
 ) -> Vec<RecipientStatus> {
     let (outcome, status) = failure.status();
-    statuses(recipients, outcome, status)
-}
-
-fn statuses(
-    recipients: &[String],
-    outcome: RecipientOutcome,
-    status: &str,
-) -> Vec<RecipientStatus> {
     statuses_for_accepted(recipients, outcome, status)
 }
 

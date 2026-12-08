@@ -118,10 +118,12 @@ pub fn parse_policy(text: &str) -> Option<Policy> {
                 max_age = Some(value.parse::<u64>().ok()?.min(MAX_MAX_AGE_SECS));
             }
             "mx" => {
+                // A fully qualified `mx1.example.com.` is valid: drop one root dot first.
+                let value = value.strip_suffix('.').unwrap_or(value);
                 if mx.len() >= MAX_MX_PATTERNS || !valid_pattern(value) {
                     return None;
                 }
-                mx.push(value.trim_end_matches('.').to_ascii_lowercase());
+                mx.push(value.to_ascii_lowercase());
             }
             _ => {}
         }
@@ -513,6 +515,18 @@ pub(crate) mod tests {
     }
 
     const ENFORCE: &str = "version: STSv1\r\nmode: enforce\r\nmx: mail.example.com\r\nmx: *.example.net\r\nmax_age: 86400\r\n";
+
+    #[test]
+    fn fully_qualified_mx_patterns_keep_the_policy() {
+        let policy = parse_policy(
+            "version: STSv1\r\nmode: enforce\r\nmx: MX1.example.com.\r\nmx: *.example.net.\r\nmax_age: 60\r\n",
+        )
+        .unwrap();
+        assert_eq!(policy.mx, vec!["mx1.example.com", "*.example.net"]);
+        assert!(
+            parse_policy("version: STSv1\r\nmode: enforce\r\nmx: a..\r\nmax_age: 60\r\n").is_none()
+        );
+    }
 
     #[test]
     fn parses_policies_and_rejects_malformed_ones() {

@@ -274,10 +274,17 @@ pub async fn run(args: &[OsString]) -> Result<(), String> {
 /// Persisted report after a successful refresh (library helper for callers that
 /// already have a store and mail root).
 pub fn refresh_state(store: &QuotaStore, mail_root: &Path) -> Result<QuotaReport, QuotaStoreError> {
-    let config = match store.load_config() {
-        Ok(config) => config,
-        Err(QuotaStoreError::Missing) => QuotaConfig::default(),
-        Err(error) => return Err(error),
+    // CLI edits (`rmail quota set-user`) go live with the next refresh; the
+    // edit lock keeps it from installing over a concurrent API save.
+    let config = {
+        let _edit = crate::maildir_sink::quota_edit_lock();
+        let config = match store.load_config() {
+            Ok(config) => config,
+            Err(QuotaStoreError::Missing) => QuotaConfig::default(),
+            Err(error) => return Err(error),
+        };
+        crate::maildir_sink::install_store_quota(mail_root, std::sync::Arc::new(config.clone()));
+        config
     };
     let report = report(mail_root, &config, ReportLimits::default())
         .map_err(|_| QuotaStoreError::InvalidRoot)?;

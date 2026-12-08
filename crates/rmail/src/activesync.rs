@@ -3171,12 +3171,34 @@ pub(crate) fn strip_bcc(mime: &[u8]) -> (Vec<u8>, Vec<String>) {
 pub(crate) fn addresses(value: &str) -> Vec<String> {
     crate::imap_mime::split_addresses(value)
         .iter()
-        .filter_map(|item| crate::dkim::addr_spec(item))
-        .map(|address| address.trim().to_ascii_lowercase())
+        // "team: a@b, c@d;" -> the members (the `;` is already a separator).
+        .map(|item| match group_colon(item) {
+            Some(colon) => &item[colon + 1..],
+            None => item.as_str(),
+        })
+        .filter_map(crate::dkim::addr_spec)
+        .map(|address| address.trim().trim_end_matches('.').to_ascii_lowercase())
         .filter(|address| {
             address.contains('@') && !address.contains([' ', '"', ',']) && address.len() <= 320
         })
         .collect()
+}
+
+/// The `:` ending a group's display name (`"Support: EU": a@b`): the first
+/// one outside quotes, before any `<` or `@`.
+fn group_colon(item: &str) -> Option<usize> {
+    let (mut quoted, mut escaped) = (false, false);
+    for (index, c) in item.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ':' if !quoted => return Some(index),
+            '<' | '@' if !quoted => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// GAL results per Search (MS-ASCMD caps a Range at 100) and rows scanned.

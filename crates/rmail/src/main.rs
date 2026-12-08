@@ -122,7 +122,8 @@ async fn serve() -> Result<(), String> {
             );
         }
     }
-    // User writes (IMAP APPEND/COPY, Sent/Drafts copies) obey the delivery quotas.
+    // The one live quota config: local delivery and user writes (IMAP
+    // APPEND/COPY, Sent/Drafts copies) read it; admin edits replace it.
     if let Some(dir) = std::env::var_os("QUOTA_STORE_DIR") {
         let config = rmail::quota_store::QuotaStore::open(std::path::PathBuf::from(dir))
             .and_then(|store| store.load_config())
@@ -1419,7 +1420,6 @@ async fn serve() -> Result<(), String> {
                     delivery: std::sync::Arc::new(
                         rmail::lmtp_server::LocalDelivery::open(
                             layout.mail.clone(),
-                            quota_store.clone(),
                             alias_store.clone(),
                             alias_forwarder.clone(),
                             sieve_store.clone(),
