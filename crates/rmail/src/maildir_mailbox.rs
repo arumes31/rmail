@@ -2489,7 +2489,7 @@ mod tests {
             .store_flags_at("INBOX", &snapshot.messages[2], &update)
             .unwrap()
             .unwrap();
-        assert!(flags.contains(&"\\Flagged".to_owned()), "{flags:?}");
+        assert!(flags.contains(&"\\Flagged".to_owned()));
         // The next snapshot drops the map.
         mailbox.snapshot("INBOX").unwrap();
         assert_eq!(cached(&mailbox), None);
