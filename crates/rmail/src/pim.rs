@@ -340,8 +340,12 @@ fn trigger_minutes(params: &str, value: &str) -> Option<i64> {
     if params.contains("VALUE=DATE-TIME") || params.contains("RELATED=END") {
         return None;
     }
+    // Bounded as before (100 000 weeks): the minutes stay exact as JSON numbers.
+    const MAX_SECONDS: i64 = 100_000 * 604_800;
     let seconds = crate::freebusy::duration_secs(&value.to_ascii_uppercase())?;
-    (seconds <= 0).then_some(-seconds / 60)
+    (-MAX_SECONDS..=0)
+        .contains(&seconds)
+        .then_some(-seconds / 60)
 }
 
 /// Longest reminder offered: four weeks before.
@@ -1048,12 +1052,12 @@ fn file_events(text: &str, owner: &str, file: &str, from: &str, to: &str) -> Vec
             out.push(value);
             continue;
         };
-        let length = crate::freebusy::end_length(text, event);
+        let length = crate::freebusy::event_length(text, event);
         for at in starts {
             let mut occurrence = value.clone();
             occurrence["start"] = json!(iso(&format_ics(at, utc)));
-            occurrence["end"] = match length.and_then(|l| shift(at, l)) {
-                Some(end) => json!(iso(&format_ics(end, utc))),
+            occurrence["end"] = match length.and_then(|l| l.end_value(text, event, at, utc)) {
+                Some(end) => json!(iso(&end)),
                 None => json!(""),
             };
             out.push(occurrence);
@@ -4043,6 +4047,9 @@ DTEND;TZID=Europe/Vienna:20261116T101500\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         assert_eq!(trigger_minutes("", "PT5M"), None);
         assert_eq!(trigger_minutes("", "-PT5"), None);
         assert_eq!(trigger_minutes("", "garbage"), None);
+        assert_eq!(trigger_minutes("", "-P100000W"), Some(100_000 * 10_080));
+        assert_eq!(trigger_minutes("", "-P100001W"), None);
+        assert_eq!(trigger_minutes("", "-P9999999999999999W"), None);
         for (minutes, trigger) in [(0, "PT0S"), (15, "-PT15M"), (60, "-PT1H"), (1440, "-P1D")] {
             let block = alarm_block(minutes);
             assert!(
@@ -4571,6 +4578,20 @@ EXDATE;TZID=Europe/Vienna:20261109T100000,20261116T100000\r\nEND:VEVENT\r\nEND:V
         let series = fixed.replace("EXDATE", "RRULE:FREQ=WEEKLY;COUNT=1\r\nX-EXDATE");
         let events = file_events(&series, "a@x.test", "a.ics", "2026-11-01", "2026-11-03");
         assert_eq!(events[0]["end"], "2026-11-02T12:00:00");
+        // A series with DURATION only, or all-day without DTEND, has an end.
+        for (props, end) in [
+            (
+                "DTSTART;TZID=Europe/Vienna:20261102T100000\r\nDURATION:PT30M",
+                "2026-11-02T10:30:00",
+            ),
+            ("DTSTART;VALUE=DATE:20261102", "2026-11-03"),
+        ] {
+            let text = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:d\r\n{props}\r\nRRULE:FREQ=DAILY;COUNT=1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            let events = file_events(&text, "a@x.test", "d.ics", "2026-11-01", "2026-11-03");
+            assert_eq!(events[0]["end"], end, "{props}");
+        }
         assert_eq!(fixed.matches("BEGIN:VTIMEZONE").count(), 2);
         assert_eq!(fixed.matches("TZID:Europe/Vienna\r\n").count(), 1);
         assert_eq!(fixed.matches("TZID:America/New_York\r\n").count(), 1);

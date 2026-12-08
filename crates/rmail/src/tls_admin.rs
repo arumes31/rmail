@@ -161,11 +161,28 @@ impl TlsUploader {
             }
             _ => cert.to_vec(),
         };
-        let mut files = vec![(self.files.cert_file.as_path(), cert_bytes.as_slice(), 0o644)];
+        // Without TLS_KEY_FILE the key lives in the certificate file (load
+        // reads both from it): one private file holds both.
+        let single = self.files.key_file == self.files.cert_file;
+        let mut cert_bytes = cert_bytes;
+        if single {
+            if !cert_bytes.ends_with(b"\n") {
+                cert_bytes.push(b'\n');
+            }
+            cert_bytes.extend_from_slice(key);
+        }
+        let cert_mode = if single { 0o600 } else { 0o644 };
+        let mut files = vec![(
+            self.files.cert_file.as_path(),
+            cert_bytes.as_slice(),
+            cert_mode,
+        )];
         if let (Some(chain), Some(path)) = (chain, self.files.chain_file.as_ref()) {
             files.push((path.as_path(), chain, 0o644));
         }
-        files.push((self.files.key_file.as_path(), key, 0o600));
+        if !single {
+            files.push((self.files.key_file.as_path(), key, 0o600));
+        }
         // All written and synced before the first rename: never a mismatched pair.
         crate::util::write_atomic_all(&files).map_err(io_error)?;
         Ok(TlsUploadResult {
@@ -387,6 +404,31 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn one_file_for_certificate_and_key_holds_both() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tls.pem");
+        let files = TlsFiles {
+            cert_file: path.clone(),
+            key_file: path.clone(),
+            chain_file: None,
+            policy: rmail_config::TlsPolicy::default(),
+        };
+        let material = material();
+        let result = make_uploader(files.clone())
+            .apply(&TlsUploadRequest {
+                cert_pem: material.cert.clone(),
+                key_pem: material.key.clone(),
+                chain_pem: Some(material.chain.clone()),
+                combined: true,
+            })
+            .unwrap();
+        assert_eq!(result.files_written, 1);
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains(&material.cert) && written.contains(&material.key));
+        rmail_tls::load_pem(&files).unwrap();
     }
 
     #[test]

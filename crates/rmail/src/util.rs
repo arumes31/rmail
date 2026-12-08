@@ -59,28 +59,72 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
 
 /// [`write_atomic`] for files that belong together (a certificate and its
 /// key): every temp file is written and synced before the first rename, so
-/// a full disk or a write error replaces none of them.
+/// a full disk or a write error replaces none of them; a rename that fails
+/// puts the files already replaced back. The paths must differ.
 pub fn write_atomic_all(files: &[(&Path, &[u8], u32)]) -> io::Result<()> {
+    write_atomic_all_before_rename(files, || {})
+}
+
+fn write_atomic_all_before_rename(
+    files: &[(&Path, &[u8], u32)],
+    before_rename: impl FnOnce(),
+) -> io::Result<()> {
+    if files
+        .iter()
+        .enumerate()
+        .any(|(i, (path, _, _))| files[..i].iter().any(|(other, _, _)| other == path))
+    {
+        return Err(io::Error::other("the same file twice in one atomic write"));
+    }
     let mut staged = Vec::with_capacity(files.len());
+    let mut backups = Vec::with_capacity(files.len());
+    let cleanup = |paths: &[std::path::PathBuf]| {
+        for path in paths {
+            let _ = fs::remove_file(path);
+        }
+    };
     for (path, bytes, mode) in files {
         match stage(path, bytes, *mode) {
             Ok(temp) => staged.push(temp),
             Err(error) => {
-                for temp in &staged {
-                    let _ = fs::remove_file(temp);
-                }
+                cleanup(&staged);
                 return Err(error);
             }
         }
     }
+    // The old files, kept until every rename is done.
+    for (path, _, _) in files {
+        let backup = if path.exists() {
+            let backup = temp_path(path, "bak")?;
+            if let Err(error) =
+                fs::hard_link(path, &backup).or_else(|_| fs::copy(path, &backup).map(drop))
+            {
+                cleanup(&staged);
+                cleanup(&backups.iter().flatten().cloned().collect::<Vec<_>>());
+                return Err(error);
+            }
+            Some(backup)
+        } else {
+            None
+        };
+        backups.push(backup);
+    }
+    before_rename();
+    let all_backups: Vec<_> = backups.iter().flatten().cloned().collect();
     for (index, (temp, (path, _, _))) in staged.iter().zip(files).enumerate() {
         if let Err(error) = fs::rename(temp, path) {
-            for temp in &staged[index..] {
-                let _ = fs::remove_file(temp);
+            for ((done, _, _), backup) in files[..index].iter().zip(&backups) {
+                let _ = match backup {
+                    Some(backup) => fs::rename(backup, done),
+                    None => fs::remove_file(done),
+                };
             }
+            cleanup(&staged[index..]);
+            cleanup(&all_backups);
             return Err(error);
         }
     }
+    cleanup(&all_backups);
     for (path, _, _) in files {
         if let Some(parent) = path.parent() {
             sync_dir(parent);
@@ -89,9 +133,20 @@ pub fn write_atomic_all(files: &[(&Path, &[u8], u32)]) -> io::Result<()> {
     Ok(())
 }
 
+/// A unique hidden name beside `path`: `.<name>.<pid>.<n>.<suffix>`.
+fn temp_path(path: &Path, suffix: &str) -> io::Result<std::path::PathBuf> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    Ok(parent.join(format!(".{name}.{}.{counter}.{suffix}", std::process::id())))
+}
+
 /// A synced same-directory temp file holding `bytes`, to be renamed to `path`.
 fn stage(path: &Path, bytes: &[u8], mode: u32) -> io::Result<std::path::PathBuf> {
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
     if let Ok(metadata) = fs::symlink_metadata(path)
         && (metadata.file_type().is_symlink() || !metadata.is_file())
     {
@@ -101,12 +156,7 @@ fn stage(path: &Path, bytes: &[u8], mode: u32) -> io::Result<std::path::PathBuf>
     if !parent.is_dir() {
         return Err(io::ErrorKind::NotFound.into());
     }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(".{name}.{}.{counter}.tmp", std::process::id()));
+    let temp = temp_path(path, "tmp")?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -147,6 +197,40 @@ pub fn sync_dir(_path: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_later_rename_puts_the_earlier_files_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key, new) = (
+            dir.path().join("cert"),
+            dir.path().join("key"),
+            dir.path().join("new"),
+        );
+        fs::write(&cert, "old cert").unwrap();
+        fs::write(&key, "old key").unwrap();
+        let files: [(&Path, &[u8], u32); 3] = [
+            (&cert, b"new cert", 0o644),
+            (&new, b"new file", 0o644),
+            (&key, b"new key", 0o600),
+        ];
+        // The key path turns into a non-empty directory: its rename fails.
+        let result = write_atomic_all_before_rename(&files, || {
+            fs::remove_file(&key).unwrap();
+            fs::create_dir(&key).unwrap();
+            fs::write(key.join("x"), "x").unwrap();
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&cert).unwrap(), "old cert");
+        assert!(!new.exists());
+        let leftovers = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .count();
+        assert_eq!(leftovers, 0);
+        assert!(write_atomic_all(&[(&cert, b"a", 0o644), (&cert, b"b", 0o644)]).is_err());
+        assert_eq!(fs::read_to_string(&cert).unwrap(), "old cert");
+    }
 
     #[test]
     fn civil_days_round_trip() {

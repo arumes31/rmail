@@ -355,11 +355,26 @@ pub(crate) fn decode_entities(text: &str) -> String {
         let decoded = rest.get(1..window_end).and_then(|window| {
             let end = window.find(';')?;
             let name = &window[..end];
+            // Digits only (`from_str_radix` would take a leading `+`).
+            let number = |digits: &str, radix: u32| {
+                digits
+                    .chars()
+                    .all(|c| c.is_digit(radix))
+                    .then(|| u32::from_str_radix(digits, radix).ok())
+                    .flatten()
+                    .and_then(char::from_u32)
+                    // NUL and other C0 controls (not tab, line feed) are a space.
+                    .map(|c| match c {
+                        '\t' | '\n' => c,
+                        c if c < ' ' => ' ',
+                        c => c,
+                    })
+            };
             let character =
                 if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
-                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    number(hex, 16)
                 } else if let Some(decimal) = name.strip_prefix('#') {
-                    decimal.parse().ok().and_then(char::from_u32)
+                    number(decimal, 10)
                 } else {
                     match name {
                         "amp" => Some('&'),
@@ -489,6 +504,12 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b1--\r\n";
         let parts = parts_from_message(message, &envelope());
         assert_eq!(parts.body_text.as_deref(), Some("Verify your & account"));
         assert!(!parts.html_only);
+    }
+
+    #[test]
+    fn entities_need_digits_and_controls_become_spaces() {
+        assert_eq!(decode_entities("a&#0;b&#x1B;c&#9;d&#10;e"), "a b c\td\ne");
+        assert_eq!(decode_entities("&#+65; &#x+41; &#65;"), "&#+65; &#x+41; A");
     }
 
     #[test]

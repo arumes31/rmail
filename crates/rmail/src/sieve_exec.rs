@@ -278,10 +278,11 @@ pub(crate) fn html_lines(html: &str) -> String {
         "blockquote",
     ];
     let mut out = String::with_capacity(html.len() / 2);
-    // Source line ends are spaces in HTML; only tags break lines.
+    // Source line ends (also `&#10;`) are spaces in HTML; only tags break lines.
     let text = |out: &mut String, text: &str| {
         out.extend(
-            text.chars()
+            crate::antispam::mime::decode_entities(text)
+                .chars()
                 .map(|c| if c == '\r' || c == '\n' { ' ' } else { c }),
         );
     };
@@ -319,9 +320,8 @@ pub(crate) fn html_lines(html: &str) -> String {
         }
     }
     text(&mut out, rest);
-    let decoded = crate::antispam::mime::decode_entities(&out);
     let mut lines: Vec<String> = Vec::new();
-    for line in decoded.split('\n') {
+    for line in out.split('\n') {
         let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
         let blank_before = lines.last().is_none_or(String::is_empty);
         if !line.is_empty() || !blank_before {
@@ -519,7 +519,12 @@ fn relation_holds(value: &str, key: &str, op: crate::sieve::RelationOp) -> bool 
 }
 
 fn check_options(options: &MatchOptions) -> Result<(), EvalError> {
-    if options.relation.is_some() || options.comparator == Comparator::AsciiNumeric {
+    // `:index` / `:last` (RFC 5260) parse, but evaluation would ignore them.
+    if options.relation.is_some()
+        || options.comparator == Comparator::AsciiNumeric
+        || options.index.is_some()
+        || options.last
+    {
         return Err(EvalError::Unsupported);
     }
     if options.match_type == MatchType::Regex {
@@ -1324,6 +1329,8 @@ currentdate :zone \"+0000\" :value \"lt\" \"iso8601\" \"{end}\") {{ discard; }}\
             html_text("<p>&#82;efund &#x26; &amp;lt;</p>"),
             "Refund & &lt;"
         );
+        // A decoded line feed is a space, not a new line.
+        assert_eq!(html_text("<p>a&#10;b&#x0A;c</p>"), "a b c");
     }
 
     #[test]
@@ -1349,6 +1356,8 @@ currentdate :zone \"+0000\" :value \"lt\" \"iso8601\" \"{end}\") {{ discard; }}\
         for source in [
             "require [\"regex\"];\nif header :regex \"subject\" \"x\" { keep; }\n",
             "require [\"relational\"];\nif header :value \"gt\" \"subject\" \"x\" { keep; }\n",
+            "require [\"index\"];\nif header :index 2 \"received\" \"x\" { keep; }\n",
+            "require [\"index\"];\nif header :index 1 :last \"received\" \"x\" { keep; }\n",
         ] {
             assert_eq!(
                 check_supported(&script(source)),

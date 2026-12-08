@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Toolchain
         run: rustup show active-toolchain
@@ -41,6 +43,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: cargo-deny
@@ -53,6 +57,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Contract tests, fresh database per test
         run: umask 022 && sh scripts/test-pg-contracts.sh
@@ -66,6 +72,8 @@ jobs:
       CHALLTESTSRV_IMAGE: ghcr.io/letsencrypt/pebble-challtestsrv@sha256:0152c8cb506e2ecba2900ed47d23932e27e3e6575a7d2c8ef93c7719ee3dea4c
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Start Pebble and pebble-challtestsrv
         # Host network: every name resolves to 127.0.0.1, where the test
@@ -79,7 +87,7 @@ jobs:
           docker rm pebble-files
           cp "$RUNNER_TEMP/pebble/certs/pebble.minica.pem" "$RUNNER_TEMP/pebble.minica.pem"
           # Only the 90-day profile: Pebble picks one at random, and the
-          # 6-day "shortlived" one is inside the test's 7-day renewal window.
+          # 6-day "shortlived" one is inside the test's 8-day renewal window.
           jq 'del(.pebble.profiles.shortlived)' "$RUNNER_TEMP/pebble/config/pebble-config.json" \
             > "$RUNNER_TEMP/pebble-config.json"
           docker run -d --name pebble --network host \
@@ -112,6 +120,8 @@ jobs:
       RSPAMD_IMAGE: rspamd/rspamd:4.2@sha256:ab8e9525fc5a0b77fc18138be4cea0b13e08b1679eb9268ef50579637e2ab206
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: rspamadm configtest
         run: |
           grep -qF "image: $RSPAMD_IMAGE" compose.yaml || { echo "RSPAMD_IMAGE differs from compose.yaml"; exit 1; }
@@ -127,6 +137,8 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Release build
         run: cargo build --workspace --locked --release
@@ -139,6 +151,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: llvm-tools
         run: rustup component add llvm-tools-preview
@@ -164,6 +178,7 @@ jobs:
         with:
           # scripts/version.sh counts the commits.
           fetch-depth: 0
+          persist-credentials: false
       - name: Playwright smoke tests (device lab, Chromium)
         run: |
           version=$(sh scripts/version.sh)

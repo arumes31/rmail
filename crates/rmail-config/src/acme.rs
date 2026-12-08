@@ -233,8 +233,15 @@ pub(crate) fn acme_config(
         .ok_or_else(|| error("ACME_DNS_RESOLVER", "must be an IP address and port"))?;
     let propagation_timeout_secs =
         bounded(lookup, "ACME_DNS_PROPAGATION_TIMEOUT_SECS", 300, 10, 3600)?;
-    // At least 8: renewal starts before the 7-day expiry alert does.
-    let renew_before_days = bounded(lookup, "ACME_RENEW_BEFORE_DAYS", 30, 8, 60)?;
+    let mut renew_before_days = bounded(lookup, "ACME_RENEW_BEFORE_DAYS", 30, 1, 60)?;
+    // Renewal starts before the 7-day expiry alert; 1..7 (valid before) still start.
+    if renew_before_days < MIN_RENEW_BEFORE_DAYS {
+        eprintln!(
+            "rmail: warning: ACME_RENEW_BEFORE_DAYS={renew_before_days} is inside the 7-day \
+             certificate alert; using {MIN_RENEW_BEFORE_DAYS}"
+        );
+        renew_before_days = MIN_RENEW_BEFORE_DAYS;
+    }
     Ok(Some(AcmeConfig {
         directory_url,
         email,
@@ -313,6 +320,9 @@ fn secret(
         (None, None) => Err(error(field, "is required for the selected DNS provider")),
     }
 }
+
+/// Fewest renewal days: one more than the certificate alert's 7.
+const MIN_RENEW_BEFORE_DAYS: u64 = 8;
 
 fn bounded(
     lookup: &impl Fn(&str) -> Option<String>,
