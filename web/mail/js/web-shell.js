@@ -213,12 +213,6 @@ const saved = storage("get");
 
 // Side effects, run once by web.js after every module has loaded.
 export function boot() {
-  // Older versions kept these for everyone at this browser; now per address.
-  try {
-    for (const key of ["rmail.contacts.groups", "rmail.todo.lists", "rmail.todo.list", "rmail.web.collapsed"]) window.localStorage.removeItem(key);
-  } catch (_) {
-    // Blocked storage: nothing was kept.
-  }
   window.setInterval(() => {
     if (Date.now() - streamSeen > 60000) pollNewMail();
     else if (++pollTicks % 5 === 0) pollNewMail(true);

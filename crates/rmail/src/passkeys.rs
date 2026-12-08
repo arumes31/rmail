@@ -553,16 +553,11 @@ impl PasskeyService {
         }
     }
 
-    /// Request options for a discoverable sign-in (no user name involved).
-    /// webauthn-rs 0.6 requests user verification (`Required`) here and its
-    /// finish step refuses an assertion without the UV flag, which is why a
-    /// passkey sign-in counts as both factors. Recheck on a major upgrade.
-    pub fn login_start(&self, kind: Kind, now_ms: u64) -> Result<(String, Value), PasskeyError> {
-        self.login_start_from(kind, None, now_ms)
-    }
-
-    /// [`Self::login_start`] for a request from `client`, which holds at
-    /// most [`MAX_PENDING_PER_CLIENT`] pending sign-ins.
+    /// Request options for a discoverable sign-in (no user name involved)
+    /// from `client`, which holds at most [`MAX_PENDING_PER_CLIENT`] pending
+    /// sign-ins. webauthn-rs 0.6 requests user verification (`Required`) here
+    /// and its finish step refuses an assertion without the UV flag, which is
+    /// why a passkey sign-in counts as both factors. Recheck on a major upgrade.
     pub fn login_start_from(
         &self,
         kind: Kind,
@@ -843,7 +838,7 @@ async fn admin_register_start(
     let password = body.password.map(zeroize::Zeroizing::new);
     if let Err(error) = state
         .sessions
-        .confirm_factors(
+        .confirm_factors_with_code(
             state.lookup.as_ref(),
             &owner,
             password.as_deref().map(String::as_bytes),

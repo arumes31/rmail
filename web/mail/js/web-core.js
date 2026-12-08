@@ -96,9 +96,24 @@ export function userSetting(key, value) {
   return localSetting(`${key}:${state.address.toLowerCase()}`, value);
 }
 
-// The address is known now: store what waited for it.
+// Older versions kept these for everyone at this browser; now per address.
+const SHARED_USER_SETTINGS = ["rmail.contacts.groups", "rmail.todo.lists", "rmail.todo.list", COLLAPSED_KEY];
+
+// The address is known now: adopt what an older version kept for this
+// browser (without overwriting the address's own), then store what waited.
 export function flushUserSettings() {
   if (!state.address) return;
+  for (const key of SHARED_USER_SETTINGS) {
+    const old = localSetting(key);
+    if (old === null) continue;
+    // A failed write (quota) keeps the old copy for the next sign-in.
+    if (userSetting(key) === null && userSetting(key, old) !== old) continue;
+    try {
+      window.localStorage.removeItem(key);
+    } catch (_) {
+      // Blocked storage: nothing was kept.
+    }
+  }
   for (const [key, value] of pendingUserSettings) userSetting(key, value);
   pendingUserSettings.clear();
 }

@@ -48,6 +48,7 @@
     "You have signed out.": "Sie haben sich abgemeldet.",
     "Enter your admin user and password.": "Geben Sie Admin-Benutzer und Kennwort ein.",
     "Enter the 6-digit code from your authenticator app.": "Geben Sie den 6-stelligen Code aus Ihrer Authenticator-App ein.",
+    "This code was already used. Wait for the next code.": "Dieser Code wurde bereits verwendet. Warten Sie auf den nächsten Code.",
     "The password or authenticator code was not accepted.": "Kennwort oder Authenticator-Code wurde nicht akzeptiert.",
     "The admin user or password was not accepted.": "Admin-Benutzer oder Kennwort wurde nicht akzeptiert.",
     "Admin sign-in is not available on this server.": "Die Admin-Anmeldung ist auf diesem Server nicht verfügbar.",

@@ -1173,10 +1173,35 @@ async fn extras_contract(
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    for address in ["bob@native.test", "team@native.test"] {
-        let (status, _) = call(router, "DELETE", &format!("{mailboxes}/{address}"), None).await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{address}");
-    }
+    // Deleting a mailbox ends its webmail sessions, so a poll cannot recreate
+    // the Maildir that the address's next owner would inherit.
+    let (bob, _) = users
+        .passkey_session("bob@native.test")
+        .await
+        .unwrap()
+        .unwrap();
+    let folders = "/api/v1/user/mail/folders";
+    let (status, _) = user_call(&webmail, &bob, "GET", folders, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &admin,
+        "DELETE",
+        &format!("{mailboxes}/bob@native.test"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = user_call(&webmail, &bob, "GET", folders, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!mail_root.join("native.test/bob").exists());
+    let (status, _) = call(
+        router,
+        "DELETE",
+        &format!("{mailboxes}/team@native.test"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     for sql in [
         "SELECT count(*) FROM rmail.mailbox_shares",
         "SELECT count(*) FROM rmail.alias_expiry",
