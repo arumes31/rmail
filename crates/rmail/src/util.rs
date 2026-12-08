@@ -54,6 +54,43 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// replace a symlink or non-regular file (`InvalidInput`); the parent must be
 /// a directory (`NotFound`).
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    write_atomic_all(&[(path, bytes, mode)])
+}
+
+/// [`write_atomic`] for files that belong together (a certificate and its
+/// key): every temp file is written and synced before the first rename, so
+/// a full disk or a write error replaces none of them.
+pub fn write_atomic_all(files: &[(&Path, &[u8], u32)]) -> io::Result<()> {
+    let mut staged = Vec::with_capacity(files.len());
+    for (path, bytes, mode) in files {
+        match stage(path, bytes, *mode) {
+            Ok(temp) => staged.push(temp),
+            Err(error) => {
+                for temp in &staged {
+                    let _ = fs::remove_file(temp);
+                }
+                return Err(error);
+            }
+        }
+    }
+    for (index, (temp, (path, _, _))) in staged.iter().zip(files).enumerate() {
+        if let Err(error) = fs::rename(temp, path) {
+            for temp in &staged[index..] {
+                let _ = fs::remove_file(temp);
+            }
+            return Err(error);
+        }
+    }
+    for (path, _, _) in files {
+        if let Some(parent) = path.parent() {
+            sync_dir(parent);
+        }
+    }
+    Ok(())
+}
+
+/// A synced same-directory temp file holding `bytes`, to be renamed to `path`.
+fn stage(path: &Path, bytes: &[u8], mode: u32) -> io::Result<std::path::PathBuf> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
     if let Ok(metadata) = fs::symlink_metadata(path)
         && (metadata.file_type().is_symlink() || !metadata.is_file())
@@ -88,16 +125,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
             file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
         file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)?;
-        sync_dir(parent);
-        Ok(())
+        file.sync_all()
     })();
     if outcome.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    outcome
+    outcome.map(|()| temp)
 }
 
 /// Best-effort fsync of a directory, so a rename or create in it is durable.

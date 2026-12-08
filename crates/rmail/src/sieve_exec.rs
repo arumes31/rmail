@@ -319,13 +319,7 @@ pub(crate) fn html_lines(html: &str) -> String {
         }
     }
     text(&mut out, rest);
-    let decoded = out
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
+    let decoded = crate::antispam::mime::decode_entities(&out);
     let mut lines: Vec<String> = Vec::new();
     for line in decoded.split('\n') {
         let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -418,8 +412,10 @@ fn check_test(test: &Test, depth: usize) -> Result<(), EvalError> {
             Ok(())
         }
         Test::Not { test, .. } => check_test(test, depth + 1),
-        Test::Exists { .. } | Test::Header { .. } | Test::Size { .. } => Ok(()),
-        Test::Address { options, .. } | Test::Envelope { options, .. } => check_options(options),
+        Test::Exists { .. } | Test::Size { .. } => Ok(()),
+        Test::Header { options, .. }
+        | Test::Address { options, .. }
+        | Test::Envelope { options, .. } => check_options(options),
         Test::Body {
             options, transform, ..
         } => match transform {
@@ -1323,6 +1319,11 @@ currentdate :zone \"+0000\" :value \"lt\" \"iso8601\" \"{end}\") {{ discard; }}\
         assert_eq!(html_text(&html), "end");
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
         assert_eq!(html_text("a<style>b</STYLE >c<script>never closed"), "a c");
+        // Numeric references decode like named ones: a filter on "Refund" matches.
+        assert_eq!(
+            html_text("<p>&#82;efund &#x26; &amp;lt;</p>"),
+            "Refund & &lt;"
+        );
     }
 
     #[test]
@@ -1340,6 +1341,23 @@ currentdate :zone \"+0000\" :value \"lt\" \"iso8601\" \"{end}\") {{ discard; }}\
         assert_eq!(
             check_supported(&script("redirect \"x\";\n")),
             Err(EvalError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn upload_check_refuses_header_options_delivery_cannot_run() {
+        for source in [
+            "require [\"regex\"];\nif header :regex \"subject\" \"x\" { keep; }\n",
+            "require [\"relational\"];\nif header :value \"gt\" \"subject\" \"x\" { keep; }\n",
+        ] {
+            assert_eq!(
+                check_supported(&script(source)),
+                Err(EvalError::Unsupported),
+                "{source}"
+            );
+        }
+        assert!(
+            check_supported(&script("if header :contains \"subject\" \"x\" { keep; }\n")).is_ok()
         );
     }
 }

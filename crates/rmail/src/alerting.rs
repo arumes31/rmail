@@ -748,12 +748,14 @@ impl AlertState {
             let days = seconds_left.div_euclid(86_400);
             let message = if seconds_left < 0 {
                 format!(
-                    "the TLS certificate EXPIRED {} day(s) ago; clients refuse or warn. Renew it                      (rmail picks up new files without a restart); see doc/operations.md#expired-certificate",
+                    "the TLS certificate EXPIRED {} day(s) ago; clients refuse or warn. Renew it \
+                     (rmail picks up new files without a restart); see doc/operations.md#expired-certificate",
                     -days
                 )
             } else {
                 format!(
-                    "the TLS certificate expires in {days} day(s). Renew it before then; see                      doc/operations.md#expired-certificate"
+                    "the TLS certificate expires in {days} day(s). Renew it before then; see \
+                     doc/operations.md#expired-certificate"
                 )
             };
             Alert {

@@ -150,7 +150,6 @@ impl TlsUploader {
             .write_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut written = 0;
         let cert_bytes = match (request.combined, chain) {
             (true, Some(chain)) => {
                 let mut combined = cert.to_vec();
@@ -162,27 +161,30 @@ impl TlsUploader {
             }
             _ => cert.to_vec(),
         };
-        write_atomic(&self.files.cert_file, &cert_bytes, 0o644)?;
-        written += 1;
+        let mut files = vec![(self.files.cert_file.as_path(), cert_bytes.as_slice(), 0o644)];
         if let (Some(chain), Some(path)) = (chain, self.files.chain_file.as_ref()) {
-            write_atomic(path, chain, 0o644)?;
-            written += 1;
+            files.push((path.as_path(), chain, 0o644));
         }
-        write_atomic(&self.files.key_file, key, 0o600)?;
-        written += 1;
+        files.push((self.files.key_file.as_path(), key, 0o600));
+        // All written and synced before the first rename: never a mismatched pair.
+        crate::util::write_atomic_all(&files).map_err(io_error)?;
         Ok(TlsUploadResult {
             fingerprint,
-            files_written: written,
+            files_written: files.len(),
             reload: "the running listeners reload within the configured TLS reload interval",
         })
     }
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), TlsAdminError> {
-    crate::util::write_atomic(path, bytes, mode).map_err(|error| match error.kind() {
+    crate::util::write_atomic(path, bytes, mode).map_err(io_error)
+}
+
+fn io_error(error: std::io::Error) -> TlsAdminError {
+    match error.kind() {
         std::io::ErrorKind::InvalidInput => TlsAdminError::Symlink,
         _ => TlsAdminError::Io,
-    })
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -358,6 +360,33 @@ mod tests {
             .filter(|name| name.starts_with('.'))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_written_leaves_the_old_certificate() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = tls_files(directory.path(), false);
+        fs::write(&files.cert_file, "old").unwrap();
+        // Not a regular file: the key cannot replace it.
+        fs::create_dir(&files.key_file).unwrap();
+        let material = material();
+        assert!(
+            make_uploader(files.clone())
+                .apply(&TlsUploadRequest {
+                    cert_pem: material.cert,
+                    key_pem: material.key,
+                    chain_pem: None,
+                    combined: false,
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&files.cert_file).unwrap(), "old");
+        let leftovers = fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     #[test]

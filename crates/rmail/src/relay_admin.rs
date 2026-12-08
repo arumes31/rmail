@@ -93,9 +93,12 @@ async fn load_stored(pool: &PgPool) -> Result<Stored, sqlx::Error> {
 
 /// Fill `shared` from the database (startup).
 pub async fn load(pool: &PgPool, shared: &SharedRoutes) -> Result<(), &'static str> {
-    let stored = load_stored(pool)
+    // Retried while the database starts, like the other startup settings.
+    let stored: Stored = crate::admin_settings::startup_setting_result(pool, KEY)
         .await
-        .map_err(|_| "cannot read the relay routes")?;
+        .map_err(|_| "cannot read the relay routes")?
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
     let routes = build(&stored.routes).map_err(|_| "stored relay routes are invalid")?;
     if let Ok(mut current) = shared.write() {
         *current = routes;

@@ -340,7 +340,7 @@ fn strip_tags(html: &str) -> String {
 }
 
 /// Decode numeric (`&#83;`, `&#x53;`) and the common named references.
-fn decode_entities(text: &str) -> String {
+pub(crate) fn decode_entities(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(amp) = rest.find('&') {

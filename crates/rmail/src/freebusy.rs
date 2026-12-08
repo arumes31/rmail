@@ -45,7 +45,7 @@ fn tzid(params: &str) -> Option<&str> {
 }
 
 /// An iCalendar DURATION (`PT1H30M`, `P1D`, `-P1W`) in seconds.
-fn duration_secs(value: &str) -> Option<i64> {
+pub(crate) fn duration_secs(value: &str) -> Option<i64> {
     let value = value.trim();
     let (sign, rest) = match value.strip_prefix('-') {
         Some(rest) => (-1, rest),
@@ -111,7 +111,7 @@ fn scan_file(
     skip_uid: Option<&str>,
     mode: Mode,
 ) {
-    use crate::pim::{at_time, format_ics, parse_ics, shift};
+    use crate::pim::{format_ics, parse_ics, shift};
     let events = crate::pim::vevents(text);
     let overrides: Vec<crate::pim::Moment> = events
         .iter()
@@ -157,7 +157,7 @@ fn scan_file(
             }
         };
         let length = match (event.get("DTEND"), event.get("DURATION")) {
-            (Some((_, _, end)), _) => parse_ics(end).map(|(end, _)| at_time(end) - at_time(start)),
+            (Some(_), _) => end_length(text, event),
             (None, Some((_, _, d))) => duration_secs(d).map(time::Duration::seconds),
             // RFC 5545 3.6.1: a date takes the day, a date-time no time.
             (None, None) if start.1.is_none() => Some(time::Duration::days(1)),
@@ -255,11 +255,33 @@ pub fn first_start(text: &str) -> Option<Timestamp> {
     let events = crate::pim::vevents(text);
     let event = events.iter().find(|e| e.get("RECURRENCE-ID").is_none())?;
     let (_, params, value) = event.get("DTSTART")?;
+    prop_instant(text, params, value)
+}
+
+/// The instant of a DATE / DATE-TIME property of a calendar file, in its own TZID.
+fn prop_instant(text: &str, params: &str, value: &str) -> Option<Timestamp> {
     let value = value.trim();
     match tzid(params).filter(|_| !value.ends_with('Z') && value.len() > 8) {
         Some(id) => crate::ical_tz::instant_in(value, &crate::ical_tz::file_zone(text, id)?),
         None => crate::ical_tz::instant(value, None),
     }
+}
+
+/// DTEND − DTSTART of `event` in calendar file `text`: wall-clock when both
+/// are in the same zone (a series keeps its length across DST), else between
+/// the two real instants (Vienna 10:00 → New York 06:00 is two hours).
+pub(crate) fn end_length(text: &str, event: &crate::pim::Vevent) -> Option<time::Duration> {
+    use crate::pim::{at_time, parse_ics};
+    let (_, start_params, start_value) = event.get("DTSTART")?;
+    let (_, end_params, end_value) = event.get("DTEND")?;
+    let (start, start_utc) = parse_ics(start_value)?;
+    let (end, end_utc) = parse_ics(end_value)?;
+    if start_utc == end_utc && tzid(start_params) == tzid(end_params) {
+        return Some(at_time(end) - at_time(start));
+    }
+    let start = prop_instant(text, start_params, start_value)?;
+    let end = prop_instant(text, end_params, end_value)?;
+    Some(time::Duration::seconds(end.as_second() - start.as_second()))
 }
 
 /// Sorted, with overlapping periods of the same kind merged; capped at
@@ -561,6 +583,24 @@ BEGIN:VEVENT\r\nUID:d\r\nDTSTART;VALUE=DATE:20260702\r\nEND:VEVENT\r\n",
                 // The all-day event, clipped at the range end.
                 ("20260702T000000Z".into(), "20260702T120000Z".into(), false),
             ]
+        );
+    }
+
+    #[test]
+    fn an_end_in_another_zone_is_a_real_instant() {
+        // Vienna 10:00 (09:00Z) to New York 06:00 (11:00Z): two hours.
+        let text = cal(
+            "BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Europe/Vienna:20261102T100000\r\nDTEND;TZID=\"America/New_York\":20261102T060000\r\nEND:VEVENT\r\n",
+        );
+        let busy = texts_busy(
+            [text.as_str()],
+            at("20261102T000000Z"),
+            at("20261103T000000Z"),
+            None,
+        );
+        assert_eq!(
+            periods(&busy),
+            [("20261102T090000Z".into(), "20261102T110000Z".into(), false)]
         );
     }
 

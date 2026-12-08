@@ -57,6 +57,70 @@ jobs:
       - name: Contract tests, fresh database per test
         run: umask 022 && sh scripts/test-pg-contracts.sh
 
+  acme-pebble:
+    name: ACME issuance against Pebble (x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PEBBLE_IMAGE: ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+      CHALLTESTSRV_IMAGE: ghcr.io/letsencrypt/pebble-challtestsrv@sha256:0152c8cb506e2ecba2900ed47d23932e27e3e6575a7d2c8ef93c7719ee3dea4c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Start Pebble and pebble-challtestsrv
+        # Host network: every name resolves to 127.0.0.1, where the test
+        # serves http-01 on port 5002 (challtestsrv's own http-01 is off).
+        run: |
+          docker run -d --name challtestsrv --network host "$CHALLTESTSRV_IMAGE" \
+            -defaultIPv4 127.0.0.1 -defaultIPv6 "" -dnsserver 127.0.0.1:8053 \
+            -management 127.0.0.1:8055 -http01 "" -https01 "" -tlsalpn01 "" -doh ""
+          docker create --name pebble-files "$PEBBLE_IMAGE"
+          docker cp pebble-files:/test "$RUNNER_TEMP/pebble"
+          docker rm pebble-files
+          cp "$RUNNER_TEMP/pebble/certs/pebble.minica.pem" "$RUNNER_TEMP/pebble.minica.pem"
+          # Only the 90-day profile: Pebble picks one at random, and the
+          # 6-day "shortlived" one is inside the test's 7-day renewal window.
+          jq 'del(.pebble.profiles.shortlived)' "$RUNNER_TEMP/pebble/config/pebble-config.json" \
+            > "$RUNNER_TEMP/pebble-config.json"
+          docker run -d --name pebble --network host \
+            -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_WFE_NONCEREJECT=0 \
+            -v "$RUNNER_TEMP/pebble-config.json:/test/config/ci.json:ro" \
+            "$PEBBLE_IMAGE" -config /test/config/ci.json -dnsserver 127.0.0.1:8053
+          for _ in $(seq 30); do
+            curl -sf --cacert "$RUNNER_TEMP/pebble.minica.pem" https://localhost:14000/dir >/dev/null && exit 0
+            sleep 1
+          done
+          exit 1
+      - name: Pebble tests
+        run: umask 022 && cargo test --locked -p rmail --test acme_pebble -- --ignored --test-threads=1
+        env:
+          ACME_TEST_DIRECTORY_URL: https://localhost:14000/dir
+          ACME_TEST_CA_BUNDLE: ${{ runner.temp }}/pebble.minica.pem
+          ACME_TEST_DNS: 127.0.0.1:8053
+          ACME_TEST_CHALLTESTSRV: http://127.0.0.1:8055
+          ACME_TEST_HTTP_DOMAIN: http.rmail.test
+      - name: Pebble logs
+        if: failure()
+        run: docker logs pebble; docker logs challtestsrv
+
+  rspamd:
+    name: rspamd configuration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # The rspamd service of compose.yaml: same image, same mounts.
+      RSPAMD_IMAGE: rspamd/rspamd:4.2@sha256:ab8e9525fc5a0b77fc18138be4cea0b13e08b1679eb9268ef50579637e2ab206
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: rspamadm configtest
+        run: |
+          grep -qF "image: $RSPAMD_IMAGE" compose.yaml || { echo "RSPAMD_IMAGE differs from compose.yaml"; exit 1; }
+          docker run --rm -e RSPAMD_CONTROLLER_PASSWORD_HASH=ci -e RSPAMD_REDIS_PASSWORD=ci \
+            -v "$PWD/lab/rspamd/local.d:/etc/rspamd/local.d:ro" \
+            -v "$PWD/lab/rspamd/prod/worker-controller.inc:/etc/rspamd/local.d/worker-controller.inc:ro" \
+            -v "$PWD/lab/rspamd/prod/redis.conf:/etc/rspamd/local.d/redis.conf:ro" \
+            "$RSPAMD_IMAGE" rspamadm configtest
+
   arm64:
     name: build and unit tests (arm64)
     runs-on: ubuntu-24.04-arm

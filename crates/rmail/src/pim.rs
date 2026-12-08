@@ -340,38 +340,8 @@ fn trigger_minutes(params: &str, value: &str) -> Option<i64> {
     if params.contains("VALUE=DATE-TIME") || params.contains("RELATED=END") {
         return None;
     }
-    let value = value.trim().to_ascii_uppercase();
-    let (before, rest) = match value.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, value.strip_prefix('+').unwrap_or(&value)),
-    };
-    let rest = rest.strip_prefix('P')?;
-    let (mut seconds, mut number, mut in_time) = (0i64, String::new(), false);
-    for c in rest.chars() {
-        let unit = match c {
-            '0'..='9' => {
-                number.push(c);
-                continue;
-            }
-            'T' => {
-                in_time = true;
-                continue;
-            }
-            'W' if !in_time => 604_800,
-            'D' if !in_time => 86_400,
-            'H' if in_time => 3600,
-            'M' if in_time => 60,
-            'S' if in_time => 1,
-            _ => return None,
-        };
-        let n: i64 = number.parse().ok().filter(|n| *n <= 100_000)?;
-        seconds += n * unit;
-        number.clear();
-    }
-    if !number.is_empty() || (!before && seconds > 0) {
-        return None;
-    }
-    Some(seconds / 60)
+    let seconds = crate::freebusy::duration_secs(&value.to_ascii_uppercase())?;
+    (seconds <= 0).then_some(-seconds / 60)
 }
 
 /// Longest reminder offered: four weeks before.
@@ -1078,10 +1048,7 @@ fn file_events(text: &str, owner: &str, file: &str, from: &str, to: &str) -> Vec
             out.push(value);
             continue;
         };
-        let length = event
-            .get("DTEND")
-            .and_then(|f| parse_ics(&f.2))
-            .map(|(end, _)| at_time(end) - at_time(start));
+        let length = crate::freebusy::end_length(text, event);
         for at in starts {
             let mut occurrence = value.clone();
             occurrence["start"] = json!(iso(&format_ics(at, utc)));
@@ -4600,6 +4567,10 @@ BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n
 DTSTART;TZID=Europe/Vienna:20261102T100000\r\nDTEND;TZID=\"America/New_York\":20261102T060000\r\n\
 EXDATE;TZID=Europe/Vienna:20261109T100000,20261116T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let fixed = add_missing_vtimezones(old);
+        // The series' length is between the real instants: two hours.
+        let series = fixed.replace("EXDATE", "RRULE:FREQ=WEEKLY;COUNT=1\r\nX-EXDATE");
+        let events = file_events(&series, "a@x.test", "a.ics", "2026-11-01", "2026-11-03");
+        assert_eq!(events[0]["end"], "2026-11-02T12:00:00");
         assert_eq!(fixed.matches("BEGIN:VTIMEZONE").count(), 2);
         assert_eq!(fixed.matches("TZID:Europe/Vienna\r\n").count(), 1);
         assert_eq!(fixed.matches("TZID:America/New_York\r\n").count(), 1);

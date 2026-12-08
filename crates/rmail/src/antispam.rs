@@ -11,7 +11,6 @@
 //! audit value is the snapshot SHA-256 digest.
 
 pub mod client;
-pub mod data_post;
 pub mod heuristics;
 pub mod llm;
 pub mod mime;
@@ -1066,76 +1065,6 @@ fn unavailable(
     }
 }
 
-/// Score a snapshot with a caller-supplied classifier answer, without HTTP.
-/// Used by tests and by the future `data_post` stage where the answer is
-/// already available from a shared scan.
-pub fn decide(
-    thresholds: &Thresholds,
-    snapshot: &MessageSnapshot,
-    answer: &ClassifierAnswer,
-    llm: Option<&LlmAnswer>,
-) -> Result<AntispamOutcome, AntispamError> {
-    thresholds.validate()?;
-    let heuristics = heuristics::analyze(snapshot);
-    let Some(&spam) = answer.probability("is_spam") else {
-        return Ok(unavailable(
-            snapshot,
-            heuristics,
-            Tier::Classifier,
-            UnavailableReason::InvalidAnswer,
-            0,
-        ));
-    };
-    let Some(&phishing) = answer.probability("is_phishing") else {
-        return Ok(unavailable(
-            snapshot,
-            heuristics,
-            Tier::Classifier,
-            UnavailableReason::InvalidAnswer,
-            0,
-        ));
-    };
-    // Match `evaluate`: a caller-supplied LLM answer outside the gray band is
-    // ignored, so the synchronous helper cannot produce a policy the live path
-    // would never produce.
-    let llm = llm.filter(|_| policy::needs_llm(thresholds, spam, phishing));
-    let verdict = policy::decide(PolicyInput {
-        thresholds,
-        heuristics: &heuristics,
-        spam,
-        phishing,
-        llm,
-    });
-    Ok(AntispamOutcome {
-        verdict,
-        evidence: Evidence {
-            digest: snapshot.digest(),
-            snapshot_bytes: snapshot.state_bytes().len(),
-            heuristics,
-            classifier: Some(ClassifierEvidence {
-                model: answer.model.clone(),
-                spam,
-                phishing,
-                bulk: answer.probability("is_bulk").copied().unwrap_or(0.0),
-                auto_reply: answer.probability("is_auto_reply").copied().unwrap_or(0.0),
-                risk: answer.score_value("risk").unwrap_or(0.0),
-                latency_ms: 0,
-            }),
-            llm: llm.map(|answer| LlmEvidence {
-                model: "caller-supplied".to_owned(),
-                is_spam: answer.is_spam,
-                is_phishing: answer.is_phishing,
-                risk: answer.risk,
-                reason: answer.reason,
-                latency_ms: 0,
-            }),
-            tier2_invoked: llm.is_some(),
-            degraded: false,
-            elapsed_ms: 0,
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1283,40 +1212,6 @@ mod tests {
         assert!(thresholds.validate().is_ok());
         assert!(thresholds.spam > Thresholds::default().spam);
         assert!(thresholds.phishing > Thresholds::default().phishing);
-    }
-
-    #[test]
-    fn decide_ignores_llm_outside_the_gray_band() {
-        use std::collections::BTreeMap;
-
-        let snapshot = MessageSnapshot::build(
-            SnapshotParts {
-                body_text: Some("hello".to_owned()),
-                ..SnapshotParts::default()
-            },
-            &Limits::default(),
-        )
-        .expect("snapshot");
-        let answer = ClassifierAnswer {
-            model: "test".to_owned(),
-            nouls: BTreeMap::from([
-                ("is_spam".to_owned(), 0.95),
-                ("is_phishing".to_owned(), 0.0),
-            ]),
-            scores: BTreeMap::new(),
-            choices: BTreeMap::new(),
-        };
-        let llm = LlmAnswer {
-            is_spam: false,
-            is_phishing: false,
-            risk: 0,
-            reason: ReasonCode::None,
-        };
-        let outcome =
-            decide(&Thresholds::default(), &snapshot, &answer, Some(&llm)).expect("outcome");
-        assert_eq!(outcome.verdict, Verdict::Spam);
-        assert!(!outcome.evidence.tier2_invoked);
-        assert!(outcome.evidence.llm.is_none());
     }
 
     #[tokio::test]

@@ -233,7 +233,8 @@ pub(crate) fn acme_config(
         .ok_or_else(|| error("ACME_DNS_RESOLVER", "must be an IP address and port"))?;
     let propagation_timeout_secs =
         bounded(lookup, "ACME_DNS_PROPAGATION_TIMEOUT_SECS", 300, 10, 3600)?;
-    let renew_before_days = bounded(lookup, "ACME_RENEW_BEFORE_DAYS", 30, 1, 60)?;
+    // At least 8: renewal starts before the 7-day expiry alert does.
+    let renew_before_days = bounded(lookup, "ACME_RENEW_BEFORE_DAYS", 30, 8, 60)?;
     Ok(Some(AcmeConfig {
         directory_url,
         email,
