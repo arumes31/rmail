@@ -28,13 +28,6 @@ jobs:
       STRIX_SANDBOX_EXECUTION_TIMEOUT: "3600"
       STRIX_SANDBOX_CONNECT_TIMEOUT: "3600"
     steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
       - name: Check scan configuration
         id: configuration
         env:
@@ -48,6 +41,14 @@ jobs:
             echo "::warning::Strix skipped: STRIX_LLM or LLM_API_KEY is unavailable."
             echo "Strix skipped because its credentials are unavailable." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Check out repository
+        if: steps.configuration.outputs.ready == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Strix
         id: install
