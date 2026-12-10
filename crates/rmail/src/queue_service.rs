@@ -46,7 +46,8 @@ use crate::outbound_smtp::{PoolPolicy, SmtpClient, SmtpClientLimits};
 use crate::queue_dsn::DsnPolicy;
 use crate::queue_spool::{QueueJob, QueuePolicy, QueueSpool, RecipientOutcome};
 use crate::queue_worker::{
-    CycleSummary, Lane, RecipientResult, WorkerError, WorkerLimits, deliver_via_smtp, run_lane,
+    CycleSummary, Lane, RecipientResult, Slots, WorkerError, WorkerLimits, deliver_via_smtp,
+    run_lane,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -504,10 +505,15 @@ impl QueueService {
 
     /// One worker cycle with an explicit timestamp (deterministic for tests).
     pub async fn run_once(&self, now: u64) -> Result<CycleSummary, WorkerError> {
-        self.run_lane_once(now, Lane::All).await
+        self.run_lane_once(now, Lane::All, &Slots::default()).await
     }
 
-    async fn run_lane_once(&self, now: u64, lane: Lane) -> Result<CycleSummary, WorkerError> {
+    async fn run_lane_once(
+        &self,
+        now: u64,
+        lane: Lane,
+        slots: &Slots,
+    ) -> Result<CycleSummary, WorkerError> {
         let trace = self.trace.clone();
         let outbound = self.outbound.clone();
         let local = self.local.clone();
@@ -520,6 +526,7 @@ impl QueueService {
             now,
             self.config.dsn.as_ref(),
             lane,
+            slots,
             move |job| {
                 let job = job.clone();
                 let outbound = outbound.clone();
@@ -541,9 +548,8 @@ impl QueueService {
     /// Poll until `stop` fires. Cycle failures are logged and retried on the
     /// next interval; configuration errors were rejected at construction.
     ///
-    /// First attempts and retries run in two loops side by side: a cycle ends
-    /// only when its slowest delivery does (a stalling remote: up to 30
-    /// minutes), and new mail, inbound included, must not wait for that.
+    /// First attempts and retries run in two loops side by side, so new mail,
+    /// inbound included, never waits behind retries.
     pub async fn serve(mut self, stop: watch::Receiver<bool>) -> Result<(), &'static str> {
         let lock = tokio::sync::Mutex::new(self.instance_lock.take());
         // `wake` wakes one waiter: the fresh lane takes it and passes it on.
@@ -569,58 +575,72 @@ impl QueueService {
         pass_on: Option<&Notify>,
         mut stop: watch::Receiver<bool>,
     ) {
-        loop {
-            if *stop.borrow() {
-                break;
-            }
+        use futures_util::StreamExt as _;
+        // A wake or poll starts the next cycle beside those still running: it
+        // takes the jobs that became due meanwhile, so they do not wait for a
+        // delivery that stalls (up to 30 minutes) in an earlier cycle.
+        let slots = Slots::default();
+        let mut cycles = futures_util::stream::FuturesUnordered::new();
+        'serve: while !*stop.borrow() {
             let leader = match lock.lock().await.as_mut() {
                 Some(lock) => lock.acquire().await,
                 None => true,
             };
-            let now = crate::util::unix_now();
-            let cycle = if leader {
-                self.run_lane_once(now, lane).await
-            } else {
-                // Another instance works the shared spool.
-                Ok(CycleSummary::default())
-            };
-            match cycle {
-                Ok(summary) => {
-                    if let Some(stats) = &self.stats {
-                        use crate::stats::Counter;
-                        stats.add(Counter::Delivered, summary.delivered as u64);
-                        stats.add(Counter::Deferred, summary.deferred as u64);
-                        stats.add(Counter::Bounced, summary.failed as u64);
-                    }
-                    if summary.attempted > 0 || summary.dsns_enqueued > 0 {
-                        eprintln!(
-                            "queue cycle: listed={} attempted={} delivered={} deferred={} failed={} skipped={} dsns={} duplicates={}",
-                            summary.listed,
-                            summary.attempted,
-                            summary.delivered,
-                            summary.deferred,
-                            summary.failed,
-                            summary.skipped,
-                            summary.dsns_enqueued,
-                            summary.dsn_duplicates,
-                        );
-                    }
-                }
-                Err(error) => eprintln!("queue cycle failed: {error}"),
+            // Not the leader: another instance works the shared spool.
+            if leader {
+                cycles.push(self.run_lane_once(crate::util::unix_now(), lane, &slots));
             }
-            tokio::select! {
-                changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() {
+            let poll = tokio::time::sleep(self.config.poll_interval);
+            tokio::pin!(poll);
+            loop {
+                tokio::select! {
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            break 'serve;
+                        }
+                    }
+                    Some(cycle) = cycles.next(), if !cycles.is_empty() => self.account(cycle),
+                    () = &mut poll => break,
+                    () = wake.notified() => {
+                        if let Some(pass_on) = pass_on {
+                            pass_on.notify_one();
+                        }
                         break;
                     }
                 }
-                _ = tokio::time::sleep(self.config.poll_interval) => {}
-                _ = wake.notified() => {
-                    if let Some(pass_on) = pass_on {
-                        pass_on.notify_one();
-                    }
+            }
+        }
+        // As before, a stop lets the deliveries in flight finish.
+        while let Some(cycle) = cycles.next().await {
+            self.account(cycle);
+        }
+    }
+
+    /// Count and log one finished cycle.
+    fn account(&self, cycle: Result<CycleSummary, WorkerError>) {
+        match cycle {
+            Ok(summary) => {
+                if let Some(stats) = &self.stats {
+                    use crate::stats::Counter;
+                    stats.add(Counter::Delivered, summary.delivered as u64);
+                    stats.add(Counter::Deferred, summary.deferred as u64);
+                    stats.add(Counter::Bounced, summary.failed as u64);
+                }
+                if summary.attempted > 0 || summary.dsns_enqueued > 0 {
+                    eprintln!(
+                        "queue cycle: listed={} attempted={} delivered={} deferred={} failed={} skipped={} dsns={} duplicates={}",
+                        summary.listed,
+                        summary.attempted,
+                        summary.delivered,
+                        summary.deferred,
+                        summary.failed,
+                        summary.skipped,
+                        summary.dsns_enqueued,
+                        summary.dsn_duplicates,
+                    );
                 }
             }
+            Err(error) => eprintln!("queue cycle failed: {error}"),
         }
     }
 }
@@ -874,7 +894,13 @@ mod tests {
     use tokio::net::TcpListener;
 
     fn spawn_smtp(accepted: &[&str]) -> std::net::SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        spawn_smtp_on(
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            accepted,
+        )
+    }
+
+    fn spawn_smtp_on(listener: std::net::TcpListener, accepted: &[&str]) -> std::net::SocketAddr {
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let accepted: Vec<String> = accepted.iter().map(|value| (*value).to_owned()).collect();
@@ -980,6 +1006,66 @@ mod tests {
             tls: TlsPolicy::None,
             dsn: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_first_attempt_does_not_delay_mail_published_afterwards() {
+        // The outbound port is one for all hosts: a tarpit (accepts, never
+        // greets) on 127.0.0.2 and a working server on 127.0.0.1 share it.
+        let tarpit = TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let port = tarpit.local_addr().unwrap().port();
+        let good = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        spawn_smtp_on(good, &["alice@example.test"]);
+        let mut resolver = resolver();
+        resolver
+            .insert(
+                "tarpit.test",
+                RecordType::A,
+                vec![Record::A("127.0.0.2".parse().unwrap())],
+            )
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+        let job = |id: &str, to: &str| {
+            QueueJob::new(
+                id,
+                "sender@example.org",
+                vec![RecipientState::new(to).unwrap()],
+                b"Subject: x\r\n\r\nbody\r\n".to_vec(),
+                crate::util::unix_now(),
+                QueuePolicy::default(),
+            )
+            .unwrap()
+        };
+        spool.publish(&job("stalled", "bob@tarpit.test")).unwrap();
+        let limits = SmtpClientLimits {
+            port,
+            io_timeout: Duration::from_secs(20),
+            ..SmtpClientLimits::default()
+        };
+        let client = SmtpClient::new("mail.example.test", None, limits).unwrap();
+        let config = QueueServiceConfig {
+            poll_interval: Duration::from_secs(60),
+            ..config()
+        };
+        let service = QueueService::new(spool.clone(), Arc::new(resolver), client, config).unwrap();
+        let wake = service.wake();
+        let (_stop, stopped) = watch::channel(false);
+        let serving = tokio::spawn(service.serve(stopped));
+        // The first attempt is in flight once the tarpit has its connection.
+        let _held = tarpit.accept().await.unwrap();
+        spool.publish(&job("later", "alice@example.test")).unwrap();
+        wake.notify_one();
+        let delivered = async {
+            while spool.contains("later") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), delivered)
+            .await
+            .expect("mail published during a stalled first attempt waits for it");
+        assert_eq!(spool.load("stalled").unwrap().attempts, 0);
+        serving.abort();
     }
 
     #[tokio::test]

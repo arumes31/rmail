@@ -124,6 +124,55 @@ impl Lane {
     }
 }
 
+/// What the overlapping cycles of one loop share: the ids being worked, so
+/// no job is delivered by two of them, and the delivery slots.
+pub struct Slots {
+    claimed: Claimed,
+    deliveries: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+type Claimed = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self {
+            claimed: Default::default(),
+            deliveries: std::sync::Arc::new(tokio::sync::Semaphore::new(DELIVERY_CONCURRENCY)),
+        }
+    }
+}
+
+impl Slots {
+    fn is_claimed(&self, id: &str) -> bool {
+        self.claimed
+            .lock()
+            .is_ok_and(|claimed| claimed.contains(id))
+    }
+
+    fn claim(&self, id: String) -> Option<Claim> {
+        let fresh = self.claimed.lock().ok()?.insert(id.clone());
+        fresh.then(|| Claim {
+            claimed: self.claimed.clone(),
+            id,
+        })
+    }
+}
+
+/// One claimed job id, free again when dropped. Owned (no borrow of the
+/// [`Slots`]), so the cycle's future stays `Send` for any lifetime.
+struct Claim {
+    claimed: Claimed,
+    id: String,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Ok(mut claimed) = self.claimed.lock() {
+            claimed.remove(&self.id);
+        }
+    }
+}
+
 /// Run one due-job cycle. The callback returns one [`RecipientResult`] per
 /// recipient it resolved; an `Err` is treated as a temporary failure and the
 /// job is rescheduled. With `dsn`, terminal failures also enqueue one DSN per
@@ -140,10 +189,14 @@ where
     F: FnMut(&QueueJob) -> Fut,
     Fut: Future<Output = Result<Vec<RecipientResult>, ()>>,
 {
-    run_lane(spool, policy, limits, now, dsn, Lane::All, deliver).await
+    let slots = Slots::default();
+    run_lane(spool, policy, limits, now, dsn, Lane::All, &slots, deliver).await
 }
 
-/// [`run_cycle`] for the jobs of one [`Lane`].
+/// [`run_cycle`] for the jobs of one [`Lane`]. Cycles that share `slots` may
+/// overlap: a later one takes the jobs that became due meanwhile, so they do
+/// not wait until the slowest delivery of an earlier cycle has ended.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_lane<F, Fut>(
     spool: &QueueSpool,
     policy: QueuePolicy,
@@ -151,6 +204,7 @@ pub async fn run_lane<F, Fut>(
     now: u64,
     dsn: Option<&DsnPolicy>,
     lane: Lane,
+    slots: &Slots,
     mut deliver: F,
 ) -> Result<CycleSummary, WorkerError>
 where
@@ -201,6 +255,11 @@ where
             || head.held(now)
         {
             summary.skipped += 1;
+            if slots.is_claimed(&head.id) {
+                // In flight in an overlapping cycle (it expired meanwhile):
+                // that cycle ends it.
+                continue;
+            }
             if state == QueueState::Delivered {
                 // Leftover from a crash between save and remove.
                 remove_job(spool, &head.id);
@@ -225,28 +284,43 @@ where
             }
             continue;
         }
-        due.push(head.id);
+        match slots.claim(head.id) {
+            Some(claim) => due.push(claim),
+            // An overlapping cycle is on it.
+            None => summary.skipped += 1,
+        }
     }
     // A few deliveries at once, each result saved as soon as it is in: a slow
-    // or blackholed domain holds one slot, not the rest of the cycle.
+    // or blackholed domain holds one slot, not the rest of the cycle. When
+    // every slot is held by a stalled delivery the loop is full; that is
+    // accepted.
     let finished = futures_util::stream::iter(due)
-        .then(|id| load_job(spool.clone(), id))
+        .then(|claim| {
+            let (spool, deliveries) = (spool.clone(), slots.deliveries.clone());
+            async move {
+                // The slot first: a job waiting for one holds no payload.
+                let permit = deliveries.acquire_owned().await.ok()?;
+                let job = load_job(spool, claim.id.clone()).await?;
+                Some((job, (claim, permit)))
+            }
+        })
         .filter_map(std::future::ready)
-        .map(|job| {
+        .map(|(job, slot)| {
             let attempt = (received_hops(&job.payload) <= MAX_RECEIVED_HOPS).then(|| deliver(&job));
             async move {
                 let result = match attempt {
                     Some(attempt) => attempt.await,
                     None => Ok(loop_results(&job)),
                 };
-                (job, result)
+                (job, result, slot)
             }
         })
         .buffer_unordered(DELIVERY_CONCURRENCY);
     let mut finished = std::pin::pin!(finished);
     // Spool write failures (disk full, ...) are per job: logged, and the job is
     // retried next cycle, without cancelling the deliveries still in flight.
-    while let Some((mut job, result)) = finished.next().await {
+    // `_slot` frees the job id and the delivery slot once the result is saved.
+    while let Some((mut job, result, _slot)) = finished.next().await {
         // The time this attempt ended, not when the cycle began: after a slow
         // delivery the retry delay would otherwise already be over.
         let now = now.saturating_add(started.elapsed().as_secs());
@@ -307,6 +381,26 @@ where
             summary.delivered += 1;
         } else if scheduled {
             summary.deferred += 1;
+            // A recipient that failed for good bounces now, not when the
+            // slowest one ends (up to the queue expiry). Its failure is on
+            // disk first, so a lost save cannot retry what was bounced;
+            // reported, it leaves the job.
+            let failed = |recipient: &RecipientState| recipient.outcome == RecipientOutcome::Failed;
+            if job.recipients.iter().any(failed)
+                && let Some(dsn) = dsn
+            {
+                match publish_dsns(spool, &job, now, policy, dsn, false).await {
+                    Ok(generated) => {
+                        summary.dsns_enqueued += generated.enqueued;
+                        summary.dsn_duplicates += generated.duplicates;
+                        job.recipients.retain(|recipient| !failed(recipient));
+                        if let Err(error) = save_unless_deleted(spool, &job) {
+                            eprintln!("rmail: queue job {} not saved: {error}", job.id);
+                        }
+                    }
+                    Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
+                }
+            }
         } else {
             summary.failed += 1;
             if let Some(dsn) = dsn {
@@ -381,26 +475,6 @@ async fn load_job(spool: QueueSpool, id: String) -> Option<QueueJob> {
 /// Remove a finished job. Already gone (an admin delete) is fine; any other
 /// failure is logged and retried next cycle without stopping this one.
 fn remove_job(spool: &QueueSpool, id: &str) {
-            // A recipient that failed for good bounces now, not when the
-            // slowest one ends (up to the queue expiry). Its failure is on
-            // disk first, so a lost save cannot retry what was bounced;
-            // reported, it leaves the job.
-            let failed = |recipient: &RecipientState| recipient.outcome == RecipientOutcome::Failed;
-            if job.recipients.iter().any(failed)
-                && let Some(dsn) = dsn
-            {
-                match publish_dsns(spool, &job, now, policy, dsn, false).await {
-                    Ok(generated) => {
-                        summary.dsns_enqueued += generated.enqueued;
-                        summary.dsn_duplicates += generated.duplicates;
-                        job.recipients.retain(|recipient| !failed(recipient));
-                        if let Err(error) = save_unless_deleted(spool, &job) {
-                            eprintln!("rmail: queue job {} not saved: {error}", job.id);
-                        }
-                    }
-                    Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
-                }
-            }
     if spool.remove(id).is_err() && spool.contains(id) {
         eprintln!("rmail: queue job {id} could not be removed");
     }
@@ -570,18 +644,37 @@ mod tests {
             }])
         };
         // The retry stalls until the first attempt of the other job is over.
-        let retries = run_lane(&spool, policy(), limits(), 0, None, Lane::Retries, |job| {
-            assert_eq!(job.id, "retried");
-            async move {
-                fresh_done.notified().await;
-                delivered()
-            }
-        });
-        let fresh = run_lane(&spool, policy(), limits(), 0, None, Lane::Fresh, |job| {
-            assert_eq!(job.id, "fresh");
-            fresh_done.notify_one();
-            async move { delivered() }
-        });
+        let slots = (Slots::default(), Slots::default());
+        let retries = run_lane(
+            &spool,
+            policy(),
+            limits(),
+            0,
+            None,
+            Lane::Retries,
+            &slots.0,
+            |job| {
+                assert_eq!(job.id, "retried");
+                async move {
+                    fresh_done.notified().await;
+                    delivered()
+                }
+            },
+        );
+        let fresh = run_lane(
+            &spool,
+            policy(),
+            limits(),
+            0,
+            None,
+            Lane::Fresh,
+            &slots.1,
+            |job| {
+                assert_eq!(job.id, "fresh");
+                fresh_done.notify_one();
+                async move { delivered() }
+            },
+        );
         let (retries, fresh) = tokio::join!(retries, fresh);
         // Each lane took exactly its own job.
         assert_eq!(
@@ -589,6 +682,51 @@ mod tests {
             (1, 1)
         );
         assert!(spool.list(10).unwrap().jobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_overlapping_cycle_takes_only_the_job_published_meanwhile() {
+        let (_root, spool) = make_spool();
+        spool.publish(&job("stalled")).unwrap();
+        let slots = Slots::default();
+        let release = &tokio::sync::Notify::new();
+        let cycle = |expected: &'static str, stall: bool| {
+            run_lane(
+                &spool,
+                policy(),
+                limits(),
+                0,
+                None,
+                Lane::Fresh,
+                &slots,
+                move |job| {
+                    assert_eq!(job.id, expected);
+                    async move {
+                        if stall {
+                            release.notified().await;
+                        }
+                        Err(())
+                    }
+                },
+            )
+        };
+        let mut first = std::pin::pin!(cycle("stalled", true));
+        // Run the first cycle up to its stalled delivery.
+        while !slots.is_claimed("stalled") {
+            tokio::select! {
+                _ = &mut first => panic!("the first cycle must stall"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        spool.publish(&job("later")).unwrap();
+        let second = tokio::select! {
+            _ = &mut first => panic!("the first cycle must stall"),
+            second = cycle("later", false) => second.unwrap(),
+        };
+        assert_eq!((second.attempted, second.deferred), (1, 1));
+        release.notify_one();
+        assert_eq!(first.await.unwrap().attempted, 1);
+        assert!(!slots.is_claimed("stalled"));
     }
 
     #[tokio::test]
