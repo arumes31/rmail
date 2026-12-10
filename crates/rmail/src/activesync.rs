@@ -1373,7 +1373,8 @@ impl Session {
                 sent += 1;
             }
             for message in visible.iter().filter(|m| rebuilt.contains(&m.uid)) {
-                if sent >= window || !budget.take(message.size as usize) {
+                // Not charged to the budget: a Change skipped here is never sent later.
+                if sent >= window {
                     more = true;
                     break;
                 }
