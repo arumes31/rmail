@@ -721,7 +721,7 @@ impl Mailbox for MaildirMailbox {
         let mut gone = Vec::new();
         let mut failed = false;
         for (uid, entry) in &folder.entries {
-            if !entry.flags.contains(&'T') || (!wanted.is_empty() && !wanted.contains(uid)) {
+            if !entry.flags.contains(&'T') || !wanted.contains(uid) {
                 continue;
             }
             if folder.maildir.remove(entry).is_err() {
@@ -1124,6 +1124,11 @@ fn copy_file(
     let copied = target
         .deliver(&raw, limits)
         .map_err(|_| MailboxError::Limit)?;
+    // INTERNALDATE is the mtime: a copy keeps the source's (RFC 9051 6.4.7).
+    let _ = fs::File::options()
+        .write(true)
+        .open(&copied.path)
+        .and_then(|file| file.set_modified(entry.modified));
     if letters.is_empty() {
         return Ok(copied);
     }
@@ -1651,7 +1656,9 @@ mod tests {
                 },
             )
             .unwrap();
-        let removed = mailbox.expunge("INBOX", &[]).unwrap();
+        // An empty list names nothing; it is not "every \\Deleted message".
+        assert!(mailbox.expunge("INBOX", &[]).unwrap().is_empty());
+        let removed = mailbox.expunge("INBOX", &[doomed_uid]).unwrap();
         assert_eq!(removed, vec![doomed_uid]);
         let snapshot = mailbox.snapshot("INBOX").unwrap().expect("INBOX");
         assert_eq!(snapshot.messages.len(), 1);
@@ -2078,7 +2085,13 @@ mod tests {
         let first = maildir
             .deliver(b"Subject: one\r\n\r\none\r\n", limits)
             .unwrap();
-        maildir.set_flags(&first, &['S'], limits).unwrap();
+        let first = maildir.set_flags(&first, &['S'], limits).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&first.path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
         maildir
             .deliver(b"Subject: two\r\n\r\ntwo\r\n", limits)
             .unwrap();
@@ -2106,6 +2119,10 @@ mod tests {
         );
         let copied = mailbox.snapshot("Junk").unwrap().unwrap();
         assert_eq!(copied.messages.len(), 1);
+        assert_eq!(
+            copied.messages[0].internal_date,
+            "14-Nov-2023 22:13:20 +0000"
+        );
         assert_eq!(copied.messages[0].flags, vec!["\\Seen".to_owned()]);
 
         assert_eq!(mailbox.copy("INBOX", &uids, "Junk", true).unwrap().len(), 2);
@@ -2277,7 +2294,10 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(mailbox.expunge("INBOX", &[]).unwrap(), vec![before[0]]);
+        assert_eq!(
+            mailbox.expunge("INBOX", &before[..1]).unwrap(),
+            vec![before[0]]
+        );
         assert_eq!(
             mailbox.copy("INBOX", &[before[1]], "Junk", true).unwrap(),
             vec![before[1]]
