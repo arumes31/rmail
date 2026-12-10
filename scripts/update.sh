@@ -101,6 +101,7 @@ rollback() {
              -c 'SET client_min_messages = warning' -c 'DROP SCHEMA IF EXISTS rmail CASCADE' &&
            dc exec -T postgres pg_restore --exit-on-error --single-transaction -U rmail_bootstrap -d rmail < "$DUMP"; }; then
       echo "== RESTORE FAILED; rmail stays stopped. Dump: $DUMP"
+      [ ! -s "$FAILED" ] || echo "== if the disk is full, move $FAILED away and restore again"
       exit 1
     fi
   fi
