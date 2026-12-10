@@ -274,22 +274,6 @@ where
             }
         }
         let scheduled = job.schedule_next(now, policy)?;
-        // A recipient that failed for good bounces now, not when the slowest
-        // one ends (up to the queue expiry); reported, it leaves the job.
-        let failed = |recipient: &RecipientState| recipient.outcome == RecipientOutcome::Failed;
-        if scheduled
-            && job.recipients.iter().any(failed)
-            && let Some(dsn) = dsn
-        {
-            match publish_dsns(spool, &job, now, policy, dsn, false).await {
-                Ok(generated) => {
-                    job.recipients.retain(|recipient| !failed(recipient));
-                    summary.dsns_enqueued += generated.enqueued;
-                    summary.dsn_duplicates += generated.duplicates;
-                }
-                Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
-            }
-        }
         // One "delayed" warning per job once it has waited DELAY_DSN_SECS;
         // the flag is saved with the job, so a delivered warning is not resent.
         if scheduled
@@ -397,6 +381,26 @@ async fn load_job(spool: QueueSpool, id: String) -> Option<QueueJob> {
 /// Remove a finished job. Already gone (an admin delete) is fine; any other
 /// failure is logged and retried next cycle without stopping this one.
 fn remove_job(spool: &QueueSpool, id: &str) {
+            // A recipient that failed for good bounces now, not when the
+            // slowest one ends (up to the queue expiry). Its failure is on
+            // disk first, so a lost save cannot retry what was bounced;
+            // reported, it leaves the job.
+            let failed = |recipient: &RecipientState| recipient.outcome == RecipientOutcome::Failed;
+            if job.recipients.iter().any(failed)
+                && let Some(dsn) = dsn
+            {
+                match publish_dsns(spool, &job, now, policy, dsn, false).await {
+                    Ok(generated) => {
+                        summary.dsns_enqueued += generated.enqueued;
+                        summary.dsn_duplicates += generated.duplicates;
+                        job.recipients.retain(|recipient| !failed(recipient));
+                        if let Err(error) = save_unless_deleted(spool, &job) {
+                            eprintln!("rmail: queue job {} not saved: {error}", job.id);
+                        }
+                    }
+                    Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
+                }
+            }
     if spool.remove(id).is_err() && spool.contains(id) {
         eprintln!("rmail: queue job {id} could not be removed");
     }
