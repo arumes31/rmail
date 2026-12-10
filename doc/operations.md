@@ -278,8 +278,8 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
 - **Alerting** (admin center, Reporting > alerting; off by default): every
   minute rmail checks the queue backlog (messages, oldest age), free space on
   the data volume, certificate expiry and whether rspamd and ClamAV answer.
-  A sidecar is reported only after 5 minutes of silence, so a restart during
-  patching sends nothing.
+  A sidecar notice is sent only after 5 minutes of silence, so a restart
+  during patching sends nothing (the admin page shows it at once).
   It notifies once when a condition starts and once when it clears, with a
   cooldown against flapping, by mail (through the queue, null sender) and/or
   an `https://` webhook (JSON POST to a public address only, 10 s timeout, no
