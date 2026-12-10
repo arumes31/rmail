@@ -2615,9 +2615,8 @@ async fn run<T: AsyncRead + AsyncWrite + Unpin, S: RecipientSink + Send + 'stati
         })
         .await
         else {
-            let _ = stream
-                .write_all(b"421 4.3.0 Internal error, closing connection\r\n")
-                .await;
+            let reply = b"421 4.3.0 Internal error, closing connection\r\n";
+            let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(reply)).await;
             return Err("SMTP session worker failed");
         };
         session = returned;
