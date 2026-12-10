@@ -3610,10 +3610,8 @@ fn canonical_flag(value: &str, limits: &ImapLimits) -> Result<String, ParseError
         };
         return Ok(canonical.to_owned());
     }
-    if !value.bytes().all(|byte| {
-        byte.is_ascii_graphic()
-            && !matches!(byte, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\' | b']')
-    }) {
+    // The store's own rule: a keyword it would not keep must not get an OK.
+    if !crate::maildir_mailbox::valid_keyword(value) {
         return Err(ParseError::invalid("Invalid flag"));
     }
     Ok(value.to_owned())
@@ -7044,7 +7042,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     }
                 }
                 Ok(None) => {}
-                Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
+                Err(error) => {
+                    out.push(tagged_no(&tag, mailbox_error_text(error)));
+                    return out;
+                }
             }
         }
         // RFC 7162 3.1.3: UNCHANGEDSINCE reports even with .SILENT.
@@ -7345,7 +7346,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let uids: Vec<u32> = targets.iter().map(|(_, uid)| *uid).collect();
         let removed = match self.mailbox.expunge(&selected.name, &uids) {
             Ok(removed) => removed,
-            Err(error) => return vec![tagged_no(&tag, mailbox_error_text(error))],
+            Err(error) => {
+                out.push(tagged_no(&tag, mailbox_error_text(error)));
+                return out;
+            }
         };
         let removed: HashSet<u32> = removed.into_iter().collect();
         self.report_expunges(&tag, targets, &removed, out, "EXPUNGE completed")
@@ -7803,7 +7807,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             let modseq = (uses_modseq(criteria) && !numbers.is_empty()).then_some(highest);
             let line = esearch_line(&tag, uid, &ret, &numbers, modseq);
             if line.len() > self.limits.max_response_bytes {
-                return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+                out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
+                return out;
             }
             out.push(line.into_bytes());
             out.push(tagged_ok(&tag, "SEARCH completed"));
@@ -7819,7 +7824,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         line.push_str("\r\n");
         if line.len() > self.limits.max_response_bytes {
-            return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+            out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
+            return out;
         }
         out.push(line.into_bytes());
         out.push(tagged_ok(&tag, "SEARCH completed"));
@@ -8111,7 +8117,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     }
                     let line = esearch_line(&tag, uid, &ret, &numbers, modseq);
                     if line.len() > self.limits.max_response_bytes {
-                        return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+                        out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
+                        return out;
                     }
                     out.push(line.into_bytes());
                     out.push(tagged_ok(&tag, "SORT completed"));
@@ -8141,7 +8148,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             }
         };
         if line.len() + 2 > self.limits.max_response_bytes {
-            return vec![tagged_no(&tag, "[LIMIT] Response exceeds limit")];
+            out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
+            return out;
         }
         out.push(format!("{line}\r\n").into_bytes());
         out.push(tagged_ok(&tag, done));
@@ -9814,7 +9822,7 @@ where
             .await
             .map_err(|_| "imap session worker failed")?;
             session = returned;
-            write_units(&mut stream, &mut deflate, updates).await?;
+            write_units(&mut stream, &mut deflate, updates, INACTIVITY_LIMIT).await?;
             // A poll can end the session (BYE: mailbox recreated).
             if session.state() == SessionState::Logout {
                 break;
@@ -9863,7 +9871,7 @@ where
             .await
             .map_err(|_| "imap session worker failed")?;
             session = returned;
-            write_units(&mut stream, &mut deflate, responses).await?;
+            write_units(&mut stream, &mut deflate, responses, INACTIVITY_LIMIT).await?;
             // Resumed pipelined input can surface the next deferred login.
             loop {
                 while session.take_output_paused() {
@@ -9877,7 +9885,7 @@ where
                     .await
                     .map_err(|_| "imap session worker failed")?;
                     session = returned;
-                    write_units(&mut stream, &mut deflate, responses).await?;
+                    write_units(&mut stream, &mut deflate, responses, INACTIVITY_LIMIT).await?;
                 }
                 let Some(login) = session.take_deferred_login() else {
                     break;
@@ -10020,7 +10028,7 @@ where
                 {
                     slot.commit(reserved);
                 }
-                write_units(&mut stream, &mut deflate, responses).await?;
+                write_units(&mut stream, &mut deflate, responses, INACTIVITY_LIMIT).await?;
             }
             stream.flush().await.map_err(|_| "imap flush failed")?;
             if session.take_starttls() {
@@ -10054,10 +10062,12 @@ struct PendingFetch {
 }
 
 /// Write response units, through the deflate layer once COMPRESS is on.
+/// A client that does not take them within `limit` ends the session.
 async fn write_units<T>(
     stream: &mut T,
     deflate: &mut Option<DeflateLayer>,
     units: Vec<Vec<u8>>,
+    limit: std::time::Duration,
 ) -> Result<(), &'static str>
 where
     T: tokio::io::AsyncWrite + Unpin,
@@ -10066,24 +10076,29 @@ where
     if units.is_empty() {
         return Ok(());
     }
-    match deflate {
-        None => {
-            for unit in units {
+    let write = async {
+        match deflate {
+            None => {
+                for unit in units {
+                    stream
+                        .write_all(&unit)
+                        .await
+                        .map_err(|_| "imap write failed")?;
+                }
+            }
+            Some(layer) => {
+                let compressed = layer.deflate(&units.concat())?;
                 stream
-                    .write_all(&unit)
+                    .write_all(&compressed)
                     .await
                     .map_err(|_| "imap write failed")?;
             }
         }
-        Some(layer) => {
-            let compressed = layer.deflate(&units.concat())?;
-            stream
-                .write_all(&compressed)
-                .await
-                .map_err(|_| "imap write failed")?;
-        }
-    }
-    stream.flush().await.map_err(|_| "imap flush failed")
+        stream.flush().await.map_err(|_| "imap flush failed")
+    };
+    tokio::time::timeout(limit, write)
+        .await
+        .map_err(|_| "imap write timed out")?
 }
 
 /// Largest piece of client input inflated at once.
@@ -10217,6 +10232,56 @@ mod tests {
             .into_iter()
             .map(|unit| String::from_utf8_lossy(&unit).into_owned())
             .collect()
+    }
+
+    #[test]
+    fn a_failed_command_still_announces_new_mail() {
+        let mut mailbox = InMemoryMailbox::new();
+        assert!(mailbox.add_mailbox("INBOX"));
+        for _ in 0..40 {
+            mailbox.add_message("INBOX", &[], "", b"Subject: x\r\n\r\nx\r\n".to_vec());
+        }
+        let mut session = memory_session(mailbox);
+        assert!(memory_reply(&mut session, "b SELECT INBOX\r\n").contains("b OK"));
+        session
+            .mailbox
+            .add_message("INBOX", &[], "", b"Subject: new\r\n\r\nnew\r\n".to_vec());
+        // The SEARCH line does not fit: NO, but message 41 is addressable from now on.
+        session.limits.max_response_bytes = 64;
+        let failed = memory_reply(&mut session, "c SEARCH ALL\r\n");
+        assert!(failed.contains("* 41 EXISTS\r\n"), "{failed}");
+        assert!(
+            failed.ends_with("c NO [LIMIT] Response exceeds limit\r\n"),
+            "{failed}"
+        );
+    }
+
+    #[test]
+    fn a_keyword_the_store_would_drop_is_refused() {
+        let mut mailbox = InMemoryMailbox::new();
+        assert!(mailbox.add_mailbox("INBOX"));
+        mailbox.add_message("INBOX", &[], "", b"Subject: x\r\n\r\nx\r\n".to_vec());
+        let mut session = memory_session(mailbox);
+        assert!(memory_reply(&mut session, "b SELECT INBOX\r\n").contains("b OK"));
+        let kept = format!("c STORE 1 +FLAGS ({})\r\n", "k".repeat(64));
+        assert!(memory_reply(&mut session, &kept).contains("c OK"));
+        let long = format!("d STORE 1 +FLAGS ({})\r\n", "k".repeat(65));
+        let refused = memory_reply(&mut session, &long);
+        assert!(refused.contains("d BAD"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_reading_times_the_write_out() {
+        // Nobody reads `_client`: the 16 byte pipe fills and the write parks.
+        let (mut server, _client) = tokio::io::duplex(16);
+        let written = write_units(
+            &mut server,
+            &mut None,
+            vec![vec![b'x'; 64]],
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(written, Err("imap write timed out"));
     }
 
     #[test]
