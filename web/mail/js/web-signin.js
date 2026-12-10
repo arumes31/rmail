@@ -730,7 +730,12 @@ export async function signOut(revoke) {
       await push.unsubscribe().catch(() => {});
     }
   }
-  if (revoke && state.token) await api("/session", { method: "DELETE" }).catch(() => {});
+  if (revoke && state.token) {
+    await api("/session", { method: "DELETE" }).catch(() => {
+      // A 401 already dropped the token (that session is gone); anything else left it valid on the server.
+      if (state.token) toast(t("Signed out here, but the server did not confirm it. The session may stay valid until it expires."), "error");
+    });
+  }
   state.token = null;
   state.shared = null;
   state.impersonatedBy = null;
