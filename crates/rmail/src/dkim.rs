@@ -685,6 +685,22 @@ pub(crate) fn from_address(message: &[u8]) -> Option<String> {
     (!local.is_empty() && !domain.is_empty()).then_some(address)
 }
 
+/// Every lower-case address token of every `From:` field, as mail clients
+/// read it: block checks use it, so a header [`from_address`] refuses (raw
+/// 8-bit bytes, no blank line, several mailboxes) cannot hide a sender.
+/// Never use it to trust a sender.
+pub(crate) fn from_addresses(message: &[u8]) -> Vec<String> {
+    crate::mime::header_fields(crate::mime::split(message).0)
+        .iter()
+        .filter(|(name, _)| name == "from")
+        .flat_map(|(_, value)| {
+            value.split(|c: char| c.is_whitespace() || "<>,;:()\"[]".contains(c))
+        })
+        .filter(|token| token.contains('@'))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,6 +738,18 @@ mod tests {
         assert!(!from_has_multiple_mailboxes(&from(
             "\"A <x@y>\" <a@ok.example>"
         )));
+    }
+
+    #[test]
+    fn lenient_from_addresses_survive_what_the_strict_parser_refuses() {
+        for message in [
+            &b"X-Raw: \xff\r\nFrom: Spam <spam@bad.example>\r\n\r\nb\r\n"[..],
+            b"From: a@ok.example, Spam <SPAM@bad.example>\r\n\r\nb\r\n",
+            b"From: spam@bad.example\r\nSubject: headers only\r\n",
+        ] {
+            assert_eq!(from_address(message), None);
+            assert!(from_addresses(message).contains(&"spam@bad.example".to_owned()));
+        }
     }
 
     #[test]

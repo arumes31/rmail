@@ -307,7 +307,7 @@ fn header_values<'a>(
 struct View<'a> {
     facts: &'a MessageFacts<'a>,
     fields: std::cell::OnceCell<Vec<(String, String)>>,
-    from: std::cell::OnceCell<Option<String>>,
+    from: std::cell::OnceCell<Vec<String>>,
     names: std::cell::OnceCell<Vec<String>>,
 }
 
@@ -338,13 +338,17 @@ fn condition_matches(condition: &Condition, view: &View<'_>) -> bool {
     let facts = view.facts;
     match condition {
         Condition::Sender { value } => {
-            let from = view
-                .from
-                .get_or_init(|| crate::dkim::from_address(facts.message));
+            // Rules only restrict, so the lenient reading: a From the strict
+            // parser refuses must not slip past a block.
+            let from = view.from.get_or_init(|| {
+                let mut from = crate::dkim::from_addresses(facts.message);
+                from.extend(crate::dkim::from_address(facts.message));
+                from
+            });
             facts
                 .sender
                 .into_iter()
-                .chain(from.as_deref())
+                .chain(from.iter().map(String::as_str))
                 .any(|s| address_matches(value, s))
         }
         Condition::Recipient { value } => {
@@ -1037,10 +1041,17 @@ mod tests {
             let outcome = evaluate(&rules, &facts(message));
             assert!(outcome.junk, "{}", String::from_utf8_lossy(message));
         }
-        // Two From headers: the first one is displayed, so it is the one checked.
-        let two_from: &[u8] =
-            b"From: x@blocked.example\r\nFrom: ok@fine.example\r\nSubject: s\r\n\r\nbody\r\n";
-        assert!(evaluate(&rules, &facts(two_from)).reject.is_some());
+        // Every From address counts, also where the strict parser gives up:
+        // two From headers, two mailboxes, a raw 8-bit byte, headers only.
+        for message in [
+            &b"From: x@blocked.example\r\nFrom: ok@fine.example\r\nSubject: s\r\n\r\nbody\r\n"[..],
+            b"From: ok@fine.example, X <x@blocked.example>\r\n\r\nbody\r\n",
+            b"Subject: \xff\r\nFrom: x@blocked.example\r\n\r\nbody\r\n",
+            b"From: x@blocked.example\r\nSubject: no body\r\n",
+        ] {
+            let outcome = evaluate(&rules, &facts(message));
+            assert!(outcome.reject.is_some(), "{}", message.escape_ascii());
+        }
         // An encoded-word subject is matched decoded.
         let subject_rule = vec![rule(
             r#"{"name":"s","conditions":[{"type":"subject_contains","value":"invoice"}],"actions":[{"type":"junk"}]}"#,

@@ -716,12 +716,10 @@ impl SenderClaim {
         };
         let from_local = match &from {
             Some(from) => is_local(from),
-            None => froms.iter().any(|value| {
-                value
-                    .split(|c: char| c.is_whitespace() || "<>,;:()\"[]".contains(c))
-                    .filter_map(domain)
-                    .any(|d| is_local(&d))
-            }),
+            None => crate::dkim::from_addresses(message)
+                .iter()
+                .filter_map(|a| domain(a))
+                .any(|d| is_local(&d)),
         };
         Self {
             from_local,

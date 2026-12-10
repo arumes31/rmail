@@ -1824,11 +1824,11 @@ x@unknown.test,X,correct horse battery,
             );
             assert_eq!(lists.global(None, &s("a@other.example")), None);
             assert_eq!(
-                lists.for_mailbox("ANN@native.test", &s("friend@x.example")),
+                lists.for_mailbox("ANN@native.test", &s("friend@x.example"), &[]),
                 Some(ListKind::Allow)
             );
             assert_eq!(
-                lists.for_mailbox("bob@native.test", &s("friend@x.example")),
+                lists.for_mailbox("bob@native.test", &s("friend@x.example"), &[]),
                 None
             );
         }
