@@ -6704,7 +6704,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let mut out = self.qresync_flush(uid);
         let snapshot = match self.snapshot_for(&selected.name, &tag) {
             Ok(snapshot) => snapshot,
-            Err(responses) => return responses,
+            Err(responses) => {
+                out.extend(responses);
+                return out;
+            }
         };
         let mut effective = items;
         if uid && !effective.iter().any(|item| matches!(item, FetchItem::Uid)) {
@@ -6983,7 +6986,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let mut out = self.qresync_flush(uid);
         let snapshot = match self.snapshot_for(&selected.name, &tag) {
             Ok(snapshot) => snapshot,
-            Err(responses) => return responses,
+            Err(responses) => {
+                out.extend(responses);
+                return out;
+            }
         };
         let view = self.addressable(&snapshot, &mut out);
         let star = self.star(uid, &view);
@@ -7085,7 +7091,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let mut out = self.qresync_flush(uid);
         let snapshot = match self.snapshot_for(&selected.name, &tag) {
             Ok(snapshot) => snapshot,
-            Err(responses) => return responses,
+            Err(responses) => {
+                out.extend(responses);
+                return out;
+            }
         };
         let view = self.addressable(&snapshot, &mut out);
         let star = self.star(uid, &view);
@@ -7749,7 +7758,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             highest = highest.max(m.modseq);
         }) {
             Ok(out) => out,
-            Err(out) => {
+            Err(mut out) => {
                 // RFC 5182 2.1: a failed (NO) SEARCH with SAVE empties `$`.
                 if save
                     && out
@@ -7758,6 +7767,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 {
                     self.saved_search.clear();
                 }
+                out.splice(0..0, flushed);
                 return out;
             }
         };
@@ -8037,11 +8047,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             highest = highest.max(m.modseq);
         }) {
             Ok(out) => out,
-            Err(out) => {
+            Err(mut out) => {
                 // RFC 5182 2.1: a failed command with SAVE empties `$`.
                 if ret.is_some_and(|ret| ret.save) {
                     self.saved_search.clear();
                 }
+                out.splice(0..0, flushed);
                 return out;
             }
         };
@@ -10061,8 +10072,12 @@ struct PendingFetch {
     resumable: bool,
 }
 
+/// Bytes a client must take within the write limit.
+const WRITE_PIECE: usize = 64 * 1024;
+
 /// Write response units, through the deflate layer once COMPRESS is on.
-/// A client that does not take them within `limit` ends the session.
+/// A client that takes no piece of them within `limit` ends the session;
+/// a slow one that keeps reading is served.
 async fn write_units<T>(
     stream: &mut T,
     deflate: &mut Option<DeflateLayer>,
@@ -10076,29 +10091,20 @@ where
     if units.is_empty() {
         return Ok(());
     }
-    let write = async {
-        match deflate {
-            None => {
-                for unit in units {
-                    stream
-                        .write_all(&unit)
-                        .await
-                        .map_err(|_| "imap write failed")?;
-                }
-            }
-            Some(layer) => {
-                let compressed = layer.deflate(&units.concat())?;
-                stream
-                    .write_all(&compressed)
-                    .await
-                    .map_err(|_| "imap write failed")?;
-            }
-        }
-        stream.flush().await.map_err(|_| "imap flush failed")
+    let units = match deflate {
+        None => units,
+        Some(layer) => vec![layer.deflate(&units.concat())?],
     };
-    tokio::time::timeout(limit, write)
+    for piece in units.iter().flat_map(|unit| unit.chunks(WRITE_PIECE)) {
+        tokio::time::timeout(limit, stream.write_all(piece))
+            .await
+            .map_err(|_| "imap write timed out")?
+            .map_err(|_| "imap write failed")?;
+    }
+    tokio::time::timeout(limit, stream.flush())
         .await
         .map_err(|_| "imap write timed out")?
+        .map_err(|_| "imap flush failed")
 }
 
 /// Largest piece of client input inflated at once.
@@ -10254,6 +10260,30 @@ mod tests {
             failed.ends_with("c NO [LIMIT] Response exceeds limit\r\n"),
             "{failed}"
         );
+    }
+
+    #[test]
+    fn with_qresync_a_failed_uid_command_still_reports_vanished() {
+        let mut mailbox = InMemoryMailbox::new();
+        assert!(mailbox.add_mailbox("INBOX"));
+        for _ in 0..40 {
+            mailbox.add_message("INBOX", &[], "", b"Subject: x\r\n\r\nx\r\n".to_vec());
+        }
+        let mut session = memory_session(mailbox);
+        assert!(memory_reply(&mut session, "b ENABLE QRESYNC\r\n").contains("b OK"));
+        assert!(memory_reply(&mut session, "c SELECT INBOX\r\n").contains("c OK"));
+        // Another client expunges; then this one's UID SEARCH fails.
+        session.mailbox.expunge("INBOX", &[1]).unwrap();
+        session.limits.max_response_bytes = 64;
+        let failed = memory_reply(&mut session, "d UID SEARCH ALL\r\n");
+        assert!(failed.contains("* VANISHED 1\r\n"), "{failed}");
+        assert!(failed.contains("d NO [LIMIT]"), "{failed}");
+        // The same for a command that fails before it reads any message.
+        session.mailbox.expunge("INBOX", &[2]).unwrap();
+        session.limits.max_messages = 1;
+        let failed = memory_reply(&mut session, "e UID FETCH 3 (FLAGS)\r\n");
+        assert!(failed.contains("* VANISHED 2\r\n"), "{failed}");
+        assert!(failed.contains("e NO [LIMIT]"), "{failed}");
     }
 
     #[test]
