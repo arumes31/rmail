@@ -6,12 +6,12 @@
 | --- | --- |
 | Language | Rust, edition 2024, toolchain 1.100.0 (`rust-toolchain.toml`), MSRV 1.94 |
 | Async runtime | tokio 1.53 |
-| HTTP | axum 0.8, axum-server 0.8, hyper-util 0.1 |
+| HTTP | axum 0.8, axum-server 0.9, hyper-util 0.1 |
 | Database | sqlx 0.9 (PostgreSQL, rustls), PostgreSQL 18 |
 | TLS | rustls 0.23 (ring), tokio-rustls 0.26, x509-parser 0.18, webpki-roots 1.0 |
 | Certificates | instant-acme 0.8 (ACME HTTP-01 / DNS-01), rcgen 0.14 |
-| Crypto | ring 0.17, rsa 0.9 (DKIM), sha-crypt 0.6 (SHA512-CRYPT), zeroize 1.9 |
-| SQLite | rusqlite 0.41 with bundled SQLite 3.54: the per-account webmail search index (FTS5), and read-only source access in `rmail-import` |
+| Crypto | ring 0.17, rsa 0.10 (DKIM), sha-crypt 0.6 (SHA512-CRYPT), zeroize 1.9 |
+| SQLite | rusqlite 0.43 with bundled SQLite 3.54: the per-account webmail search index (FTS5), and read-only source access in `rmail-import` |
 | Spam / virus | rspamd 4.2 (with Redis 8), ClamAV 1.4 |
 | Optional antispam sidecars | Laya classifier and llama.cpp (small instruct model) in `lab/antispam`, lab only |
 | Container | multi-stage `Dockerfile`: `rust:1.100.0-bookworm` build, `debian:bookworm-slim` runtime, UID 10001 |
