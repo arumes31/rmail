@@ -75,10 +75,12 @@ const LARGE_BODY_PER_USER: usize = 2;
 /// Partnerships idle this long are pruned when the device cap is reached.
 const STALE_DEVICE_SECS: u64 = 90 * 24 * 3600;
 const MAX_WINDOW: usize = 200;
-/// Item bytes the Fetches of one request may put in its reply.
+/// Item bytes one request may put in its reply.
 const MAX_FETCH_BYTES: usize = 50 * 1024 * 1024;
+/// Collections one Sync may name.
+const MAX_SYNC_COLLECTIONS: usize = 64;
 
-/// Fetches (Sync or ItemOperations) one request has answered so far: a few
+/// Items (Sync or ItemOperations) one request has answered so far: a few
 /// bytes of request must not make the server build gigabytes of reply.
 #[derive(Default)]
 struct FetchBudget {
@@ -909,6 +911,17 @@ impl Session {
         let window = request
             .and_then(|r| r.child_text("AirSync:WindowSize"))
             .and_then(|w| w.parse::<usize>().ok());
+        if collections.children_named("AirSync:Collection").count() > MAX_SYNC_COLLECTIONS {
+            // MS-ASCMD 2.2.3.177.17: too many collections, with the limit.
+            return wbxml_reply(
+                &Element::new("AirSync:Sync")
+                    .with(Element::text("AirSync:Status", "15"))
+                    .with(Element::text(
+                        "AirSync:Limit",
+                        MAX_SYNC_COLLECTIONS.to_string(),
+                    )),
+            );
+        }
         let Some(mut mailbox) = self.mailbox() else {
             return sync_status(5);
         };
@@ -1360,7 +1373,7 @@ impl Session {
                 sent += 1;
             }
             for message in visible.iter().filter(|m| rebuilt.contains(&m.uid)) {
-                if sent >= window {
+                if sent >= window || !budget.take(message.size as usize) {
                     more = true;
                     break;
                 }
@@ -1391,7 +1404,7 @@ impl Session {
                 if held.contains_key(&message.uid) {
                     continue;
                 }
-                if sent >= window {
+                if sent >= window || !budget.take(message.size as usize) {
                     more = true;
                     break;
                 }
@@ -4034,7 +4047,7 @@ impl Session {
                 Some(_) => "AirSync:Change",
                 None => "AirSync:Add",
             };
-            if sent >= window {
+            if sent >= window || !budget.take(text.len()) {
                 more = true;
                 break;
             }
@@ -9391,6 +9404,59 @@ DTSTART;TZID=Europe/Vienna:20261102T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             session.state.collection_locks.lock().unwrap().len() <= 1,
             "unheld locks are dropped"
         );
+    }
+
+    #[tokio::test]
+    async fn a_sync_naming_one_folder_many_times_gets_a_bounded_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let maildir =
+            crate::maildir::Maildir::create(root.path().join("mail/example.test/ann/Maildir"))
+                .unwrap();
+        for _ in 0..5 {
+            maildir
+                .deliver(
+                    b"Subject: again\r\n\r\nx\r\n",
+                    crate::maildir::MaildirLimits::default(),
+                )
+                .unwrap();
+        }
+        let session = test_session(root.path(), None);
+        session.sync(Some(&sync_request("0", None)));
+        let request = |count: usize| {
+            let mut collections = Element::new("AirSync:Collections");
+            for _ in 0..count {
+                collections.push(
+                    Element::new("AirSync:Collection")
+                        .with(Element::text("AirSync:SyncKey", "1"))
+                        .with(Element::text("AirSync:CollectionId", "INBOX")),
+                );
+            }
+            Element::new("AirSync:Sync").with(collections)
+        };
+        // Each repeat matches the previous key and would replay all five.
+        let doc = decoded(session.sync(Some(&request(MAX_SYNC_COLLECTIONS)))).await;
+        let replies: Vec<&Element> = doc
+            .child("AirSync:Collections")
+            .unwrap()
+            .children_named("AirSync:Collection")
+            .collect();
+        let adds: usize = replies
+            .iter()
+            .filter_map(|c| c.child("AirSync:Commands"))
+            .map(|c| c.children_named("AirSync:Add").count())
+            .sum();
+        assert_eq!(adds, MAX_WINDOW);
+        assert!(
+            replies
+                .last()
+                .unwrap()
+                .child("AirSync:MoreAvailable")
+                .is_some()
+        );
+
+        let doc = decoded(session.sync(Some(&request(MAX_SYNC_COLLECTIONS + 1)))).await;
+        assert_eq!(doc.child_text("AirSync:Status"), Some("15"));
+        assert!(doc.child("AirSync:Collections").is_none());
     }
 
     #[tokio::test]
