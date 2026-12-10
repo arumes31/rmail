@@ -3350,7 +3350,7 @@
     const age = number("Queue: oldest message older than (minutes)", current.queue_max_age_minutes, "0 turns the rule off.");
     const disk = number("Free disk space below (%)", current.disk_min_free_percent, "The data volume, 0 to 50. 0 turns the rule off.");
     const cert = number("Certificate expires in fewer than (days)", current.cert_min_days, "0 to 90. 0 turns the rule off.");
-    const sidecars = checkbox(rules, "rspamd or ClamAV does not answer", current.sidecars);
+    const sidecars = checkbox(rules, "rspamd or ClamAV does not answer for 5 minutes", current.sidecars);
     rules.appendChild(node("p", "adm-hint", t("The classifier and LLM sidecar has no health check, so it is not monitored.")));
     const cooldown = number("Cooldown (minutes)", current.cooldown_minutes, "1 to 10080.");
     form.appendChild(rules);
