@@ -480,14 +480,32 @@ async fn serve() -> Result<(), String> {
         // Sealed secrets (relay passwords, admin TOTP) need a readable key file.
         // Without one they sit in the database and its backups as plaintext,
         // so starting without it takes an explicit opt-out (labs and tests).
-        if !rmail::secret_box::configured()
+        if rmail::secret_box::configured()
             .map_err(|error| format!("RMAIL_SECRET_KEY_FILE is unusable: {error}"))?
         {
-            match std::env::var("RMAIL_ALLOW_PLAINTEXT_SECRETS").as_deref() {
-                Ok("true") => eprintln!(
-                    "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds and relay \
-                     passwords are stored in the database (and its backups) as plaintext"
+            // Secrets stored before the key existed: seal them now.
+            match rmail::secret_box::legacy_plaintext(&pool, true).await {
+                Ok(0) => {}
+                Ok(sealed) => {
+                    eprintln!("rmail: sealed {sealed} stored secret(s) that were plaintext")
+                }
+                Err(error) => eprintln!(
+                    "rmail: WARNING: stored plaintext secrets were not sealed ({error}); \
+                     the next start tries again"
                 ),
+            }
+        } else {
+            match std::env::var("RMAIL_ALLOW_PLAINTEXT_SECRETS").as_deref() {
+                Ok("true") => {
+                    eprintln!(
+                        "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds, \
+                         relay passwords, the VAPID private key, the alert webhook and push \
+                         subscription URLs are stored in the database (and its backups) as \
+                         plaintext"
+                    );
+                    // Shown as degraded (`secrets_plaintext`) and by the doctor.
+                    http_settings.health.set_plaintext_secrets();
+                }
                 Err(_) | Ok("") | Ok("false") => {
                     return Err("RMAIL_SECRET_KEY_FILE is required (create the key with \
                          `openssl rand -base64 32`); RMAIL_ALLOW_PLAINTEXT_SECRETS=true starts \
@@ -1059,32 +1077,34 @@ async fn serve() -> Result<(), String> {
                 )
                 .router(),
             );
-            let admin_router = admin_router.merge(
-                std::sync::Arc::new(
-                    rmail::mailbox_admin::MailboxAdminState::new(
-                        pool.clone(),
-                        dkim_authorizer.clone(),
-                        layout.mail.clone(),
-                        home_delivery
-                            .as_ref()
-                            .map(|home| home.roots.clone())
-                            .unwrap_or_default(),
-                    )
-                    // Deleting a mailbox also removes its calendars, contacts, shares,
-                    // filters and quarantine entries.
-                    .with_cleanup(
-                        Some(layout.root.join("dav")),
-                        std::env::var_os("SIEVE_STORE_DIR").map(std::path::PathBuf::from),
-                        Some(quarantine_store.clone()),
-                    )
-                    // "Sign out everywhere" ends the mailbox's webmail sessions.
-                    .with_sessions(users.clone())
-                    // "Sign in as this user" needs an admin account session.
-                    .with_admin_sessions(admin_sessions.clone())
-                    .with_device_setup(device_setup.clone()),
+            let mailbox_admin = std::sync::Arc::new(
+                rmail::mailbox_admin::MailboxAdminState::new(
+                    pool.clone(),
+                    dkim_authorizer.clone(),
+                    layout.mail.clone(),
+                    home_delivery
+                        .as_ref()
+                        .map(|home| home.roots.clone())
+                        .unwrap_or_default(),
                 )
-                .router(),
+                // Deleting a mailbox also removes its calendars, contacts, shares,
+                // filters, quarantine entries and device partnerships.
+                .with_cleanup(
+                    Some(layout.root.join("dav")),
+                    std::env::var_os("SIEVE_STORE_DIR").map(std::path::PathBuf::from),
+                    Some(quarantine_store.clone()),
+                )
+                .with_activesync_state(layout.root.join("activesync"))
+                // "Sign out everywhere" ends the mailbox's webmail sessions.
+                .with_sessions(users.clone())
+                // "Sign in as this user" needs an admin account session.
+                .with_admin_sessions(admin_sessions.clone())
+                .with_device_setup(device_setup.clone()),
             );
+            // A delete whose cleanup failed keeps its address reserved until
+            // this finishes it.
+            services.spawn(mailbox_admin.clone().retry_cleanups_loop(stop.subscribe()));
+            let admin_router = admin_router.merge(mailbox_admin.router());
             let admin_router = match std::env::var_os("DKIM_KEY_DIR") {
                 Some(dir) => admin_router.merge(
                     std::sync::Arc::new(rmail::dkim_admin::DkimAdminState::new(

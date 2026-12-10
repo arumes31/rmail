@@ -1,6 +1,8 @@
 //! Fresh-PostgreSQL contract for webmail Web Push subscriptions (migration
 //! 58): the device limit, one push per device and minute across instances,
-//! and a 404/410 from the push service deleting the subscription.
+//! and a 404/410 from the push service deleting the subscription. Also
+//! migration 62: a deleted mailbox takes its records with it and its address
+//! stays reserved until the service ends the reservation.
 //!
 //! Runs only with the isolated lab roles:
 //! `RMAIL_TEST_MIGRATOR_URL`, `RMAIL_TEST_APP_URL`, `RMAIL_TEST_DOVECOT_URL`.
@@ -10,12 +12,13 @@ use std::time::Duration;
 use rmail::webmail::push::{
     MAX_DEVICES, Outcome, claim, record, registered, subscribe, unsubscribe,
 };
+use sqlx::Connection;
 use sqlx::postgres::PgPoolOptions;
 
 async fn pool(name: &str) -> sqlx::PgPool {
     let url = std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
     PgPoolOptions::new()
-        .max_connections(2)
+        .max_connections(8)
         .acquire_timeout(Duration::from_secs(5))
         .connect(&url)
         .await
@@ -31,6 +34,44 @@ async fn webmail_push_subscriptions_postgres_contract() {
     let dovecot = pool("RMAIL_TEST_DOVECOT_URL").await;
     let alice = "alice@example.test";
     let endpoint = |n: i64| format!("https://push.example.net/send/{n}");
+    sqlx::query("SELECT rmail.admin_domain_upsert('example.test', false)")
+        .execute(&app)
+        .await
+        .unwrap();
+    let create =
+        "SELECT rmail.admin_mailbox_upsert($1, NULL, '$6$synthetic', NULL, NULL, NULL, NULL)";
+    for address in [alice, "bob@example.test", "carol@example.test"] {
+        sqlx::query(create)
+            .bind(address)
+            .execute(&app)
+            .await
+            .unwrap();
+    }
+    // Only a mailbox registers a browser.
+    assert!(
+        !subscribe(&app, "nobody@example.test", &endpoint(0))
+            .await
+            .unwrap()
+    );
+
+    // Registrations racing for one mailbox never exceed the limit.
+    let racing: Vec<_> = (0..3 * MAX_DEVICES)
+        .map(|n| {
+            let (app, endpoint) = (app.clone(), endpoint(n));
+            tokio::spawn(async move { subscribe(&app, "carol@example.test", &endpoint).await })
+        })
+        .collect();
+    let mut accepted = 0;
+    for task in racing {
+        accepted += i64::from(task.await.unwrap().unwrap());
+    }
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rmail.webmail_push_subscriptions WHERE address = 'carol@example.test'",
+    )
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    assert_eq!((accepted, stored), (MAX_DEVICES, MAX_DEVICES));
 
     // Up to the limit; registering the same browser again is fine.
     for n in 0..MAX_DEVICES {
@@ -85,6 +126,154 @@ async fn webmail_push_subscriptions_postgres_contract() {
     .await
     .unwrap();
     assert_eq!(left, MAX_DEVICES - 2);
+
+    // A deleted mailbox takes its subscriptions, preferences, lists and
+    // annotations with it (migration 62); other mailboxes keep theirs.
+    let prefs = "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)";
+    let stored_prefs = serde_json::json!({
+        "signature": "Alice", "trusted_senders": ["@shop.example"],
+        "canned": [{ "name": "thanks", "text": "Thank you" }],
+    });
+    for key in [
+        "user-prefs:alice@example.test",
+        "user-prefs:bob@example.test",
+    ] {
+        sqlx::query(prefs)
+            .bind(key)
+            .bind(&stored_prefs)
+            .execute(&app)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO rmail.sender_lists(owner, kind, pattern) VALUES \
+         ('alice@example.test', 'allow', 'friend.example'), ('', 'block', 'spam.example')",
+    )
+    .execute(&app)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rmail.imap_annotations(owner, mailbox, uidvalidity, uid, entry, viewer, value) \
+         VALUES ('alice@example.test', 'INBOX', 1, 1, '/comment', '', 'x'), \
+                ('bob@example.test', 'INBOX', 1, 1, '/comment', 'alice@example.test', 'y'), \
+                ('bob@example.test', 'INBOX', 1, 1, '/comment', '', 'z')",
+    )
+    .execute(&app)
+    .await
+    .unwrap();
+    let left = |app: sqlx::PgPool| async move {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM rmail.webmail_push_subscriptions \
+                     WHERE address = 'alice@example.test'), \
+                    (SELECT count(*) FROM rmail.server_settings \
+                     WHERE key = 'user-prefs:alice@example.test'), \
+                    (SELECT count(*) FROM rmail.sender_lists WHERE owner = 'alice@example.test'), \
+                    (SELECT count(*) FROM rmail.imap_annotations \
+                     WHERE owner = 'alice@example.test' OR viewer = 'alice@example.test')",
+        )
+        .fetch_one(&app)
+        .await
+        .unwrap()
+    };
+    assert_eq!(left(app.clone()).await, (MAX_DEVICES - 2, 1, 1, 2));
+    sqlx::query("SELECT rmail.admin_mailbox_delete($1)")
+        .bind(alice)
+        .execute(&app)
+        .await
+        .unwrap();
+    assert_eq!(left(app.clone()).await, (0, 0, 0, 0));
+    let others: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM rmail.webmail_push_subscriptions \
+                 WHERE address = 'bob@example.test'), \
+                (SELECT count(*) FROM rmail.server_settings \
+                 WHERE key = 'user-prefs:bob@example.test'), \
+                (SELECT count(*) FROM rmail.sender_lists WHERE owner = ''), \
+                (SELECT count(*) FROM rmail.imap_annotations WHERE owner = 'bob@example.test')",
+    )
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    assert_eq!(others, (1, 1, 1, 1));
+    // A session that outlived the delete registers nothing.
+    assert!(!subscribe(&app, alice, &endpoint(0)).await.unwrap());
+
+    // The address is reserved until the service has removed the stored data.
+    let refused = sqlx::query(create)
+        .bind(alice)
+        .execute(&app)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("55006")
+    );
+    // The app role ends a reservation; it cannot make one.
+    assert!(
+        sqlx::query(
+            "INSERT INTO rmail.mailbox_pending_cleanup(address, home) VALUES ('x@example.test', '')"
+        )
+        .execute(&app)
+        .await
+        .is_err()
+    );
+    // Whatever was written for the address meanwhile is gone when a new
+    // mailbox takes it.
+    sqlx::query(prefs)
+        .bind("user-prefs:alice@example.test")
+        .bind(&stored_prefs)
+        .execute(&app)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO rmail.webmail_push_subscriptions(address, endpoint) \
+         VALUES ('alice@example.test', 'https://push.example.net/send/late')",
+    )
+    .execute(&app)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM rmail.mailbox_pending_cleanup WHERE address = $1")
+        .bind(alice)
+        .execute(&app)
+        .await
+        .unwrap();
+    sqlx::query(create).bind(alice).execute(&app).await.unwrap();
+    assert_eq!(left(app.clone()).await, (0, 0, 0, 0));
+    assert!(claim(&app, alice).await.unwrap().is_empty());
+    assert!(subscribe(&app, alice, &endpoint(0)).await.unwrap());
+
+    // The migration's cleanup of records whose mailbox is gone (run again
+    // here, as the schema owner): only those go.
+    sqlx::query(prefs)
+        .bind("user-prefs:gone@example.test")
+        .bind(&stored_prefs)
+        .execute(&app)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO rmail.webmail_push_subscriptions(address, endpoint) \
+         VALUES ('gone@example.test', 'https://push.example.net/send/gone')",
+    )
+    .execute(&app)
+    .await
+    .unwrap();
+    const MIGRATION: &str = include_str!("../migrations/0062_mailbox_lifecycle.sql");
+    let orphans: &'static str = &MIGRATION[MIGRATION.find("DO $$").expect("cleanup block")..];
+    let mut owner = sqlx::PgConnection::connect(&migrator).await.expect("owner");
+    sqlx::raw_sql(orphans).execute(&mut owner).await.unwrap();
+    let kept: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM rmail.webmail_push_subscriptions), \
+                (SELECT count(*) FROM rmail.server_settings WHERE key LIKE 'user-prefs:%'), \
+                (SELECT count(*) FROM rmail.sender_lists), \
+                (SELECT count(*) FROM rmail.imap_annotations)",
+    )
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    // alice 1, bob 1, carol 10; bob's preferences; the admin-wide list; bob's note.
+    assert_eq!(kept, (MAX_DEVICES + 2, 1, 1, 1));
 
     // Dovecot's role cannot read the endpoints.
     assert!(

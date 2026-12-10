@@ -63,6 +63,10 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   `RMAIL_ALLOW_PLAINTEXT_SECRETS=true`, for labs and tests only) and when the
   file is accessible by group or others. The key is in no backup; keep a copy off the host together with
   `rmail.compose.env`, or the sealed values in every database dump are lost.
+  Without a key rmail is degraded (`secrets_plaintext`) and `rmail doctor`
+  warns. Once a key is set, the next start seals the admin two-factor seeds,
+  relay passwords and the VAPID private key that were stored as plaintext;
+  the doctor counts what is still unsealed.
 - **Step-up for destructive admin actions**: deleting anything, emptying a
   mailbox, wiping a mobile device, flushing Redis or signing in as a user
   (full admin accounts only), and what would outlive a stolen session:
@@ -245,12 +249,13 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   (compose default 2 GiB) or below 1% free inodes. An rspamd or ClamAV
   sidecar that does not answer is printed as degraded and does not fail it.
 - **Degraded**: rmail serves mail but needs an operator when the certificate
-  has expired or expires within 7 days, rspamd or ClamAV do not answer, or
-  the file backup is overdue. `/readyz` still answers 200 with
-  `"status":"degraded"`; with the monitoring token
+  has expired or expires within 7 days, rspamd or ClamAV do not answer, the
+  file backup is overdue, or it runs without a secret key. `/readyz` still
+  answers 200 with `"status":"degraded"`; with the monitoring token
   (`Authorization: Bearer ...`) it adds `"degraded_reasons"`
   (`certificate_expired`, `certificate_expiring`, `rspamd_down`,
-  `clamav_down`, `backup_overdue`), which are not shown to anonymous callers;
+  `clamav_down`, `backup_overdue`, `secrets_plaintext`), which are not shown
+  to anonymous callers;
   `/api/v1/monitoring/health` adds `degraded` and `degraded_reasons`, the
   metrics `rmail_degraded`, and the admin dashboard shows a banner.
 - **Admin notices** (always on, independent of the alerting settings): give
@@ -809,6 +814,12 @@ target and checks every hash.)
 - A mailbox deleted in the admin center within 30 days is still under
   `data/deleted-mail/`; move its folder back to `data/domains/<domain>/<user>`
   after re-creating the mailbox.
+- A delete removes everything kept for the address (preferences, push
+  subscriptions, shares, app passwords, allow/block lists, calendars,
+  contacts, filters, device partnerships). If the stored mail or those files
+  cannot be removed (a full disk), the delete answers 500 and the address
+  stays reserved: no mailbox or alias takes it until rmail has finished the
+  cleanup, which it retries at start and every five minutes.
 
 ### DNS records missing
 

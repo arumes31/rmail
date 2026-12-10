@@ -234,6 +234,31 @@ async fn domain_admin_contract(
         "zed untouched"
     );
 
+    // Shares across domains (made by a full admin): the domain admin's detail
+    // page names only addresses of its own domains.
+    for (mailbox, member) in [
+        ("dee@own.test", "zed@other.test"),
+        ("zed@other.test", "dee@own.test"),
+    ] {
+        let (status, _) = call(
+            token_router,
+            "POST",
+            &format!("/api/v1/admin/mailboxes/{mailbox}/shares"),
+            Some(&format!(r#"{{"member":"{member}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let detail = "/api/v1/admin/mailboxes/dee@own.test/detail";
+    let (status, own) = call_as(&scoped, &token, "GET", detail, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(own["mailbox"]["shared"], true, "{own}");
+    assert_eq!(own["shares"], serde_json::json!([]), "{own}");
+    assert_eq!(own["can_open"], serde_json::json!([]), "{own}");
+    let (_, full) = call(token_router, "GET", detail, None).await;
+    assert_eq!(full["shares"], serde_json::json!(["zed@other.test"]));
+    assert_eq!(full["can_open"], serde_json::json!(["zed@other.test"]));
+
     let (status, _) = call_as(
         &scoped,
         &token,
@@ -1895,4 +1920,328 @@ x@unknown.test,X,correct horse battery,
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// Audit entries of `action` for `target` (read as the schema owner).
+async fn audited(owner: &mut sqlx::PgConnection, action: &str, target: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM rmail.admin_audit WHERE action = $1 AND target = $2")
+        .bind(action)
+        .bind(target)
+        .fetch_one(owner)
+        .await
+        .unwrap()
+}
+
+/// Migration 62 through the HTTP API: a delete whose cleanup fails keeps the
+/// address reserved until a retry finishes it; the next mailbox of the
+/// address inherits nothing; a mailbox change and its audit entry commit
+/// together; a failed preference read never rewrites the trusted senders.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires fresh isolated PostgreSQL and app role env"]
+async fn mailbox_lifecycle_postgres_contract() {
+    let migrator = std::env::var("RMAIL_TEST_MIGRATOR_URL").expect("migrator URL");
+    rmail::migration::run(&migrator).await.expect("migrations");
+    let mut owner = sqlx::PgConnection::connect(&migrator).await.expect("owner");
+    let app_url = std::env::var("RMAIL_TEST_APP_URL").expect("app URL");
+    let app = sqlx::PgPool::connect(&app_url).await.expect("app pool");
+    let data = tempfile::tempdir().unwrap();
+    let mail_root = data.path().join("mail");
+    let dav = data.path().join("dav");
+    let eas = data.path().join("activesync");
+    let state = Arc::new(
+        MailboxAdminState::new(
+            app.clone(),
+            Arc::new(StaticToken::new(TOKEN).unwrap()),
+            mail_root.clone(),
+            Vec::new(),
+        )
+        .with_cleanup(Some(dav.clone()), None, None)
+        .with_activesync_state(eas.clone()),
+    );
+    let router = state.clone().router();
+    let mailboxes = "/api/v1/admin/mailboxes";
+    let old = r#"{"address":"old@life.test","name":"Old","password":"correct horse battery"}"#;
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/domains",
+        Some(r#"{"name":"life.test"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for body in [
+        old,
+        r#"{"address":"peer@life.test","password":"correct horse battery"}"#,
+    ] {
+        let (status, created) = call(&router, "POST", mailboxes, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+    }
+
+    // What the first owner of old@life.test leaves behind.
+    let message = mail_root.join("life.test/old/Maildir/cur/1:2,S");
+    std::fs::create_dir_all(message.parent().unwrap()).unwrap();
+    std::fs::write(&message, b"Subject: private\r\n\r\nold mail\r\n").unwrap();
+    std::fs::create_dir_all(dav.join("old@life.test/calendars/default")).unwrap();
+    std::fs::create_dir_all(eas.join("old@life.test/Phone1")).unwrap();
+    sqlx::query("INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)")
+        .bind("user-prefs:old@life.test")
+        .bind(serde_json::json!({ "signature": "Old", "trusted_senders": ["@shop.example"] }))
+        .execute(&app)
+        .await
+        .unwrap();
+    let browser = "https://push.example.net/send/old";
+    assert!(
+        rmail::webmail::push::subscribe(&app, "old@life.test", browser)
+            .await
+            .unwrap()
+    );
+    let shares = "/api/v1/admin/mailboxes/peer@life.test/shares";
+    let member = r#"{"member":"old@life.test"}"#;
+    let (status, _) = call(&router, "POST", shares, Some(member)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The archive directory cannot be made: the delete stands, the cleanup fails.
+    let archive = data.path().join("deleted-mail");
+    std::fs::write(&archive, b"").unwrap();
+    let one = "/api/v1/admin/mailboxes/old@life.test";
+    let (status, failed) = call(&router, "DELETE", one, None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        failed["error"].as_str().unwrap().contains("reserved"),
+        "{failed}"
+    );
+    assert_eq!(
+        audited(&mut owner, "mailbox.delete", "old@life.test").await,
+        1
+    );
+    assert!(message.is_file(), "the old mail is still in place");
+    // No mailbox, alias or imported row takes the address meanwhile.
+    for body in [
+        old,
+        r#"{"address":"old@life.test","redirect_to":"peer@life.test","redirect_only":true}"#,
+    ] {
+        let (status, refused) = call(&router, "POST", mailboxes, Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains("reserved"),
+            "{refused}"
+        );
+    }
+    let import = router
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/admin/mailboxes/import")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "text/csv")
+                .body(Body::from("old@life.test,Old,correct horse battery,\n"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(import.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let imported: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(imported["results"][0]["ok"], false, "{imported}");
+    assert_eq!(state.retry_cleanups().await, 1);
+    assert!(message.is_file());
+
+    // The retry finishes the cleanup and frees the address.
+    std::fs::remove_file(&archive).unwrap();
+    assert_eq!(state.retry_cleanups().await, 0);
+    assert!(!mail_root.join("life.test/old").exists());
+    assert_eq!(
+        std::fs::read_dir(archive.join("life.test"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert!(!dav.join("old@life.test").exists());
+    assert!(!eas.join("old@life.test").exists());
+    let (status, created) = call(&router, "POST", mailboxes, Some(old)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    // The new mailbox of the address starts with nothing of the old one.
+    let prefs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rmail.server_settings WHERE key = 'user-prefs:old@life.test'",
+    )
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    assert_eq!(prefs, 0);
+    assert!(
+        !rmail::webmail::push::registered(&app, "old@life.test", browser)
+            .await
+            .unwrap()
+    );
+    let (_, detail) = call(&router, "GET", &format!("{one}/detail"), None).await;
+    assert_eq!(detail["can_open"], serde_json::json!([]), "{detail}");
+    assert!(!mail_root.join("life.test/old").exists());
+
+    // Without its audit entry a mailbox change does not happen.
+    let (status, _) = call(&router, "POST", shares, Some(member)).await;
+    assert_eq!(status, StatusCode::OK);
+    let audit = "FUNCTION rmail.admin_audit_record(text,text,text,inet,jsonb)";
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "REVOKE EXECUTE ON {audit} FROM rmail_app"
+    )))
+    .execute(&mut owner)
+    .await
+    .unwrap();
+    for (method, uri, body) in [
+        (
+            "POST",
+            mailboxes,
+            Some(
+                r#"{"address":"old@life.test","name":"Renamed","password":"another horse battery"}"#,
+            ),
+        ),
+        (
+            "POST",
+            mailboxes,
+            Some(r#"{"address":"new@life.test","password":"correct horse battery"}"#),
+        ),
+        ("DELETE", &format!("{shares}/old@life.test"), None),
+        ("DELETE", one, None),
+    ] {
+        let (status, _) = call(&router, method, uri, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
+    }
+    let share_other = "/api/v1/admin/mailboxes/old@life.test/shares";
+    let (status, _) = call(
+        &router,
+        "POST",
+        share_other,
+        Some(r#"{"member":"peer@life.test"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (_, listed) = call(
+        &router,
+        "GET",
+        "/api/v1/admin/mailboxes?domain=life.test",
+        None,
+    )
+    .await;
+    let listed: Vec<(&str, &str)> = listed["mailboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["address"].as_str().unwrap(),
+                m["name"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(listed, [("old@life.test", "Old"), ("peer@life.test", "")]);
+    let granted: Vec<(String, String)> =
+        sqlx::query_as("SELECT mailbox, member FROM rmail.mailbox_shares")
+            .fetch_all(&app)
+            .await
+            .unwrap();
+    assert_eq!(
+        granted,
+        [("peer@life.test".to_owned(), "old@life.test".to_owned())]
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT EXECUTE ON {audit} TO rmail_app"
+    )))
+    .execute(&mut owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited(&mut owner, "mailbox.update", "old@life.test").await,
+        0
+    );
+    let rename = r#"{"address":"old@life.test","name":"Renamed"}"#;
+    let (status, _) = call(&router, "POST", mailboxes, Some(rename)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        audited(&mut owner, "mailbox.update", "old@life.test").await,
+        1
+    );
+
+    // "Always trust" with unreadable preferences changes nothing.
+    let policy = rmail::smtp_auth::SmtpAuthPolicy {
+        total_timeout: std::time::Duration::from_secs(30),
+        ..Default::default()
+    };
+    let auth = rmail::smtp_auth::SmtpAuthenticator::new(&app_url, policy).unwrap();
+    let queue = Arc::new(
+        rmail::alias_forward::QueueForwarder::new(
+            rmail::queue_spool::QueueSpool::create(data.path().join("queue")).unwrap(),
+            rmail::queue_spool::QueuePolicy::default(),
+        )
+        .unwrap(),
+    );
+    let users = Arc::new(rmail::user_quarantine::UserQuarantineState::new(
+        Arc::new(
+            rmail::quarantine_store::QuarantineStore::open(&data.path().join("q"), queue).unwrap(),
+        ),
+        auth,
+        rmail::submit::default_throttle(),
+    ));
+    let login = Request::post("/api/v1/user/session")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"login":"peer@life.test","password":"correct horse battery"}"#,
+        ))
+        .unwrap();
+    let response = users.clone().router().oneshot(login).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let signed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let token = signed["token"].as_str().unwrap();
+    let webmail = Arc::new(
+        rmail::webmail::WebmailState::new(users, mail_root.clone(), None).with_pool(app.clone()),
+    )
+    .router();
+    let trusted = "/api/v1/user/mail/trusted";
+    let trust = |sender: &str| format!(r#"{{"sender":"{sender}","trusted":true}}"#);
+    let (status, _) = user_call(
+        &webmail,
+        token,
+        "POST",
+        trusted,
+        None,
+        Some(&trust("@shop.example")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let stored = || {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT value -> 'trusted_senders' FROM rmail.server_settings \
+             WHERE key = 'user-prefs:peer@life.test'",
+        )
+        .fetch_one(&app)
+    };
+    assert_eq!(
+        stored().await.unwrap(),
+        serde_json::json!(["@shop.example"])
+    );
+    // A field the service cannot read back (as a failed read would be).
+    sqlx::query(
+        "UPDATE rmail.server_settings SET value = value || '{\"canned\": 5}' \
+         WHERE key = 'user-prefs:peer@life.test'",
+    )
+    .execute(&app)
+    .await
+    .unwrap();
+    let (status, _) = user_call(
+        &webmail,
+        token,
+        "POST",
+        trusted,
+        None,
+        Some(&trust("news@other.example")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        stored().await.unwrap(),
+        serde_json::json!(["@shop.example"])
+    );
 }

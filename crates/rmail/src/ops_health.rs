@@ -3,7 +3,8 @@
 //!
 //! Degraded means rmail serves mail but needs an operator: an expired or
 //! soon expiring certificate, an rspamd / ClamAV sidecar that does not
-//! answer, an overdue file backup. `/readyz` stays 200 and the container
+//! answer, an overdue file backup, secrets stored without a secret key.
+//! `/readyz` stays 200 and the container
 //! stays healthy; the reasons are fixed codes (no paths or hosts), since
 //! `/readyz` is reachable on the public listener too.
 
@@ -59,6 +60,8 @@ struct Inner {
     active_not_after: Mutex<Option<SystemTime>>,
     /// A backup that never succeeded is overdue counted from here.
     started: Instant,
+    /// Started without `RMAIL_SECRET_KEY_FILE`: stored secrets are plaintext.
+    plaintext_secrets: std::sync::atomic::AtomicBool,
 }
 
 /// Shared by the HTTP health routes and the alert loop (which probes the
@@ -80,7 +83,16 @@ impl Health {
             sidecars_down: Mutex::new(Vec::new()),
             active_not_after: Mutex::new(None),
             started: Instant::now(),
+            plaintext_secrets: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    /// The service runs without a secret key (`RMAIL_ALLOW_PLAINTEXT_SECRETS`):
+    /// degraded, reason `secrets_plaintext`, until it is started with one.
+    pub fn set_plaintext_secrets(&self) {
+        self.0
+            .plaintext_secrets
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The TLS listener activated a certificate expiring at `not_after`.
@@ -133,11 +145,19 @@ impl Health {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        reasons(
+        let mut reasons = reasons(
             self.certificate_seconds_left(),
             self.backup_overdue(),
             &sidecars,
-        )
+        );
+        if self
+            .0
+            .plaintext_secrets
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            reasons.push("secrets_plaintext");
+        }
+        reasons
     }
 
     /// [`Self::reasons`] off the async workers.
@@ -334,5 +354,11 @@ mod tests {
         assert!(health.reasons().is_empty(), "before activation: the file");
         health.set_active_certificate(SystemTime::now() - Duration::from_secs(3600));
         assert_eq!(health.reasons(), ["certificate_expired"]);
+        // Started without a secret key: degraded until restarted with one.
+        health.set_plaintext_secrets();
+        assert_eq!(
+            health.reasons(),
+            ["certificate_expired", "secrets_plaintext"]
+        );
     }
 }

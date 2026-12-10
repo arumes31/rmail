@@ -862,7 +862,10 @@ pub(super) async fn set_trusted(
             "enter an address (name@example.com) or a domain (@example.com)",
         );
     };
-    let mut prefs = load_prefs(pool, &address).await;
+    // Never from defaults: a failed read would replace the whole list.
+    let Ok(mut prefs) = try_load_prefs(pool, &address).await else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    };
     prefs.trusted_senders.retain(|t| *t != entry);
     if request.trusted {
         if prefs.trusted_senders.len() >= MAX_TRUSTED_SENDERS {

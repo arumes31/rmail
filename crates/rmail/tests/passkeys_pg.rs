@@ -431,6 +431,11 @@ async fn passkeys_postgres_contract() {
             .unwrap()
             .is_none()
     );
+    // The service ends the address's reservation once the stored mail is moved away.
+    sqlx::query("DELETE FROM rmail.mailbox_pending_cleanup WHERE address = 'ann@pk.test'")
+        .execute(&app)
+        .await
+        .unwrap();
     sqlx::query(upsert)
         .bind("ann@pk.test")
         .bind(&mailbox_hash)

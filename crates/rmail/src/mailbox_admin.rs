@@ -165,6 +165,7 @@ struct Cleanup {
     dav_root: Option<std::path::PathBuf>,
     sieve_dir: Option<std::path::PathBuf>,
     quarantine: Option<Arc<crate::quarantine_store::QuarantineStore>>,
+    activesync_root: Option<std::path::PathBuf>,
 }
 
 /// Archived mailboxes under `deleted-mail/` are removed after this long.
@@ -229,7 +230,15 @@ impl MailboxAdminState {
             dav_root,
             sieve_dir,
             quarantine,
+            activesync_root: self.cleanup.activesync_root.take(),
         };
+        self
+    }
+
+    /// Also remove the address's ActiveSync device partnerships
+    /// (`<root>/<address>`: sync state, block and wipe marks).
+    pub fn with_activesync_state(mut self, root: std::path::PathBuf) -> Self {
+        self.cleanup.activesync_root = Some(root);
         self
     }
 
@@ -311,6 +320,8 @@ fn db_error(error: sqlx::Error) -> Response {
             Some("22023") => return reply(StatusCode::BAD_REQUEST, db.message()),
             Some("23503") => return reply(StatusCode::CONFLICT, db.message()),
             Some("23505") => return reply(StatusCode::CONFLICT, "already exists"),
+            // A deleted mailbox whose stored data is not removed yet (migration 62).
+            Some("55006") => return reply(StatusCode::CONFLICT, db.message()),
             _ => {}
         }
     }
@@ -602,7 +613,8 @@ async fn upsert_mailbox(
             .join(",")
             .to_ascii_lowercase()
     });
-    // The mailbox and its expiry change together or not at all.
+    let ip = client_ip(client);
+    // The mailbox, its expiry and the audit entry change together or not at all.
     let saved = async {
         let mut tx = state.pool.begin().await?;
         let created = sqlx::query_scalar::<_, bool>(
@@ -658,43 +670,41 @@ async fn upsert_mailbox(
             }
             None => {}
         }
+        crate::admin_audit::record_in(
+            &mut *tx,
+            &headers,
+            ip,
+            if created {
+                "mailbox.create"
+            } else {
+                "mailbox.update"
+            },
+            &address,
+            json!({
+                "password_changed": password_changed,
+                "disabled": request.disabled,
+                "redirect_only": request.redirect_only,
+                "domain_admin": request.domain_admin,
+                "redirect_changed": request.redirect_to.is_some(),
+                "expires_at": request.expires_at,
+                "resource": request.resource,
+            }),
+        )
+        .await?;
         tx.commit().await?;
         Ok::<_, sqlx::Error>(created)
     }
     .await;
     match saved {
-        Ok(created) => {
-            crate::admin_audit::record(
-                &state.pool,
-                &headers,
-                client_ip(client),
-                if created {
-                    "mailbox.create"
-                } else {
-                    "mailbox.update"
-                },
-                &address,
-                json!({
-                    "password_changed": password_changed,
-                    "disabled": request.disabled,
-                    "redirect_only": request.redirect_only,
-                    "domain_admin": request.domain_admin,
-                    "redirect_changed": request.redirect_to.is_some(),
-                    "expires_at": request.expires_at,
-                    "resource": request.resource,
-                }),
-            )
-            .await;
-            (
-                if created {
-                    StatusCode::CREATED
-                } else {
-                    StatusCode::OK
-                },
-                Json(json!({ "address": address, "created": created })),
-            )
-                .into_response()
-        }
+        Ok(created) => (
+            if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
+            Json(json!({ "address": address, "created": created })),
+        )
+            .into_response(),
         Err(error) => db_error(error),
     }
 }
@@ -725,6 +735,7 @@ async fn import_mailboxes(
     body: String,
 ) -> Response {
     authorize!(state, headers);
+    let ip = client_ip(client);
     let mut results = Vec::new();
     for (number, line) in body.lines().enumerate().take(1000) {
         let line = line.trim();
@@ -756,14 +767,39 @@ async fn import_mailboxes(
                 }
             }
         };
-        let outcome = sqlx::query_scalar::<_, bool>(
-            "SELECT rmail.admin_mailbox_upsert($1,$2,$3,NULL,$4,NULL,NULL)",
-        )
-        .bind(&address)
-        .bind(Some(name).filter(|n| !n.is_empty()))
-        .bind(hash)
-        .bind(forward)
-        .fetch_one(&state.pool)
+        let password_changed = hash.is_some();
+        // Each row commits with its own audit entry (the summary below is extra).
+        let outcome = async {
+            let mut tx = state.pool.begin().await?;
+            let created = sqlx::query_scalar::<_, bool>(
+                "SELECT rmail.admin_mailbox_upsert($1,$2,$3,NULL,$4,NULL,NULL)",
+            )
+            .bind(&address)
+            .bind(Some(name).filter(|n| !n.is_empty()))
+            .bind(hash)
+            .bind(&forward)
+            .fetch_one(&mut *tx)
+            .await?;
+            crate::admin_audit::record_in(
+                &mut *tx,
+                &headers,
+                ip,
+                if created {
+                    "mailbox.create"
+                } else {
+                    "mailbox.update"
+                },
+                &address,
+                json!({
+                    "import": true,
+                    "password_changed": password_changed,
+                    "redirect_changed": forward.is_some(),
+                }),
+            )
+            .await?;
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>(created)
+        }
         .await;
         results.push(match outcome {
             Ok(created) => {
@@ -782,7 +818,7 @@ async fn import_mailboxes(
     crate::admin_audit::record(
         &state.pool,
         &headers,
-        client_ip(client),
+        ip,
         "mailbox.import",
         "",
         json!({ "rows": results.len(), "ok": ok }),
@@ -804,9 +840,12 @@ async fn delete_mailbox(
     {
         return outside();
     }
-    // The identity and every per-address record go in one transaction, so a
-    // later mailbox with this address never inherits expiry, grants or
-    // activity, and a failure leaves everything in place for a retry.
+    let ip = client_ip(client);
+    // One transaction: the identity, every record keyed by the address
+    // (rmail.mailbox_forget, so a later mailbox with this address inherits
+    // nothing), the reservation of the address until its stored data is
+    // removed (migration 62) and the audit entry. A failure leaves
+    // everything in place for a retry.
     let deleted = async {
         let mut tx = state.pool.begin().await?;
         lock_address(&mut tx, &address).await?;
@@ -815,25 +854,25 @@ async fn delete_mailbox(
             .fetch_one(&mut *tx)
             .await?;
         if home.is_some() {
-            for sql in [
-                "DELETE FROM rmail.alias_expiry WHERE address = $1",
-                "DELETE FROM rmail.mailbox_shares WHERE mailbox = $1 OR member = $1",
-                "DELETE FROM rmail.mailbox_last_seen WHERE address = $1",
-                "DELETE FROM rmail.mailbox_app_passwords WHERE address = $1",
-                "DELETE FROM rmail.mailbox_resources WHERE address = $1",
-            ] {
-                sqlx::query(sql).bind(&address).execute(&mut *tx).await?;
-            }
+            crate::admin_audit::record_in(
+                &mut *tx,
+                &headers,
+                ip,
+                "mailbox.delete",
+                &address,
+                json!({}),
+            )
+            .await?;
         }
         tx.commit().await?;
-        Ok::<_, sqlx::Error>(home)
+        Ok::<_, sqlx::Error>(home.is_some())
     }
     .await;
-    let home = match deleted {
-        Ok(Some(home)) => home,
-        Ok(None) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
+    match deleted {
+        Ok(true) => {}
+        Ok(false) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
         Err(error) => return db_error(error),
-    };
+    }
     // A live webmail session would recreate the Maildir on its next poll,
     // and the address's next owner would inherit it.
     if let Some(users) = &state.users
@@ -845,32 +884,110 @@ async fn delete_mailbox(
         );
     }
     crate::last_seen::forget_pending(&address);
-    crate::admin_audit::record(
-        &state.pool,
-        &headers,
-        client_ip(client),
-        "mailbox.delete",
-        &address,
-        json!({}),
-    )
-    .await;
     // The row is gone, so nothing delivers here any more; move the stored
     // mail away so a later mailbox with the same address starts empty.
-    let root = state.mail_root.clone();
-    let home_roots = state.home_roots.clone();
-    let cleanup = state.cleanup.clone();
-    let archived = tokio::task::spawn_blocking(move || {
-        archive_maildir(&root, &address)?;
-        archive_home_override(&root, &home_roots, &address, &home)?;
-        remove_address_data(&cleanup, &address)
-    })
-    .await;
-    match archived {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        _ => reply(
+    match state.finish_cleanup(&address).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(()) => reply(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "mailbox deleted, but its stored mail, DAV data, Sieve script or quarantine share could not be removed; clean up before reusing the address",
+            "mailbox deleted, but its stored mail, DAV data, Sieve script or quarantine share could not be removed yet; the address stays reserved and the cleanup is retried",
         ),
+    }
+}
+
+/// How often cleanups a delete could not finish are retried.
+const CLEANUP_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
+
+impl MailboxAdminState {
+    /// Archive the stored mail of the deleted mailbox `address` and remove
+    /// its DAV, Sieve, ActiveSync and quarantine data, then end the
+    /// reservation of the address (migration 62). Under the address lock:
+    /// instances take turns, and the next one finds nothing to do. `Err`
+    /// keeps the reservation for [`Self::retry_cleanups`].
+    async fn finish_cleanup(&self, address: &str) -> Result<(), ()> {
+        let mut tx = self.pool.begin().await.map_err(drop)?;
+        lock_address(&mut tx, address).await.map_err(drop)?;
+        let homes: Vec<String> =
+            sqlx::query_scalar("SELECT home FROM rmail.mailbox_pending_cleanup WHERE address = $1")
+                .bind(address)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(drop)?;
+        if homes.is_empty() {
+            return Ok(());
+        }
+        // No mailbox is created with a reserved address, but an activated
+        // import may bring one: its mail is not the deleted mailbox's.
+        if find_mailbox(&mut *tx, address)
+            .await
+            .map_err(drop)?
+            .is_some()
+        {
+            eprintln!(
+                "rmail: {address} exists again; the stored data of its deleted mailbox is left in place"
+            );
+        } else {
+            let root = self.mail_root.clone();
+            let home_roots = self.home_roots.clone();
+            let cleanup = self.cleanup.clone();
+            let target = address.to_owned();
+            let removed = tokio::task::spawn_blocking(move || {
+                archive_maildir(&root, &target)?;
+                for home in &homes {
+                    archive_home_override(&root, &home_roots, &target, home)?;
+                }
+                remove_address_data(&cleanup, &target)
+            })
+            .await;
+            if !matches!(removed, Ok(Ok(()))) {
+                return Err(());
+            }
+        }
+        sqlx::query("DELETE FROM rmail.mailbox_pending_cleanup WHERE address = $1")
+            .bind(address)
+            .execute(&mut *tx)
+            .await
+            .map_err(drop)?;
+        tx.commit().await.map_err(drop)
+    }
+
+    /// Finish the cleanups of deleted mailboxes that are still pending (a
+    /// crash or a full disk during the delete). Returns how many remain.
+    pub async fn retry_cleanups(&self) -> usize {
+        let pending = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT address FROM rmail.mailbox_pending_cleanup ORDER BY address LIMIT 1000",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut left = 0;
+        for address in pending {
+            if self.finish_cleanup(&address).await.is_err() {
+                eprintln!(
+                    "rmail: stored data of the deleted mailbox {address} is not removed yet; the address stays reserved"
+                );
+                left += 1;
+            }
+        }
+        left
+    }
+
+    /// [`Self::retry_cleanups`] at start and every [`CLEANUP_RETRY`].
+    pub async fn retry_cleanups_loop(
+        self: Arc<Self>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), &'static str> {
+        loop {
+            self.retry_cleanups().await;
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return Ok(());
+                    }
+                }
+                _ = tokio::time::sleep(CLEANUP_RETRY) => {}
+            }
+        }
     }
 }
 
@@ -897,7 +1014,7 @@ fn target(headers: &HeaderMap, address: &str) -> Result<String, Response> {
 /// Serializes a mailbox delete with share grants naming the address (both
 /// take it inside their transaction), so a grant can never be created for a
 /// mailbox whose delete is committing.
-async fn lock_address(
+pub(crate) async fn lock_address(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     address: &str,
 ) -> Result<(), sqlx::Error> {
@@ -1005,6 +1122,17 @@ async fn mailbox_detail(
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
+    // Like the aliases: a domain admin sees only addresses of its domains.
+    let in_scope = |list: Vec<String>| -> Vec<String> {
+        list.into_iter()
+            .filter(|other| {
+                scope
+                    .as_ref()
+                    .is_none_or(|scope| address_allowed(scope, other))
+            })
+            .collect()
+    };
+    let (shares, can_open) = (in_scope(shares), in_scope(can_open));
     let (local, domain) = address.rsplit_once('@').unwrap_or_default();
     let maildir = state.mail_root.join(domain).join(local);
     let sieve_dir = state.cleanup.sieve_dir.clone();
@@ -1602,9 +1730,11 @@ async fn add_share(
             "a mailbox cannot be shared with itself",
         );
     }
+    let ip = client_ip(client);
     // Check both mailboxes and insert under their delete locks (taken in a
     // fixed order), so a concurrent delete either sees the grant and removes
-    // it or finishes first and the check fails.
+    // it or finishes first and the check fails. The audit entry commits with
+    // the grant.
     let granted = async {
         let mut tx = state.pool.begin().await?;
         let mut locks = [&address, &member];
@@ -1626,6 +1756,15 @@ async fn add_share(
         .bind(&member)
         .execute(&mut *tx)
         .await?;
+        crate::admin_audit::record_in(
+            &mut *tx,
+            &headers,
+            ip,
+            "mailbox.share",
+            &address,
+            json!({ "member": member }),
+        )
+        .await?;
         tx.commit().await?;
         Ok::<_, sqlx::Error>(Ok(()))
     }
@@ -1641,15 +1780,6 @@ async fn add_share(
         Ok(Err(_)) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
         Err(error) => return db_error(error),
     }
-    crate::admin_audit::record(
-        &state.pool,
-        &headers,
-        client_ip(client),
-        "mailbox.share",
-        &address,
-        json!({ "member": member }),
-    )
-    .await;
     Json(json!({ "mailbox": address, "member": member })).into_response()
 }
 
@@ -1666,25 +1796,35 @@ async fn remove_share(
     };
     // Revoking only narrows access: the member may be outside the scope.
     let member = member.trim().to_ascii_lowercase();
-    match sqlx::query("DELETE FROM rmail.mailbox_shares WHERE mailbox = $1 AND member = $2")
-        .bind(&address)
-        .bind(&member)
-        .execute(&state.pool)
-        .await
-    {
-        Ok(done) if done.rows_affected() == 0 => reply(StatusCode::NOT_FOUND, "no such share"),
-        Ok(_) => {
-            crate::admin_audit::record(
-                &state.pool,
-                &headers,
-                client_ip(client),
-                "mailbox.unshare",
-                &address,
-                json!({ "member": member }),
-            )
-            .await;
-            StatusCode::NO_CONTENT.into_response()
+    let ip = client_ip(client);
+    // The audit entry commits with the revocation.
+    let removed = async {
+        let mut tx = state.pool.begin().await?;
+        let done =
+            sqlx::query("DELETE FROM rmail.mailbox_shares WHERE mailbox = $1 AND member = $2")
+                .bind(&address)
+                .bind(&member)
+                .execute(&mut *tx)
+                .await?;
+        if done.rows_affected() == 0 {
+            return Ok(false);
         }
+        crate::admin_audit::record_in(
+            &mut *tx,
+            &headers,
+            ip,
+            "mailbox.unshare",
+            &address,
+            json!({ "member": member }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(true)
+    }
+    .await;
+    match removed {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => reply(StatusCode::NOT_FOUND, "no such share"),
         Err(error) => db_error(error),
     }
 }
@@ -1942,8 +2082,8 @@ fn archive_home_override(
     )
 }
 
-/// DAV collections, share grants to the address, its Sieve script and its
-/// share of held quarantine messages.
+/// DAV collections, share grants to the address, its Sieve script, its
+/// ActiveSync device partnerships and its share of held quarantine messages.
 fn remove_address_data(cleanup: &Cleanup, address: &str) -> std::io::Result<()> {
     if !crate::dav_server::valid_segment(address) || !address.contains('@') {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -1997,6 +2137,23 @@ fn remove_address_data(cleanup: &Cleanup, address: &str) -> std::io::Result<()> 
             eprintln!(
                 "sieve: reload after mailbox delete failed; the previous scripts stay active"
             );
+        }
+    }
+    if let Some(root) = &cleanup.activesync_root {
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries.collect::<Result<Vec<_>, _>>()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(address)
+                && entry.file_type()?.is_dir()
+            {
+                std::fs::remove_dir_all(entry.path())?;
+            }
         }
     }
     if let Some(store) = &cleanup.quarantine {
@@ -2550,12 +2707,21 @@ mod tests {
         ];
         crate::dav_server::set_shares(&dav, "ann@example.test", Kind::Calendar, "team", &grants)
             .unwrap();
+        let eas = dir.path().join("activesync");
+        std::fs::create_dir_all(eas.join("Bob@example.test/Phone1")).unwrap();
+        std::fs::create_dir_all(eas.join("ann@example.test/Phone2")).unwrap();
+        std::fs::write(eas.join("policy.json"), "{}").unwrap();
         let cleanup = super::Cleanup {
             dav_root: Some(dav.clone()),
             sieve_dir: Some(sieve.clone()),
             quarantine: None,
+            activesync_root: Some(eas.clone()),
         };
         super::remove_address_data(&cleanup, "bob@example.test").unwrap();
+        // The device partnerships go (any case); other mailboxes' stay.
+        assert!(!eas.join("Bob@example.test").exists());
+        assert!(eas.join("ann@example.test/Phone2").is_dir());
+        assert!(eas.join("policy.json").is_file());
         assert!(!dav.join("bob@example.test").exists());
         assert!(!sieve.join("bob@example.test.sieve").exists());
         assert!(sieve.join("ann@example.test.sieve").exists());
