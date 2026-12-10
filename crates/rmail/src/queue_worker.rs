@@ -98,6 +98,32 @@ impl From<DsnError> for WorkerError {
     }
 }
 
+/// Which jobs a cycle works. The two halves are disjoint whatever the time,
+/// so one loop per lane never claims the other's job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    All,
+    /// Jobs never attempted: new mail must not wait behind slow retries.
+    Fresh,
+    /// Every other job.
+    Retries,
+}
+
+impl Lane {
+    fn takes(self, job: &QueueJob) -> bool {
+        let fresh = job.attempts == 0
+            && job
+                .recipients
+                .iter()
+                .all(|recipient| recipient.outcome == RecipientOutcome::Pending);
+        match self {
+            Self::All => true,
+            Self::Fresh => fresh,
+            Self::Retries => !fresh,
+        }
+    }
+}
+
 /// Run one due-job cycle. The callback returns one [`RecipientResult`] per
 /// recipient it resolved; an `Err` is treated as a temporary failure and the
 /// job is rescheduled. With `dsn`, terminal failures also enqueue one DSN per
@@ -108,6 +134,23 @@ pub async fn run_cycle<F, Fut>(
     limits: WorkerLimits,
     now: u64,
     dsn: Option<&DsnPolicy>,
+    deliver: F,
+) -> Result<CycleSummary, WorkerError>
+where
+    F: FnMut(&QueueJob) -> Fut,
+    Fut: Future<Output = Result<Vec<RecipientResult>, ()>>,
+{
+    run_lane(spool, policy, limits, now, dsn, Lane::All, deliver).await
+}
+
+/// [`run_cycle`] for the jobs of one [`Lane`].
+pub async fn run_lane<F, Fut>(
+    spool: &QueueSpool,
+    policy: QueuePolicy,
+    limits: WorkerLimits,
+    now: u64,
+    dsn: Option<&DsnPolicy>,
+    lane: Lane,
     mut deliver: F,
 ) -> Result<CycleSummary, WorkerError>
 where
@@ -130,6 +173,9 @@ where
         let with_dsn = dsn.is_some();
         tokio::task::spawn_blocking(move || {
             spool.list_heads(limits.max_jobs_per_cycle, |job| {
+                if !lane.takes(job) {
+                    return false;
+                }
                 match job.state(now, policy) {
                     QueueState::Pending | QueueState::Deferred => {
                         job.next_attempt_at <= now && !job.held(now)
@@ -485,6 +531,44 @@ mod tests {
         .unwrap();
         // Cycle start (0) plus the first retry delay would be exactly 10.
         assert!(spool.load("slow").unwrap().next_attempt_at > policy().retry_delay(1));
+    }
+
+    #[tokio::test]
+    async fn first_attempts_do_not_wait_behind_a_stalled_retry() {
+        let (_root, spool) = make_spool();
+        let mut retried = job("retried");
+        retried.attempts = 1;
+        spool.publish(&retried).unwrap();
+        spool.publish(&job("fresh")).unwrap();
+        let fresh_done = &tokio::sync::Notify::new();
+        let delivered = || {
+            Ok(vec![RecipientResult {
+                index: 0,
+                target: None,
+                outcome: RecipientOutcome::Delivered,
+                status: None,
+            }])
+        };
+        // The retry stalls until the first attempt of the other job is over.
+        let retries = run_lane(&spool, policy(), limits(), 0, None, Lane::Retries, |job| {
+            assert_eq!(job.id, "retried");
+            async move {
+                fresh_done.notified().await;
+                delivered()
+            }
+        });
+        let fresh = run_lane(&spool, policy(), limits(), 0, None, Lane::Fresh, |job| {
+            assert_eq!(job.id, "fresh");
+            fresh_done.notify_one();
+            async move { delivered() }
+        });
+        let (retries, fresh) = tokio::join!(retries, fresh);
+        // Each lane took exactly its own job.
+        assert_eq!(
+            (retries.unwrap().attempted, fresh.unwrap().attempted),
+            (1, 1)
+        );
+        assert!(spool.list(10).unwrap().jobs.is_empty());
     }
 
     #[test]

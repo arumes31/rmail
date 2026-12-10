@@ -46,7 +46,7 @@ use crate::outbound_smtp::{PoolPolicy, SmtpClient, SmtpClientLimits};
 use crate::queue_dsn::DsnPolicy;
 use crate::queue_spool::{QueueJob, QueuePolicy, QueueSpool, RecipientOutcome};
 use crate::queue_worker::{
-    CycleSummary, RecipientResult, WorkerError, WorkerLimits, deliver_via_smtp, run_cycle,
+    CycleSummary, Lane, RecipientResult, WorkerError, WorkerLimits, deliver_via_smtp, run_lane,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -504,6 +504,10 @@ impl QueueService {
     }
 
     pub fn config(&self) -> &QueueServiceConfig {
+        self.run_lane_once(now, Lane::All).await
+    }
+
+    async fn run_lane_once(&self, now: u64, lane: Lane) -> Result<CycleSummary, WorkerError> {
         &self.config
     }
 
@@ -515,6 +519,7 @@ impl QueueService {
         match &self.outbound {
             Some(outbound) => outbound.client.idle_connections().await,
             None => 0,
+            lane,
         }
     }
 
@@ -525,7 +530,7 @@ impl QueueService {
         let local = self.local.clone();
         let outbound_limits = self.config.outbound_limits;
         let tls = self.config.tls;
-        run_cycle(
+        run_lane(
             &self.spool,
             self.config.queue_policy,
             self.config.worker_limits,
@@ -551,18 +556,46 @@ impl QueueService {
 
     /// Poll until `stop` fires. Cycle failures are logged and retried on the
     /// next interval; configuration errors were rejected at construction.
-    pub async fn serve(mut self, mut stop: watch::Receiver<bool>) -> Result<(), &'static str> {
+    ///
+    /// First attempts and retries run in two loops side by side: a cycle ends
+    /// only when its slowest delivery does (a stalling remote: up to 30
+    /// minutes), and new mail, inbound included, must not wait for that.
+    pub async fn serve(mut self, stop: watch::Receiver<bool>) -> Result<(), &'static str> {
+        let lock = tokio::sync::Mutex::new(self.instance_lock.take());
+        // `wake` wakes one waiter: the fresh lane takes it and passes it on.
+        let retry_wake = Notify::new();
+        tokio::join!(
+            self.serve_lane(
+                Lane::Fresh,
+                &lock,
+                &self.wake,
+                Some(&retry_wake),
+                stop.clone()
+            ),
+            self.serve_lane(Lane::Retries, &lock, &retry_wake, None, stop),
+        );
+        Ok(())
+    }
+
+    async fn serve_lane(
+        &self,
+        lane: Lane,
+        lock: &tokio::sync::Mutex<Option<crate::instance_lock::InstanceLock>>,
+        wake: &Notify,
+        pass_on: Option<&Notify>,
+        mut stop: watch::Receiver<bool>,
+    ) {
         loop {
             if *stop.borrow() {
                 break;
             }
-            let leader = match self.instance_lock.as_mut() {
+            let leader = match lock.lock().await.as_mut() {
                 Some(lock) => lock.acquire().await,
                 None => true,
             };
             let now = crate::util::unix_now();
             let cycle = if leader {
-                self.run_once(now).await
+                self.run_lane_once(now, lane).await
             } else {
                 // Another instance works the shared spool.
                 Ok(CycleSummary::default())
@@ -598,10 +631,13 @@ impl QueueService {
                     }
                 }
                 _ = tokio::time::sleep(self.config.poll_interval) => {}
-                _ = self.wake.notified() => {}
+                _ = wake.notified() => {
+                    if let Some(pass_on) = pass_on {
+                        pass_on.notify_one();
+                    }
+                }
             }
         }
-        Ok(())
     }
 }
 
