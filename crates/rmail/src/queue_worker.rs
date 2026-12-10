@@ -14,7 +14,7 @@ use std::future::Future;
 
 use crate::queue_dsn::{DsnError, DsnPolicy, DsnSummary, enqueue_delay_dsns, enqueue_dsns};
 use crate::queue_spool::{
-    QueueError, QueueJob, QueuePolicy, QueueSpool, QueueState, RecipientOutcome,
+    QueueError, QueueJob, QueuePolicy, QueueSpool, QueueState, RecipientOutcome, RecipientState,
 };
 
 pub const MAX_JOBS_PER_CYCLE: usize = 10_000;
@@ -274,6 +274,22 @@ where
             }
         }
         let scheduled = job.schedule_next(now, policy)?;
+        // A recipient that failed for good bounces now, not when the slowest
+        // one ends (up to the queue expiry); reported, it leaves the job.
+        let failed = |recipient: &RecipientState| recipient.outcome == RecipientOutcome::Failed;
+        if scheduled
+            && job.recipients.iter().any(failed)
+            && let Some(dsn) = dsn
+        {
+            match publish_dsns(spool, &job, now, policy, dsn, false).await {
+                Ok(generated) => {
+                    job.recipients.retain(|recipient| !failed(recipient));
+                    summary.dsns_enqueued += generated.enqueued;
+                    summary.dsn_duplicates += generated.duplicates;
+                }
+                Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
+            }
+        }
         // One "delayed" warning per job once it has waited DELAY_DSN_SECS;
         // the flag is saved with the job, so a delivered warning is not resent.
         if scheduled
@@ -569,6 +585,65 @@ mod tests {
             (1, 1)
         );
         assert!(spool.list(10).unwrap().jobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_recipient_bounces_at_once_and_only_once() {
+        let (_root, spool) = make_spool();
+        let mut mixed = job("mixed");
+        mixed
+            .recipients
+            .push(RecipientState::new("bob@example.test").unwrap());
+        spool.publish(&mixed).unwrap();
+        let dsn = DsnPolicy::new("mail.example.test", "postmaster@example.org");
+        let dsn_ids = || -> Vec<String> {
+            let jobs = spool.list(10).unwrap().jobs;
+            let ids = jobs.into_iter().map(|(_, job)| job.id);
+            ids.filter(|id| id.starts_with("dsn-")).collect()
+        };
+        // alice is refused for good, bob is deferred.
+        let summary = run_cycle(&spool, policy(), limits(), 0, Some(&dsn), |_| async {
+            Ok(vec![
+                RecipientResult {
+                    index: 0,
+                    target: None,
+                    outcome: RecipientOutcome::Failed,
+                    status: Some("550 5.1.1 unknown".to_owned()),
+                },
+                RecipientResult {
+                    index: 1,
+                    target: None,
+                    outcome: RecipientOutcome::Deferred,
+                    status: Some("4.4.1 connect failed".to_owned()),
+                },
+            ])
+        })
+        .await
+        .unwrap();
+        assert_eq!((summary.deferred, summary.dsns_enqueued), (1, 1));
+        let first = dsn_ids();
+        assert_eq!(first.len(), 1);
+        let left = spool.load("mixed").unwrap();
+        assert_eq!(left.recipients.len(), 1);
+        assert_eq!(left.recipients[0].address, "bob@example.test");
+
+        // The job ends (expired): only bob is reported, under another id.
+        let mut expired = left;
+        expired.expires_at = 50;
+        spool.save(&expired).unwrap();
+        run_cycle(&spool, policy(), limits(), 60, Some(&dsn), |job| {
+            let dsn_job = job.id.starts_with("dsn-");
+            assert!(dsn_job, "{} must not be attempted", job.id);
+            async { Err(()) }
+        })
+        .await
+        .unwrap();
+        let ids = dsn_ids();
+        assert_eq!(ids.len(), 2);
+        let bob = ids.iter().find(|id| !first.contains(id)).unwrap();
+        let report = String::from_utf8(spool.load(bob).unwrap().payload).unwrap();
+        assert!(report.contains("Final-Recipient: rfc822; bob@example.test\r\n"));
+        assert!(!report.contains("alice@example.test"), "{report}");
     }
 
     #[test]
