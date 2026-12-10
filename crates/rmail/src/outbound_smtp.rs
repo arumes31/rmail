@@ -49,7 +49,8 @@ const WRITE_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SEND_DURATION: Duration = Duration::from_secs(60 * 60);
 /// Addresses tried for one domain in one attempt, across all its MX hosts:
 /// a domain publishing dozens of slow hosts must not hold a delivery slot
-/// for each of them. The next attempt starts over with the best ones.
+/// for each of them. The next attempt starts over with the best ones
+/// (two addresses of each host before any third one).
 const MAX_ADDRESSES_PER_ATTEMPT: usize = 5;
 /// One job stops starting new domains after this long; the recipients left
 /// are deferred to the next attempt.
@@ -498,82 +499,47 @@ impl SmtpClient {
             };
         }
         let mut last_reason = "4.4.1 no reachable target".to_owned();
-        let mut tried = 0;
-        'targets: for target in &plan.targets[..usable] {
-            for address in &target.addresses {
-                if address.is_ipv6() && !self.source.ipv6 {
-                    continue;
-                }
-                if tried == MAX_ADDRESSES_PER_ATTEMPT {
-                    break 'targets;
-                }
-                if Instant::now() >= deadline {
-                    keep_reason(&mut last_reason, DEADLINE_STATUS.to_owned());
-                    break 'targets;
-                }
-                tried += 1;
-                let base = self.pool_key(&target.host, port, auth, tls, cleartext_fallback);
-                // Sessions are pooled by how they are protected, and a policy
-                // only takes the kinds it would have opened itself.
-                for mode in pooled_modes(tls) {
-                    let Some(pool) = &self.pool else {
-                        break;
-                    };
-                    let key = pool_mode_key(&base, *mode);
-                    let taken = pool
-                        .lock()
-                        .await
-                        .take(&key, Instant::now(), self.pool_policy);
-                    if let Some(mut stream) = taken {
-                        match self
-                            .transaction(&mut *stream, sender, recipients, message, deadline)
-                            .await
-                        {
-                            Ok(result) => {
-                                self.release(key, stream).await;
-                                return DomainDelivery {
-                                    target: Some(target.host.clone()),
-                                    statuses: result,
-                                };
-                            }
-                            Err(SessionFailure::Permanent(reason)) => {
-                                return DomainDelivery {
-                                    target: Some(target.host.clone()),
-                                    statuses: statuses_for_accepted(
-                                        recipients,
-                                        RecipientOutcome::Failed,
-                                        &reason,
-                                    ),
-                                };
-                            }
-                            Err(SessionFailure::Retryable(_)) => {}
-                        }
-                    }
-                }
-                let connect = async {
-                    let (mut stream, mode) = self
-                        .connect(
-                            &target.host,
-                            SocketAddr::new(*address, port),
-                            tls,
-                            cleartext_fallback,
-                        )
-                        .await?;
-                    if let Some(auth) = auth {
-                        self.authenticate(&mut *stream, auth).await?;
-                    }
-                    Ok((stream, mode))
+        // Two addresses of every host first, then the rest: dead hosts must
+        // not use up the attempt before a backup MX is reached.
+        let mut order = Vec::new();
+        for late in [false, true] {
+            for target in &plan.targets[..usable] {
+                let addresses = target
+                    .addresses
+                    .iter()
+                    .filter(|address| !address.is_ipv6() || self.source.ipv6);
+                order.extend(
+                    addresses
+                        .enumerate()
+                        .filter(|(index, _)| (*index >= 2) == late)
+                        .map(|(_, address)| (target, address)),
+                );
+            }
+        }
+        for (target, address) in order.into_iter().take(MAX_ADDRESSES_PER_ATTEMPT) {
+            if Instant::now() >= deadline {
+                keep_reason(&mut last_reason, DEADLINE_STATUS.to_owned());
+                break;
+            }
+            let base = self.pool_key(&target.host, port, auth, tls, cleartext_fallback);
+            // Sessions are pooled by how they are protected, and a policy
+            // only takes the kinds it would have opened itself.
+            for mode in pooled_modes(tls) {
+                let Some(pool) = &self.pool else {
+                    break;
                 };
-                let connected = tokio::time::timeout_at(deadline.into(), connect)
+                let key = pool_mode_key(&base, *mode);
+                let taken = pool
+                    .lock()
                     .await
-                    .unwrap_or_else(|_| Err(SessionFailure::Retryable(DEADLINE_STATUS.into())));
-                match connected {
-                    Ok((mut stream, mode)) => match self
+                    .take(&key, Instant::now(), self.pool_policy);
+                if let Some(mut stream) = taken {
+                    match self
                         .transaction(&mut *stream, sender, recipients, message, deadline)
                         .await
                     {
                         Ok(result) => {
-                            self.release(pool_mode_key(&base, mode), stream).await;
+                            self.release(key, stream).await;
                             return DomainDelivery {
                                 target: Some(target.host.clone()),
                                 statuses: result,
@@ -589,10 +555,39 @@ impl SmtpClient {
                                 ),
                             };
                         }
-                        Err(SessionFailure::Retryable(reason)) => {
-                            keep_reason(&mut last_reason, reason)
-                        }
-                    },
+                        Err(SessionFailure::Retryable(_)) => {}
+                    }
+                }
+            }
+            let connect = async {
+                let (mut stream, mode) = self
+                    .connect(
+                        &target.host,
+                        SocketAddr::new(*address, port),
+                        tls,
+                        cleartext_fallback,
+                    )
+                    .await?;
+                if let Some(auth) = auth {
+                    self.authenticate(&mut *stream, auth).await?;
+                }
+                Ok((stream, mode))
+            };
+            let connected = tokio::time::timeout_at(deadline.into(), connect)
+                .await
+                .unwrap_or_else(|_| Err(SessionFailure::Retryable(DEADLINE_STATUS.into())));
+            match connected {
+                Ok((mut stream, mode)) => match self
+                    .transaction(&mut *stream, sender, recipients, message, deadline)
+                    .await
+                {
+                    Ok(result) => {
+                        self.release(pool_mode_key(&base, mode), stream).await;
+                        return DomainDelivery {
+                            target: Some(target.host.clone()),
+                            statuses: result,
+                        };
+                    }
                     Err(SessionFailure::Permanent(reason)) => {
                         return DomainDelivery {
                             target: Some(target.host.clone()),
@@ -604,7 +599,18 @@ impl SmtpClient {
                         };
                     }
                     Err(SessionFailure::Retryable(reason)) => keep_reason(&mut last_reason, reason),
+                },
+                Err(SessionFailure::Permanent(reason)) => {
+                    return DomainDelivery {
+                        target: Some(target.host.clone()),
+                        statuses: statuses_for_accepted(
+                            recipients,
+                            RecipientOutcome::Failed,
+                            &reason,
+                        ),
+                    };
                 }
+                Err(SessionFailure::Retryable(reason)) => keep_reason(&mut last_reason, reason),
             }
         }
         DomainDelivery {
@@ -2821,20 +2827,24 @@ max_age: 600
         );
     }
 
-    #[tokio::test]
-    async fn one_attempt_tries_a_bounded_number_of_addresses() {
-        let mut domain = plan("mx.test", 10, "127.0.0.1");
-        // Loopback addresses nothing listens on; the one after them would work.
+    /// `dead` hosts with `each` loopback addresses nothing listens on, then
+    /// one host that works.
+    async fn deliver_past_dead_hosts(dead: u8, each: u8) -> RecipientOutcome {
         let server = spawn_server(vec!["alice@example.test".into()], 250, false, 1);
-        domain.targets[0].addresses = (1..=MAX_ADDRESSES_PER_ATTEMPT as u8)
-            .map(|last| IpAddr::from([127, 0, 0, last + 1]))
-            .collect();
-        domain.targets.push(OutboundTarget {
-            host: "mx2.test".into(),
-            preference: 20,
-            implicit: false,
-            addresses: vec![server.address.ip()],
-        });
+        let mut domain = plan("up.test", 90, "127.0.0.1");
+        for host in (1..=dead).rev() {
+            domain.targets.insert(
+                0,
+                OutboundTarget {
+                    host: format!("mx{host}.test"),
+                    preference: u16::from(host),
+                    implicit: false,
+                    addresses: (1..=each)
+                        .map(|last| IpAddr::from([127, 0, host, last + 1]))
+                        .collect(),
+                },
+            );
+        }
         let delivery = tls_client(server.address.port())
             .deliver_domain(
                 &domain,
@@ -2845,7 +2855,24 @@ max_age: 600
                 b"Subject: x\r\n\r\nbody\r\n",
             )
             .await;
-        assert_eq!(delivery.statuses[0].outcome, RecipientOutcome::Deferred);
+        delivery.statuses[0].outcome
+    }
+
+    #[tokio::test]
+    async fn one_attempt_tries_a_bounded_number_of_addresses() {
+        // Three dead hosts use up the five tries before the fourth host.
+        assert_eq!(
+            deliver_past_dead_hosts(3, 2).await,
+            RecipientOutcome::Deferred
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_mx_hosts_with_many_addresses_do_not_hide_a_backup_mx() {
+        assert_eq!(
+            deliver_past_dead_hosts(2, 4).await,
+            RecipientOutcome::Delivered
+        );
     }
 
     #[tokio::test]
