@@ -1284,15 +1284,17 @@ async fn totp_enable(
         return error_response(error);
     }
     let code = request.code.unwrap_or_default();
-    if !crate::totp::verify(&secret, &code, unix_ms() / 1000) {
+    let Some(step) = crate::totp::verify_step(&secret, &code, unix_ms() / 1000) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "the code does not match; check the time on your phone" })),
         )
             .into_response();
-    }
+    };
     match state.lookup.set_totp(&username, Some(secret)).await {
         Ok(true) => {
+            // The enrolment code must not sign in afterwards (replay).
+            let _ = state.lookup.totp_accept(&username, step).await;
             // Named explicitly: an enrol-only session has no audit actor.
             crate::admin_audit::record_as_global(
                 &format!("{}:{username}", role.as_str()),
@@ -1635,6 +1637,11 @@ mod tests {
         fn totp(&self, _username: &str) -> TotpFuture<'_> {
             let secret = self.totp.lock().unwrap().clone();
             Box::pin(async move { Ok(secret) })
+        }
+
+        fn set_totp(&self, _username: &str, secret: Option<String>) -> SetTotpFuture<'_> {
+            *self.totp.lock().unwrap() = secret;
+            Box::pin(async { Ok(true) })
         }
 
         fn totp_accept(&self, _username: &str, step: u64) -> SetTotpFuture<'_> {
@@ -2441,6 +2448,33 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(lookup.totp.lock().unwrap().as_deref(), Some(ENROLLED));
+    }
+
+    #[tokio::test]
+    async fn the_code_that_enrols_a_factor_is_recorded_as_used() {
+        let (store, lookup) = store(SessionLimits::default());
+        let (token, _, _) = store
+            .login_with_code(lookup.as_ref(), ADMIN, PASSWORD, None, unix_ms(), None)
+            .await
+            .unwrap();
+        let step = unix_ms() / 1000 / 30;
+        let code = format!("{:06}", crate::totp::code_at(b"12345678901234567890", step));
+        let body = json!({ "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "code": code,
+            "password": "correct horse battery" });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/admin/session/totp")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = Arc::new(SessionWebState::new(store, lookup.clone()))
+            .router()
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(*lookup.totp_step.lock().unwrap(), Some(step));
     }
 
     #[tokio::test]

@@ -1300,6 +1300,27 @@ async fn mailbox_admin_postgres_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
+    // An IMAP migration copies only into a mailbox that exists.
+    let migration = rmail::imap_migration::MigrationState::open_with(
+        data.path().join("migration"),
+        mail_root.clone(),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+        false,
+        Some(app.clone()),
+    )
+    .unwrap()
+    .router();
+    for (mailbox, expected) in [
+        ("nobody@native.test", StatusCode::NOT_FOUND),
+        ("ann@native.test", StatusCode::CREATED),
+    ] {
+        let body = format!(
+            r#"{{"mailbox":"{mailbox}","host":"imap.remote.example","security":"tls","username":"old","password":"secret"}}"#
+        );
+        let (status, _) = call(&migration, "POST", "/api/v1/admin/migration", Some(&body)).await;
+        assert_eq!(status, expected, "{mailbox}");
+        assert!(!mail_root.join("native.test/nobody").exists());
+    }
     // The names of a domain's DKIM key files are not mailboxes (migration 61).
     for local in [
         "private",

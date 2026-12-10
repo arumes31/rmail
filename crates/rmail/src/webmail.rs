@@ -1806,6 +1806,43 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_that_cannot_file_the_draft_leaves_the_message_queued() {
+        let (dir, router, token, _) = setup();
+        let spool = crate::queue_spool::QueueSpool::open(dir.path().join("queue")).unwrap();
+        use crate::alias_forward::AliasForwarder as _;
+        crate::alias_forward::QueueForwarder::new(
+            spool.clone(),
+            crate::queue_spool::QueuePolicy::default(),
+        )
+        .unwrap()
+        .publish_scheduled(
+            Some("alice@example.test"),
+            &["bob@example.org".to_owned()],
+            b"From: alice@example.test\r\nSubject: later\r\n\r\nhi\r\n",
+            crate::util::unix_now() + 3600,
+            "alice@example.test",
+        )
+        .unwrap();
+        let id = spool.list(10).unwrap().jobs[0].1.id.clone();
+        let config = crate::quota_report::QuotaConfig {
+            users: vec![("alice@example.test".into(), 1)],
+            ..Default::default()
+        };
+        crate::maildir_sink::install_store_quota(&dir.path().join("mail"), Arc::new(config));
+        let body = json!({ "id": id }).to_string();
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/scheduled/cancel",
+            Some(token.as_str()),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert!(spool.contains(&id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn in_and_size_operators_pick_the_folder_and_the_mail() {
         let (_dir, router, token, _) = setup();
         let token = Some(token.as_str());
@@ -2110,6 +2147,30 @@ Subject: Spoof\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n",
         state.users.end_session_for_test(&token);
         assert_eq!(
             call(&router, "GET", &link, None, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_link_into_a_shared_mailbox_ends_with_the_grant() {
+        let (dir, state, token, _) = setup_state();
+        Maildir::create(dir.path().join("mail/example.test/boss/Maildir"))
+            .unwrap()
+            .deliver(
+                b"Subject: Plan\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n",
+                MaildirLimits::default(),
+            )
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let (session, _) = state.users.session_id(&headers).unwrap();
+        // Signed while the mailbox was shared; the grant is gone (no database here).
+        let link = view_link(&session, "boss@example.test", "INBOX", 1).unwrap();
+        assert_eq!(
+            call(&state.router(), "GET", &link, None, None).await.0,
             StatusCode::FORBIDDEN
         );
     }

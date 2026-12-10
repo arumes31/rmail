@@ -45,6 +45,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::admin_audit::{Client, client_ip};
 use crate::admin_auth::AdminAuthorizer;
 use crate::alias_forward::AliasForwarder;
 use crate::queue_spool::{QueuePolicy, QueueSpool};
@@ -1197,6 +1198,7 @@ struct Update {
 
 async fn save(
     State(state): State<Arc<AlertState>>,
+    client: Client,
     headers: HeaderMap,
     body: Result<Json<Update>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
@@ -1279,7 +1281,7 @@ async fn save(
     // The public form: the webhook's host only, never its token.
     crate::admin_audit::record_global(
         &headers,
-        None,
+        client_ip(client),
         "alerts.settings",
         SETTINGS_KEY,
         public.clone(),
@@ -1288,7 +1290,11 @@ async fn save(
     Json(json!({ "settings": public })).into_response()
 }
 
-async fn test(State(state): State<Arc<AlertState>>, headers: HeaderMap) -> Response {
+async fn test(
+    State(state): State<Arc<AlertState>>,
+    client: Client,
+    headers: HeaderMap,
+) -> Response {
     if !state.authorizer.authorize(&headers) {
         return reply(StatusCode::UNAUTHORIZED, "unauthorized");
     }
@@ -1313,7 +1319,7 @@ async fn test(State(state): State<Arc<AlertState>>, headers: HeaderMap) -> Respo
         .collect();
     crate::admin_audit::record_global(
         &headers,
-        None,
+        client_ip(client),
         "alerts.test",
         SETTINGS_KEY,
         json!({ "results": results }),

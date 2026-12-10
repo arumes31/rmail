@@ -92,6 +92,14 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner()) = Some(not_after);
     }
 
+    pub fn sidecars_down(&self) -> Vec<&'static str> {
+        self.0
+            .sidecars_down
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     pub fn set_sidecars_down(&self, names: Vec<&'static str>) {
         *self
             .0
@@ -127,16 +135,10 @@ impl Health {
 
     /// The current reasons; blocking (reads the certificate, stats a file).
     pub fn reasons(&self) -> Vec<&'static str> {
-        let sidecars = self
-            .0
-            .sidecars_down
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
         reasons(
             self.certificate_seconds_left(),
             self.backup_overdue(),
-            &sidecars,
+            &self.sidecars_down(),
         )
     }
 

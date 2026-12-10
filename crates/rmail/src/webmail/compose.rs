@@ -650,9 +650,9 @@ pub(super) async fn send(
             })?;
         // The mail is queued; a failed Sent copy must not report failure.
         if file_copy(&mail_root, &address, "Sent", &message, &['S']).is_err() {
+            // The draft stays: it is then the user's only copy.
             eprintln!("webmail: could not file the Sent copy");
-        }
-        if let (Some(uid), Ok(mut mailbox)) = (draft_uid, mailbox) {
+        } else if let (Some(uid), Ok(mut mailbox)) = (draft_uid, mailbox) {
             drop_draft(&mut mailbox, uid);
         }
         Ok(
@@ -864,19 +864,21 @@ pub(super) async fn cancel_scheduled(
         if !own_scheduled(&job, &address, crate::util::unix_now() + CANCEL_MARGIN_SECS) {
             return Err(gone());
         }
-        spool.remove(&job.id).map_err(|_| gone())?;
-        let filed = file_copy_named(&mail_root, &address, "Drafts", &job.payload, &['D', 'S']);
-        if filed.is_err() {
-            eprintln!("webmail: could not file a cancelled message in Drafts");
+        // Drafts first: a copy that cannot be filed (quota) leaves the job queued.
+        let unique = file_copy_named(&mail_root, &address, "Drafts", &job.payload, &['D', 'S'])
+            .map_err(mailbox_error)?;
+        // Its UID lets "Undo" reopen the draft for editing.
+        let uid = uid_of(&mailbox, "Drafts", &unique);
+        if spool.remove(&job.id).is_err() {
+            if let Some(uid) = uid {
+                drop_draft(&mut mailbox, uid);
+            }
+            return Err(gone());
         }
         let fields = crate::mime::header_fields(crate::mime::split(&job.payload).0);
         if let Some(id) = crate::mime::header(&fields, "message-id") {
             remove_sent_copy(&mut mailbox, id);
         }
-        // Its UID lets "Undo" reopen the draft for editing.
-        let uid = filed
-            .ok()
-            .and_then(|unique| uid_of(&mailbox, "Drafts", &unique));
         Ok(Json(json!({ "cancelled": true, "uid": uid })).into_response())
     })
     .await

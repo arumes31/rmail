@@ -319,14 +319,28 @@ pub(super) async fn view(
                 &signature,
             )
             .is_ok()
-        })
-        // Signed out (or expired) since: a copied link opens nothing.
-        && state.users.session_alive(&query.k);
-    if !valid {
+        });
+    // Signed out (or expired) since: a copied link opens nothing.
+    let Some(own) = valid
+        .then(|| state.users.session_address(&query.k))
+        .flatten()
+    else {
         return reply(
             StatusCode::FORBIDDEN,
             "this view link has expired; open the message again",
         );
+    };
+    // A link into a shared mailbox ends with the grant, not when it expires.
+    if own != query.a {
+        let shared = match &state.pool {
+            Some(pool) => shared_with(pool, &own)
+                .await
+                .is_ok_and(|list| list.contains(&query.a)),
+            None => false,
+        };
+        if !shared {
+            return reply(StatusCode::FORBIDDEN, "this mailbox is not shared with you");
+        }
     }
     let mailbox = match state.open_address(&query.a) {
         Ok(mailbox) => mailbox,
