@@ -1501,14 +1501,49 @@ fn edited_event(text: &str, change: &EventChange) -> Result<String, &'static str
         (line.to_owned(), String::new())
     };
     if let Some(minutes) = shift_by {
+        // Days the series start moves on the calendar (a short move can cross midnight).
+        let days = master_lines
+            .iter()
+            .find(|&&i| name_of(&logical[i].0) == "DTSTART")
+            .and_then(|&i| {
+                let (_, value) = split_value(&logical[i].0);
+                let ((old, _), _) = parse_ics(&value)?;
+                let ((new, _), _) = parse_ics(&shifted_values(&value, minutes).ok()?)?;
+                Some((new - old).whole_days())
+            })
+            .unwrap_or(0);
         for &(a, b) in &blocks {
             for i in top_level(a, b) {
+                let name = name_of(&logical[i].0);
                 if matches!(
-                    name_of(&logical[i].0).as_str(),
+                    name.as_str(),
                     "DTSTART" | "DTEND" | "RECURRENCE-ID" | "EXDATE"
                 ) {
                     let (head, value) = split_value(&logical[i].0);
                     replaced[i] = Some(format!("{head}:{}", shifted_values(&value, minutes)?));
+                } else if name == "RRULE" {
+                    let (head, value) = split_value(&logical[i].0);
+                    let mut parts = Vec::new();
+                    for part in value.split(';') {
+                        let (key, rest) = part.split_once('=').unwrap_or((part, ""));
+                        if key.eq_ignore_ascii_case("BYDAY") && days != 0 {
+                            return Err(
+                                "this series repeats on set weekdays: move it in a calendar app",
+                            );
+                        }
+                        if key.eq_ignore_ascii_case("UNTIL") {
+                            // A date-only UNTIL follows the start's date, a timed one its time.
+                            let by = if rest.contains('T') {
+                                minutes
+                            } else {
+                                days * 1440
+                            };
+                            parts.push(format!("{key}={}", shifted_values(rest, by)?));
+                        } else {
+                            parts.push(part.to_owned());
+                        }
+                    }
+                    replaced[i] = Some(format!("{head}:{}", parts.join(";")));
                 }
             }
         }
@@ -3729,6 +3764,19 @@ SUMMARY:Moved once\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             "the override keeps its own title"
         );
         assert!(moved.contains("TRIGGER:-PT15M\r\n"), "alarms stay");
+        // The series end moves along, or the last occurrence falls after it.
+        let rule = |rule: &str| ics.replace("RRULE:FREQ=WEEKLY", rule);
+        let day_later = change(r#"{"shift_minutes":1410}"#);
+        let timed = rule("RRULE:FREQ=WEEKLY;UNTIL=20261216T130000Z");
+        let timed = edited_event(&timed, &day_later).unwrap();
+        assert!(timed.contains("RRULE:FREQ=WEEKLY;UNTIL=20261217T123000Z\r\n"));
+        let dated = edited_event(&rule("RRULE:FREQ=WEEKLY;UNTIL=20261216"), &day_later).unwrap();
+        assert!(dated.contains("RRULE:FREQ=WEEKLY;UNTIL=20261217\r\n"));
+        // BYDAY would keep the old weekday: only a move within the day is taken.
+        let weekdays = rule("RRULE:FREQ=WEEKLY;BYDAY=WE");
+        assert!(edited_event(&weekdays, &day_later).is_err());
+        let hour = edited_event(&weekdays, &change(r#"{"shift_minutes":60}"#)).unwrap();
+        assert!(hour.contains("RRULE:FREQ=WEEKLY;BYDAY=WE\r\n"));
         // Longer by 45 minutes, place removed, notes added.
         let longer = edited_event(
             &moved,
