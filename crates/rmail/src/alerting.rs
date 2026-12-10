@@ -13,6 +13,8 @@
 //! One notice when a condition starts and one when it clears; a condition
 //! that starts again within the cooldown is not announced again until the
 //! cooldown is over. A check that fails (unknown) neither fires nor clears.
+//! A sidecar must stay silent for `SIDECAR_GRACE` before it is announced, so
+//! a restart (nightly patching) sends nothing.
 //! Settings live in `rmail.server_settings` (key `alerting`); the webhook URL
 //! may carry a token, so it is sealed ([`crate::secret_box`]) and never shown
 //! again, only its host. The webhook is a POST of JSON over HTTPS to a public
@@ -221,6 +223,9 @@ struct RuleState {
     /// Breaching now (for the admin page).
     #[serde(skip)]
     active: Option<String>,
+    /// When the current breach was first seen (for the grace period).
+    #[serde(skip)]
+    since: Option<u64>,
     /// Destinations that accepted the current start notice; only they get
     /// the clear notice.
     accepted: BTreeSet<String>,
@@ -286,6 +291,10 @@ fn backoff(failures: u32) -> u64 {
     (60u64 << failures.min(6)).min(3600)
 }
 
+/// How long a sidecar must stay down before it is announced: longer than a
+/// container restart while the host patches.
+const SIDECAR_GRACE: u64 = 300;
+
 /// Apply one pass to the rule states: a start owes a notice to every
 /// destination, a clear owes one to each destination that accepted the
 /// start. Rules missing from `checks` (turned off) are forgotten silently.
@@ -302,10 +311,16 @@ fn step(
         match check {
             Check::Breach(message) => {
                 state.active = Some(message.clone());
+                let grace = if rule.starts_with("sidecar_") {
+                    SIDECAR_GRACE
+                } else {
+                    0
+                };
+                let held = now.saturating_sub(*state.since.get_or_insert(now)) >= grace;
                 let cooled = state
                     .last_fired
                     .is_none_or(|at| now.saturating_sub(at) >= cooldown);
-                if !state.announced && cooled {
+                if !state.announced && cooled && held {
                     state.announced = true;
                     state.last_fired = Some(now);
                     state.accepted.clear();
@@ -319,6 +334,7 @@ fn step(
             }
             Check::Clear => {
                 state.active = None;
+                state.since = None;
                 if state.announced {
                     state.announced = false;
                     let alert = Alert {
@@ -1368,6 +1384,24 @@ mod tests {
         // A rule turned off is forgotten without a notice.
         assert!(pass(&mut states, &[], &to, 1_700, &ok).is_empty());
         assert!(states.is_empty());
+    }
+
+    #[test]
+    fn a_sidecar_is_announced_only_after_the_grace_period() {
+        let mut states = BTreeMap::new();
+        let to = ["webhook".to_owned()];
+        let ok = |_: &str| true;
+        let breach = [("sidecar_clamav", Check::Breach("down".into()))];
+        let clear = [("sidecar_clamav", Check::Clear)];
+        // A restart: down for four minutes, then back. Nothing is sent.
+        assert!(pass(&mut states, &breach, &to, 1_000, &ok).is_empty());
+        assert!(pass(&mut states, &breach, &to, 1_240, &ok).is_empty());
+        assert!(pass(&mut states, &clear, &to, 1_300, &ok).is_empty());
+        // A real outage: announced once it lasted SIDECAR_GRACE, counted afresh.
+        assert!(pass(&mut states, &breach, &to, 2_000, &ok).is_empty());
+        assert!(pass(&mut states, &breach, &to, 2_299, &ok).is_empty());
+        assert_eq!(pass(&mut states, &breach, &to, 2_300, &ok).len(), 1);
+        assert_eq!(pass(&mut states, &clear, &to, 2_360, &ok).len(), 1);
     }
 
     #[test]

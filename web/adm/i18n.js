@@ -838,7 +838,7 @@
     "0 turns the rule off.": "0 schaltet die Regel aus.",
     "The data volume, 0 to 50. 0 turns the rule off.": "Das Datenvolume, 0 bis 50. 0 schaltet die Regel aus.",
     "0 to 90. 0 turns the rule off.": "0 bis 90. 0 schaltet die Regel aus.",
-    "rspamd or ClamAV does not answer": "rspamd oder ClamAV antwortet nicht",
+    "rspamd or ClamAV does not answer for 5 minutes": "rspamd oder ClamAV antwortet 5 Minuten lang nicht",
     "The classifier and LLM sidecar has no health check, so it is not monitored.": "Der Klassifikator- und LLM-Sidecar hat keine Statusprüfung und wird daher nicht überwacht.",
     "Cooldown (minutes)": "Sperrzeit (Minuten)",
     "1 to 10080.": "1 bis 10080.",
