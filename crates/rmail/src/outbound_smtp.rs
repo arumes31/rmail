@@ -1273,11 +1273,19 @@ async fn deliver_job_within(
                 .iter()
                 .find(|status| status.address.eq_ignore_ascii_case(&recipient.address))
                 .cloned()
-                .unwrap_or(RecipientStatus {
-                    address: recipient.address.clone(),
-                    target: None,
-                    outcome: RecipientOutcome::Deferred,
-                    status: Some("4.4.1 delivery not attempted".to_owned()),
+                .unwrap_or_else(|| {
+                    // No domain to plan for: only this recipient bounces.
+                    let (outcome, status) = if domain_of(&recipient.address).is_empty() {
+                        (RecipientOutcome::Failed, "5.1.2 bad recipient domain")
+                    } else {
+                        (RecipientOutcome::Deferred, "4.4.1 delivery not attempted")
+                    };
+                    RecipientStatus {
+                        address: recipient.address.clone(),
+                        target: None,
+                        outcome,
+                        status: Some(status.to_owned()),
+                    }
                 })
         })
         .collect()
@@ -2872,6 +2880,43 @@ max_age: 600
         assert_eq!(
             deliver_past_dead_hosts(2, 4).await,
             RecipientOutcome::Delivered
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recipient_without_a_domain_fails_alone() {
+        let server = spawn_server(vec!["alice@example.test".into()], 250, false, 1);
+        let resolver = FakeResolver::default().a("example.test", &["127.0.0.1"]);
+        let mut job = QueueJob::new(
+            "job",
+            "sender@example.org",
+            vec![
+                RecipientState::new("alice@example.test").unwrap(),
+                RecipientState::new("bob@example.test").unwrap(),
+            ],
+            b"Subject: x\r\n\r\nbody\r\n".to_vec(),
+            0,
+            QueuePolicy::default(),
+        )
+        .unwrap();
+        // As a job spooled before RCPT refused such a domain.
+        job.recipients[1].address = "bob@.".into();
+        let statuses = deliver_job(
+            &client(server.address.port()),
+            &resolver,
+            &job,
+            OutboundLimits {
+                allow_local_targets: true,
+                ..OutboundLimits::default()
+            },
+            TlsPolicy::None,
+        )
+        .await;
+        assert_eq!(statuses[0].outcome, RecipientOutcome::Delivered);
+        assert_eq!(statuses[1].outcome, RecipientOutcome::Failed);
+        assert_eq!(
+            statuses[1].status.as_deref(),
+            Some("5.1.2 bad recipient domain")
         );
     }
 
