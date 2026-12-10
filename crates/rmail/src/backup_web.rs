@@ -63,6 +63,14 @@ fn existing_includes(data: &Path) -> Vec<&'static str> {
         .collect()
 }
 
+/// Whether a backup of `data` contains `dir`.
+pub fn covers(data: &Path, dir: &Path) -> bool {
+    dir.strip_prefix(data)
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .is_some_and(|top| INCLUDES.iter().any(|name| top.as_os_str() == *name))
+}
+
 /// Complete backups kept when `BACKUP_KEEP` is unset or invalid.
 const DEFAULT_KEEP: usize = 7;
 /// The newest backup is verified when the last verification is this old.
@@ -849,6 +857,16 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_covers_only_the_included_folders() {
+        let data = Path::new("/data");
+        assert!(covers(data, Path::new("/data/domains")));
+        assert!(covers(data, Path::new("/data/mail")));
+        assert!(!covers(data, Path::new("/data/vmail")));
+        assert!(!covers(data, Path::new("/srv/mail")));
+        assert!(!covers(data, data));
+    }
 
     #[derive(Default)]
     struct Outbox(Mutex<Vec<Vec<String>>>);

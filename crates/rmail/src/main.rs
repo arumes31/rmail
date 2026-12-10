@@ -1228,6 +1228,22 @@ async fn serve() -> Result<(), String> {
                     }
                 },
             };
+            // A backup that leaves the mail out would still count as good.
+            if std::env::var_os("BACKUP_DIR").is_some() {
+                if !rmail::backup_web::covers(&layout.root, &layout.mail) {
+                    return Err(format!(
+                        "BACKUP_DIR backs up only folders of the data directory; the mail directory {} is not one of them",
+                        layout.mail.display()
+                    ));
+                }
+                for key in ["SIEVE_STORE_DIR", "DKIM_KEY_DIR"] {
+                    if let Some(dir) = std::env::var_os(key)
+                        && !rmail::backup_web::covers(&layout.root, std::path::Path::new(&dir))
+                    {
+                        eprintln!("rmail: WARNING: {key} is outside the file backup (BACKUP_DIR)");
+                    }
+                }
+            }
             let admin_router = admin_router
                 .merge(api_tokens.clone().router(gate_authorizer.clone()))
                 .merge(rmail::dmarc_report::admin_router(gate_authorizer.clone()))
