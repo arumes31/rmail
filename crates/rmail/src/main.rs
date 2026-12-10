@@ -161,6 +161,7 @@ async fn serve() -> Result<(), String> {
             config.tls.as_ref().map(|tls| tls.cert_file.clone()),
             rmail::ops_health::Backup::from_lookup(|key| std::env::var(key).ok()),
         ),
+        queue: rmail::queue_spool::QueueSpool::create(&layout.queue).ok(),
     };
     let pool = PgPoolOptions::new()
         .max_connections(5)
@@ -1110,6 +1111,7 @@ async fn serve() -> Result<(), String> {
                 layout.root.join("migration"),
                 layout.mail.clone(),
                 gate_authorizer.clone(),
+                pool.clone(),
             )
             .map_err(|_| "cannot open the migration job store")?;
             services.spawn(migration.clone().run_loop(stop.subscribe()));
@@ -1944,16 +1946,8 @@ async fn healthcheck(target: Option<&str>) -> Result<(), String> {
         "disk" | "free-space" => rmail::ops_checks::healthcheck_disk(),
         "quota" | "user-quota" => rmail::ops_checks::healthcheck_quota(),
         "syslog" => rmail::syslog::healthcheck().await,
-        "cron" => {
-            println!("healthcheck cron: ok");
-            Ok(())
-        }
-        "p0f" => {
-            println!("healthcheck p0f: ok");
-            Ok(())
-        }
         other => Err(format!(
-            "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, sieve, clamav, rspamd, redis, cron, p0f"
+            "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, sieve, clamav, rspamd, redis, dnsbl, disk, quota, syslog"
         )),
     }
 }
