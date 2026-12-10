@@ -20,6 +20,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::admin_audit::{Client, client_ip};
 use crate::admin_auth::AdminAuthorizer;
 use crate::dav_server::{Kind, Share};
 
@@ -105,22 +106,25 @@ async fn list(State(state): State<Arc<SharingAdminState>>, headers: HeaderMap) -
 
 async fn upsert(
     State(state): State<Arc<SharingAdminState>>,
+    client: Client,
     headers: HeaderMap,
     Json(request): Json<ShareRequest>,
 ) -> Response {
-    change(state, headers, request, true).await
+    change(state, client, headers, request, true).await
 }
 
 async fn revoke(
     State(state): State<Arc<SharingAdminState>>,
+    client: Client,
     headers: HeaderMap,
     Json(request): Json<ShareRequest>,
 ) -> Response {
-    change(state, headers, request, false).await
+    change(state, client, headers, request, false).await
 }
 
 async fn change(
     state: Arc<SharingAdminState>,
+    client: Client,
     headers: HeaderMap,
     request: ShareRequest,
     add: bool,
@@ -149,7 +153,7 @@ async fn change(
         Ok(Ok(())) => {
             crate::admin_audit::record_global(
                 &headers,
-                None,
+                client_ip(client),
                 if add { "share.set" } else { "share.revoke" },
                 &audit_target,
                 json!({ "write": write }),
