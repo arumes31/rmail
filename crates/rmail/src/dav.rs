@@ -834,28 +834,38 @@ impl TimeRangeFilter {
         // DTSTART/DTEND of the first event or task, not of a VTIMEZONE.
         let (mut dtstart, mut dtend, mut inside) = (None, None, false);
         for line in ics.lines() {
-            let value = || line.split_once(':').map(|(_, val)| val.trim());
             if line.starts_with("BEGIN:VEVENT") || line.starts_with("BEGIN:VTODO") {
                 inside = true;
             } else if line.starts_with("END:VEVENT") || line.starts_with("END:VTODO") {
                 break;
             } else if inside && dtstart.is_none() && line.starts_with("DTSTART") {
-                dtstart = value();
+                dtstart = Some(line);
             } else if inside && dtend.is_none() && line.starts_with("DTEND") {
-                dtend = value();
+                dtend = Some(line);
             }
         }
-        let Some(ev_start) = dtstart else {
+        // The value of such a line, a `TZID=` local time as UTC like the
+        // query's bounds. None (unknown zone): the event is kept.
+        let utc = |line: &str| -> Option<String> {
+            let (head, value) = line.split_once(':')?;
+            let value = value.trim();
+            let Some(tzid) = head.split(';').find_map(|p| p.strip_prefix("TZID=")) else {
+                return Some(value.to_owned());
+            };
+            let zone = crate::ical_tz::file_zone(ics, tzid.trim_matches('"'))?;
+            crate::ical_tz::instant_in(value, &zone).map(crate::ical_tz::utc_value)
+        };
+        let Some(ev_start) = dtstart.and_then(utc) else {
             return true;
         };
         if let Some(ref query_end) = self.end
-            && ev_start >= query_end.as_str()
+            && ev_start.as_str() >= query_end.as_str()
         {
             return false;
         }
         // Without DTEND (DURATION or none) the end is unknown: keep it.
-        if let (Some(ev_end), Some(query_start)) = (dtend, &self.start)
-            && ev_end < query_start.as_str()
+        if let (Some(ev_end), Some(query_start)) = (dtend.and_then(utc), &self.start)
+            && ev_end.as_str() < query_start.as_str()
         {
             return false;
         }
@@ -1185,6 +1195,13 @@ mod tests {
         assert!(week_2026().matches(zoned));
         let later = zoned.replace("20260304T100000", "20260401T100000");
         assert!(!week_2026().matches(&later));
+        // 08:00 on the 9th in Auckland is 19:00 UTC on the 8th: inside the week.
+        let ahead = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\n\
+            DTSTART;TZID=Pacific/Auckland:20260309T080000\r\n\
+            DTEND;TZID=Pacific/Auckland:20260309T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(week_2026().matches(ahead));
+        // A zone nobody knows: kept, not guessed.
+        assert!(week_2026().matches(&later.replace("Europe/Vienna", "Nowhere/Else")));
 
         let past = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:p\r\nDTSTART:20250106T100000Z\r\n\
             DTEND:20250106T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";

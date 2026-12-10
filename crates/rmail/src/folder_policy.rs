@@ -193,17 +193,12 @@ fn binding(
         .zip(folder_id(root, folder, false)))
 }
 
-/// Expunge exactly `marked`. An empty list expunges nothing: to
-/// [`Mailbox::expunge`] it means every `\Deleted` message, also mail the
-/// user flagged and keeps.
+/// Expunge exactly `marked`, never other `\Deleted` mail the user flagged and keeps.
 fn expunge_marked(
     mailbox: &mut impl Mailbox,
     folder: &str,
     marked: &[u32],
 ) -> Result<usize, MailboxError> {
-    if marked.is_empty() {
-        return Ok(0);
-    }
     Ok(mailbox.expunge(folder, marked)?.len())
 }
 
