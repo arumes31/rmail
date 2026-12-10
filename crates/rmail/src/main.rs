@@ -461,6 +461,10 @@ async fn serve() -> Result<(), String> {
                 stop.subscribe(),
             ));
         }
+        // Everything that publishes to the spool uses the queue worker's
+        // policy, or its mail would ignore QUEUE_EXPIRY_SECS.
+        let queue_policy = rmail::queue_service::policy_from_env()
+            .map_err(|error| format!("invalid outbound queue configuration: {error}"))?;
         // Held spam lives in /data/quarantine; releases go back to the queue.
         let quarantine_store = std::sync::Arc::new(
             rmail::quarantine_store::QuarantineStore::open(
@@ -469,7 +473,7 @@ async fn serve() -> Result<(), String> {
                     rmail::alias_forward::QueueForwarder::new(
                         rmail::queue_spool::QueueSpool::create(&layout.queue)
                             .map_err(|_| "cannot open the queue spool for quarantine releases")?,
-                        rmail::queue_spool::QueuePolicy::default(),
+                        queue_policy,
                     )
                     .map_err(|_| "invalid quarantine release policy")?,
                 ),
@@ -539,7 +543,7 @@ async fn serve() -> Result<(), String> {
                     rmail::alias_forward::QueueForwarder::new(
                         rmail::queue_spool::QueueSpool::create(&layout.queue)
                             .map_err(|_| "cannot open the queue spool for digests")?,
-                        rmail::queue_spool::QueuePolicy::default(),
+                        queue_policy,
                     )
                     .map_err(|_| "invalid digest queue policy")?,
                 ),
@@ -992,7 +996,7 @@ async fn serve() -> Result<(), String> {
                 spool: spool.clone(),
                 daily,
                 dovecot: dovecot_stats.clone(),
-                policy: rmail::queue_spool::QueuePolicy::default(),
+                policy: queue_policy,
                 redis,
                 connections: Some(connections.clone()),
                 tls,
@@ -1159,16 +1163,13 @@ async fn serve() -> Result<(), String> {
             let alert_mailer: std::sync::Arc<
                 dyn rmail::alias_forward::AliasForwarder + Send + Sync,
             > = std::sync::Arc::new(
-                rmail::alias_forward::QueueForwarder::new(
-                    spool.clone(),
-                    rmail::queue_spool::QueuePolicy::default(),
-                )
-                .map_err(|_| "invalid alert queue policy".to_string())?,
+                rmail::alias_forward::QueueForwarder::new(spool.clone(), queue_policy)
+                    .map_err(|_| "invalid alert queue policy".to_string())?,
             );
             let alerting = std::sync::Arc::new(rmail::alerting::AlertState::new(
                 rmail::alerting::AlertSources {
                     spool: spool.clone(),
-                    policy: rmail::queue_spool::QueuePolicy::default(),
+                    policy: queue_policy,
                     data_root: Some(http_settings.storage_path.clone()),
                     certificate_file: http_settings.certificate_file.clone(),
                     filter: Some(rmail::mx::ContentFilter::from_lookup(|key| {
@@ -1400,11 +1401,8 @@ async fn serve() -> Result<(), String> {
         > = if alias_store.is_some() {
             let spool = rmail::queue_spool::QueueSpool::create(&layout.queue)
                 .map_err(|_| "cannot open the alias forwarding queue spool".to_string())?;
-            let forwarder = rmail::alias_forward::QueueForwarder::new(
-                spool,
-                rmail::queue_spool::QueuePolicy::default(),
-            )
-            .map_err(|_| "invalid alias forwarding policy".to_string())?;
+            let forwarder = rmail::alias_forward::QueueForwarder::new(spool, queue_policy)
+                .map_err(|_| "invalid alias forwarding policy".to_string())?;
             Some(std::sync::Arc::new(forwarder))
         } else {
             None
@@ -1723,7 +1721,7 @@ async fn serve() -> Result<(), String> {
                 let spool = rmail::alias_forward::QueueForwarder::new(
                     rmail::queue_spool::QueueSpool::create(&layout.queue)
                         .map_err(|_| "cannot open the queue spool for security alerts")?,
-                    rmail::queue_spool::QueuePolicy::default(),
+                    queue_policy,
                 )
                 .map_err(|_| "invalid security alert queue policy")?;
                 let spool: std::sync::Arc<dyn rmail::alias_forward::AliasForwarder + Send + Sync> =

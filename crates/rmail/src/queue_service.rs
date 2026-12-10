@@ -392,23 +392,7 @@ impl QueueService {
                 Some(_) => return Err(ServiceConfigError::Invalid("OUTBOUND_IPV6")),
             },
         };
-        let queue_policy = queue_policy(
-            number(
-                &lookup,
-                "QUEUE_EXPIRY_SECS",
-                QueuePolicy::default().expiry_secs,
-                3_600,
-                crate::queue_spool::MAX_EXPIRY_SECS,
-            )?,
-            number(
-                &lookup,
-                "QUEUE_MAX_RETRY_SECS",
-                QueuePolicy::default().max_retry_secs,
-                QueuePolicy::default().base_retry_secs,
-                crate::queue_spool::MAX_RETRY_SECS,
-            )?,
-        )
-        .ok_or(ServiceConfigError::Invalid("QUEUE_MAX_RETRY_SECS"))?;
+        let queue_policy = configured_policy(&lookup)?;
         let dsn_enabled = match lookup("OUTBOUND_DSN").as_deref() {
             None | Some("on") => true,
             Some("off") => false,
@@ -504,10 +488,6 @@ impl QueueService {
     }
 
     pub fn config(&self) -> &QueueServiceConfig {
-        self.run_lane_once(now, Lane::All).await
-    }
-
-    async fn run_lane_once(&self, now: u64, lane: Lane) -> Result<CycleSummary, WorkerError> {
         &self.config
     }
 
@@ -519,12 +499,15 @@ impl QueueService {
         match &self.outbound {
             Some(outbound) => outbound.client.idle_connections().await,
             None => 0,
-            lane,
         }
     }
 
     /// One worker cycle with an explicit timestamp (deterministic for tests).
     pub async fn run_once(&self, now: u64) -> Result<CycleSummary, WorkerError> {
+        self.run_lane_once(now, Lane::All).await
+    }
+
+    async fn run_lane_once(&self, now: u64, lane: Lane) -> Result<CycleSummary, WorkerError> {
         let trace = self.trace.clone();
         let outbound = self.outbound.clone();
         let local = self.local.clone();
@@ -536,6 +519,7 @@ impl QueueService {
             self.config.worker_limits,
             now,
             self.config.dsn.as_ref(),
+            lane,
             move |job| {
                 let job = job.clone();
                 let outbound = outbound.clone();
@@ -751,6 +735,47 @@ where
                 .map_err(|_| ServiceConfigError::Invalid(field))
         })
         .transpose()
+}
+
+/// The queue policy the worker of this process runs with, for everything
+/// that publishes to the spool: a job's expiry is set when it is published.
+pub fn policy_from_env() -> Result<QueuePolicy, ServiceConfigError> {
+    policy_from_lookup(|key| std::env::var(key).ok())
+}
+
+fn policy_from_lookup<F>(lookup: F) -> Result<QueuePolicy, ServiceConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    // Without the outbound queue the local-only worker runs the default.
+    if lookup("OUTBOUND_QUEUE_ENABLED").as_deref() != Some("true") {
+        return Ok(QueuePolicy::default());
+    }
+    configured_policy(&lookup)
+}
+
+/// `QUEUE_EXPIRY_SECS` and `QUEUE_MAX_RETRY_SECS`.
+fn configured_policy<F>(lookup: &F) -> Result<QueuePolicy, ServiceConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    queue_policy(
+        number(
+            lookup,
+            "QUEUE_EXPIRY_SECS",
+            QueuePolicy::default().expiry_secs,
+            3_600,
+            crate::queue_spool::MAX_EXPIRY_SECS,
+        )?,
+        number(
+            lookup,
+            "QUEUE_MAX_RETRY_SECS",
+            QueuePolicy::default().max_retry_secs,
+            QueuePolicy::default().base_retry_secs,
+            crate::queue_spool::MAX_RETRY_SECS,
+        )?,
+    )
+    .ok_or(ServiceConfigError::Invalid("QUEUE_MAX_RETRY_SECS"))
 }
 
 /// Default policy with the given expiry and backoff cap, and enough attempts
@@ -1210,6 +1235,13 @@ ORGANIZER:mailto:ann@local.test\r\nATTENDEE:mailto:room@local.test\r\nEND:VEVENT
         .unwrap();
         assert!(service.config().outbound_limits.allow_private_targets);
         let policy = service.config().queue_policy;
+        // Publishers outside the service get the same policy.
+        let lookup = |key: &str| tuned.get(key).map(|value| (*value).to_owned());
+        assert_eq!(policy_from_lookup(lookup), Ok(policy));
+        assert_eq!(
+            policy_from_lookup(|key| lookup(key).filter(|_| key != "OUTBOUND_QUEUE_ENABLED")),
+            Ok(QueuePolicy::default())
+        );
         assert_eq!(
             (policy.expiry_secs, policy.max_retry_secs),
             (864_000, 28_800)
