@@ -92,7 +92,8 @@ pub struct MigrationState {
     /// Held through a file write, so saves land in snapshot order while
     /// `jobs` stays free.
     writing: Mutex<()>,
-    /// Where `create` looks the local mailbox up; without it no job is accepted.
+    /// Where the local mailbox is looked up; without it (tests) no job is
+    /// accepted over the API and a run does not check.
     pool: Option<sqlx::PgPool>,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     wake: tokio::sync::Notify,
@@ -661,8 +662,28 @@ fn local_name(remote: &str, remote_delimiter: Option<char>) -> String {
         .collect()
 }
 
+/// Whether `mailbox` is a mailbox with storage.
+async fn mailbox_exists(pool: &sqlx::PgPool, mailbox: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM rmail.admin_mailbox_list($1)
+            WHERE lower(address) = $2 AND NOT redirect_only)",
+    )
+    .bind(mailbox.split_once('@').map_or("", |(_, domain)| domain))
+    .bind(mailbox)
+    .fetch_one(pool)
+    .await
+}
+
 async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + RUN_DEADLINE;
+    // Deleted since the job was created (run again, restart): no Maildir comes back.
+    if let Some(pool) = &state.pool {
+        match mailbox_exists(pool, &job.mailbox).await {
+            Ok(true) => {}
+            Ok(false) => return Err("no such mailbox".into()),
+            Err(_) => return Err("mailbox list unavailable".into()),
+        }
+    }
     let password = job
         .password
         .clone()
@@ -903,15 +924,7 @@ async fn create(
     let Some(pool) = &state.pool else {
         return reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox list unavailable");
     };
-    let exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM rmail.admin_mailbox_list($1)
-            WHERE lower(address) = $2 AND NOT redirect_only)",
-    )
-    .bind(mailbox.split_once('@').map_or("", |(_, domain)| domain))
-    .bind(&mailbox)
-    .fetch_one(pool)
-    .await;
-    match exists {
+    match mailbox_exists(pool, &mailbox).await {
         Ok(true) => {}
         Ok(false) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
         Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox list unavailable"),

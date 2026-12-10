@@ -598,7 +598,7 @@ impl AlertState {
                     .collect(),
             ),
             // A probe that timed out tells nothing: keep the last result.
-            Some(Err(())) => {}
+            Some(Err(())) => self.sources.health.sidecar_probe_timed_out(),
             None => self.sources.health.set_sidecars_down(Vec::new()),
         }
         self.operator_notices(&settings).await;

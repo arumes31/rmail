@@ -76,7 +76,18 @@ export function showSignIn() {
   document.body.appendChild(overlay);
   loginScene(overlay);
   address.focus();
+  try {
+    if (window.sessionStorage.getItem(UNCONFIRMED_KEY)) {
+      window.sessionStorage.removeItem(UNCONFIRMED_KEY);
+      toast(t("Signed out here, but the server did not confirm it. The session may stay valid until it expires."), "error", null, 15000);
+    }
+  } catch (_) {
+    // Blocked storage: no flag was kept.
+  }
 }
+
+// Set by a sign-out the server did not confirm; the sign-in screen after the reload says so.
+const UNCONFIRMED_KEY = "rmail.web.signout-unconfirmed";
 
 // Sign-in backdrop: drifting topographic contour lines in Arctic blue, drawn on
 // the GPU. Without WebGL the dotted backdrop stays; with reduced motion it is a still.
@@ -730,10 +741,11 @@ export async function signOut(revoke) {
       await push.unsubscribe().catch(() => {});
     }
   }
+  let unconfirmed = false;
   if (revoke && state.token) {
     await api("/session", { method: "DELETE" }).catch(() => {
       // A 401 already dropped the token (that session is gone); anything else left it valid on the server.
-      if (state.token) toast(t("Signed out here, but the server did not confirm it. The session may stay valid until it expires."), "error");
+      unconfirmed = Boolean(state.token);
     });
   }
   state.token = null;
@@ -748,6 +760,13 @@ export async function signOut(revoke) {
   shared.knownSenders = null;
   shared.contactsCache = [];
   storage("clear");
+  if (unconfirmed) {
+    try {
+      window.sessionStorage.setItem(UNCONFIRMED_KEY, "1");
+    } catch (_) {
+      // Blocked storage: the warning is lost with the reload.
+    }
+  }
   // Signing out: a fresh page, so no view (calendar, people, tasks), draft
   // or settings pane of this user stays in the tab. An expired session
   // keeps the page: the same user signs back in to an open draft.

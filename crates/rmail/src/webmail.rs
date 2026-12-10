@@ -1805,10 +1805,9 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         assert_eq!(count(".Sent"), 0);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_cancel_that_cannot_file_the_draft_leaves_the_message_queued() {
-        let (dir, router, token, _) = setup();
-        let spool = crate::queue_spool::QueueSpool::open(dir.path().join("queue")).unwrap();
+    /// One scheduled message of Alice's; its job id and a cancel request for it.
+    fn scheduled_job(dir: &std::path::Path) -> (crate::queue_spool::QueueSpool, String, String) {
+        let spool = crate::queue_spool::QueueSpool::open(dir.join("queue")).unwrap();
         use crate::alias_forward::AliasForwarder as _;
         crate::alias_forward::QueueForwarder::new(
             spool.clone(),
@@ -1824,12 +1823,16 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
         )
         .unwrap();
         let id = spool.list(10).unwrap().jobs[0].1.id.clone();
-        let config = crate::quota_report::QuotaConfig {
-            users: vec![("alice@example.test".into(), 1)],
-            ..Default::default()
-        };
-        crate::maildir_sink::install_store_quota(&dir.path().join("mail"), Arc::new(config));
         let body = json!({ "id": id }).to_string();
+        (spool, id, body)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_that_cannot_file_the_draft_leaves_the_message_queued() {
+        let (dir, router, token, maildir_path) = setup();
+        let (spool, id, body) = scheduled_job(dir.path());
+        // Drafts cannot be created: a file is in its place.
+        std::fs::write(maildir_path.join(".Drafts"), b"").unwrap();
         let (status, _, _) = call(
             &router,
             "POST",
@@ -1838,8 +1841,33 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n",
             Some(&body),
         )
         .await;
-        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(spool.contains(&id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_mailbox_can_still_cancel_a_scheduled_send() {
+        let (dir, router, token, maildir_path) = setup();
+        let (spool, id, body) = scheduled_job(dir.path());
+        let config = crate::quota_report::QuotaConfig {
+            users: vec![("alice@example.test".into(), 1)],
+            ..Default::default()
+        };
+        crate::maildir_sink::install_store_quota(&dir.path().join("mail"), Arc::new(config));
+        let (status, _, _) = call(
+            &router,
+            "POST",
+            "/api/v1/user/mail/scheduled/cancel",
+            Some(token.as_str()),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!spool.contains(&id));
+        let drafts = maildir_path.join(".Drafts");
+        let filed = std::fs::read_dir(drafts.join("cur")).map_or(0, |d| d.count())
+            + std::fs::read_dir(drafts.join("new")).map_or(0, |d| d.count());
+        assert_eq!(filed, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

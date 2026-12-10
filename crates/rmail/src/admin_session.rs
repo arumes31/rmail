@@ -1291,10 +1291,13 @@ async fn totp_enable(
         )
             .into_response();
     };
+    // Recorded first, so the enrolment code can never sign in afterwards
+    // (replay); unrecorded, no factor is stored.
+    if state.lookup.totp_accept(&username, step).await.is_err() {
+        return error_response(SessionError::Verifier);
+    }
     match state.lookup.set_totp(&username, Some(secret)).await {
         Ok(true) => {
-            // The enrolment code must not sign in afterwards (replay).
-            let _ = state.lookup.totp_accept(&username, step).await;
             // Named explicitly: an enrol-only session has no audit actor.
             crate::admin_audit::record_as_global(
                 &format!("{}:{username}", role.as_str()),
@@ -2468,13 +2471,27 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
-        let response = Arc::new(SessionWebState::new(store, lookup.clone()))
+        let response = Arc::new(SessionWebState::new(store.clone(), lookup.clone()))
             .router()
             .oneshot(request)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(*lookup.totp_step.lock().unwrap(), Some(step));
+        // The same code no longer signs in.
+        assert_eq!(
+            store
+                .login_with_code(
+                    lookup.as_ref(),
+                    ADMIN,
+                    PASSWORD,
+                    Some(code.as_str()),
+                    unix_ms(),
+                    None
+                )
+                .await
+                .err(),
+            Some(SessionError::CodeReused)
+        );
     }
 
     #[tokio::test]

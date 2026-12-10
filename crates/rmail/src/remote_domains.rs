@@ -193,7 +193,7 @@ async fn update(
             revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
     )
     .bind(KEY)
-    .bind(&value)
+    .bind(value)
     .execute(&admin.pool)
     .await;
     if saved.is_err() {
@@ -206,7 +206,11 @@ async fn update(
         client_ip(client),
         "remote_domains.settings",
         KEY,
-        value,
+        // Bounded: the audit detail holds at most 8 KiB, the policy 500 domains.
+        json!({
+            "count": policy.domains.len(),
+            "first": policy.domains.iter().take(20).map(|d| &d.domain).collect::<Vec<_>>(),
+        }),
     )
     .await;
     Json(policy).into_response()

@@ -603,6 +603,7 @@ fn local_services(settings: &HttpSettings) -> Map<String, Value> {
     );
     services.insert("webmail".into(), service_json("ok", None));
     let down = settings.health.sidecars_down();
+    let probed = settings.health.sidecars_probed();
     for (name, disabled) in [
         ("clamav", settings.disable_clamav),
         ("rspamd", settings.disable_rspamd),
@@ -610,10 +611,11 @@ fn local_services(settings: &HttpSettings) -> Map<String, Value> {
         if !disabled {
             services.insert(
                 name.into(),
-                if down.contains(&name) {
-                    service_json("critical", Some("not answering"))
-                } else {
-                    service_json("ok", None)
+                match probed {
+                    None => service_json("warning", Some("not checked yet")),
+                    Some(true) if !down.contains(&name) => service_json("ok", None),
+                    // Down, or the probe itself timed out.
+                    Some(_) => service_json("critical", Some("not answering")),
                 },
             );
         }
@@ -638,6 +640,12 @@ async fn queue_report(spool: Option<crate::queue_spool::QueueSpool>) -> Value {
         None => None,
     };
     match section {
+        Some(queue) if queue.truncated => json!({
+            "messages": queue.active,
+            "oldest_age_seconds": queue.oldest_age_seconds,
+            "status": "warning",
+            "message": "more messages are queued than were counted",
+        }),
         Some(queue) => json!({
             "messages": queue.active,
             "oldest_age_seconds": queue.oldest_age_seconds,
@@ -1223,13 +1231,20 @@ mod tests {
             dav_enabled: true,
             ..HttpSettings::default()
         };
+        // No probe yet: unknown, not ok.
+        assert_eq!(local_services(&settings)["clamav"]["status"], "warning");
+        settings.health.set_sidecars_down(Vec::new());
         let services = local_services(&settings);
         for name in ["dav", "webmail", "clamav", "rspamd"] {
             assert_eq!(services[name]["status"], "ok", "{name}");
         }
         assert_eq!(overall_service_status(&services), "ok");
         settings.health.set_sidecars_down(vec!["clamav"]);
-        assert_eq!(local_services(&settings)["clamav"]["status"], "critical");
+        let services = local_services(&settings);
+        assert_eq!(services["clamav"]["status"], "critical");
+        assert_eq!(services["rspamd"]["status"], "ok");
+        settings.health.sidecar_probe_timed_out();
+        assert_eq!(local_services(&settings)["rspamd"]["status"], "critical");
     }
 
     #[tokio::test]

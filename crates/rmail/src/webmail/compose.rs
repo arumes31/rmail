@@ -468,6 +468,19 @@ pub(crate) fn file_copy_named(
     message: &[u8],
     flags: &[char],
 ) -> Result<String, MailboxError> {
+    file_entry(mail_root, address, folder, message, flags, true).map(|(_, unique)| unique)
+}
+
+/// [`file_copy_named`] with the folder's Maildir. `check_quota` is off only
+/// for a copy that replaces one of the same size (a cancelled send).
+fn file_entry(
+    mail_root: &std::path::Path,
+    address: &str,
+    folder: &str,
+    message: &[u8],
+    flags: &[char],
+    check_quota: bool,
+) -> Result<(crate::maildir::Maildir, String), MailboxError> {
     let (user, domain) = address.split_once('@').ok_or(MailboxError::Unavailable)?;
     let mailbox_root = crate::user_mailbox::user_maildir_path(
         mail_root,
@@ -478,7 +491,9 @@ pub(crate) fn file_copy_named(
     )
     .map_err(|_| MailboxError::Unavailable)?;
     let bytes = message.len() as u64;
-    crate::maildir_sink::check_store_quota(mail_root, address, &mailbox_root, || Ok(bytes))?;
+    if check_quota {
+        crate::maildir_sink::check_store_quota(mail_root, address, &mailbox_root, || Ok(bytes))?;
+    }
     let path = if folder.eq_ignore_ascii_case("INBOX") {
         mailbox_root.clone()
     } else {
@@ -500,7 +515,7 @@ pub(crate) fn file_copy_named(
         .set_flags(&entry, flags, limits)
         .map_err(|_| MailboxError::Unavailable)?;
     maildir.sync();
-    Ok(entry.unique)
+    Ok((maildir, entry.unique))
 }
 
 /// The UID of the message with Maildir unique name `unique` in `folder`.
@@ -864,14 +879,34 @@ pub(super) async fn cancel_scheduled(
         if !own_scheduled(&job, &address, crate::util::unix_now() + CANCEL_MARGIN_SECS) {
             return Err(gone());
         }
-        // Drafts first: a copy that cannot be filed (quota) leaves the job queued.
-        let unique = file_copy_named(&mail_root, &address, "Drafts", &job.payload, &['D', 'S'])
-            .map_err(mailbox_error)?;
+        // Drafts first: a copy that cannot be filed leaves the job queued. No
+        // quota check: the Sent copy of the same size is removed below.
+        let (drafts, unique) = file_entry(
+            &mail_root,
+            &address,
+            "Drafts",
+            &job.payload,
+            &['D', 'S'],
+            false,
+        )
+        .map_err(mailbox_error)?;
         // Its UID lets "Undo" reopen the draft for editing.
         let uid = uid_of(&mailbox, "Drafts", &unique);
-        if spool.remove(&job.id).is_err() {
-            if let Some(uid) = uid {
-                drop_draft(&mut mailbox, uid);
+        // Filing took time: only a job still held is taken out of the queue.
+        let cancelled = spool.load(&job.id).is_ok_and(|job| {
+            own_scheduled(&job, &address, crate::util::unix_now() + CANCEL_MARGIN_SECS)
+        }) && spool.remove(&job.id).is_ok();
+        if !cancelled {
+            match uid {
+                Some(uid) => drop_draft(&mut mailbox, uid),
+                None => {
+                    let limits = crate::maildir::MaildirLimits::default();
+                    if let Ok(listing) = drafts.list(limits)
+                        && let Some(entry) = listing.entries.iter().find(|e| e.unique == unique)
+                    {
+                        let _ = drafts.remove(entry);
+                    }
+                }
             }
             return Err(gone());
         }
