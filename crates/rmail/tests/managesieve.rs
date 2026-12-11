@@ -565,7 +565,7 @@ fn test_tls_config() -> std::sync::Arc<rustls::ServerConfig> {
     let params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
     let cert = params.self_signed(&key).unwrap();
     let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rmail_tls::crypto_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -662,7 +662,7 @@ fn test_tls_material() -> (
     let params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
     let cert = params.self_signed(&key).unwrap();
     let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rmail_tls::crypto_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -726,7 +726,7 @@ async fn live_managesieve_starttls_upgrades_and_reports_sasl() {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let client_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rmail_tls::crypto_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

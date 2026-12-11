@@ -476,14 +476,12 @@ async fn connect(job: &Job, allow_private: bool) -> Result<Client, String> {
     .map_err(|e| format!("cannot connect to {}:{}: {e}", job.host, job.port))?;
     let tls = || -> Result<tokio_rustls::TlsConnector, String> {
         let config = if job.insecure {
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| "TLS setup failed")?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AnyCertificate))
-            .with_no_client_auth()
+            rustls::ClientConfig::builder_with_provider(Arc::new(rmail_tls::crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| "TLS setup failed")?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AnyCertificate))
+                .with_no_client_auth()
         } else {
             Arc::unwrap_or_clone(
                 crate::outbound_smtp::SmtpClient::webpki_tls().map_err(|_| "TLS setup failed")?,
@@ -549,7 +547,7 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rmail_tls::crypto_provider().signature_verification_algorithms,
         )
     }
     fn verify_tls13_signature(
@@ -562,11 +560,11 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rmail_tls::crypto_provider().signature_verification_algorithms,
         )
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rmail_tls::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
