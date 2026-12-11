@@ -1,6 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="450" viewBox="0 0 1200 450" role="img" aria-labelledby="title desc">
   <title id="title">rmail: a self-hosted mail server written in Rust</title>
   <desc id="desc">Mail, webmail, calendars, contacts and phone sync from one process. Beside the title, a real SMTP session with rmail: greeting, EHLO with STARTTLS and a 50 MiB size limit, sender and recipient accepted, message queued. Below, the listener ports: 25 SMTP, 587 submission, 465 SMTPS, 993 IMAPS, 4190 Sieve and 443 for web, DAV and ActiveSync.</desc>
+  <style>
+    /* Visible by default: the animation only delays each line (static where motion is off). */
+    .hero-line { animation: hero-in 0.35s ease-out both; }
+    .hero-cursor { animation: hero-blink 1.1s steps(1) 5.8s infinite backwards; }
+    @keyframes hero-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+    @keyframes hero-blink { 0%, 49% { opacity: 0; } 50%, 100% { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { .hero-line, .hero-cursor { animation: none; } }
+  </style>
   <rect width="1200" height="450" rx="24" fill="#11161b"/>
 
   <g id="title-block" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
@@ -18,18 +26,19 @@
     <text x="42" y="32" font-size="17" fill="#8b97a3">SMTP · port 25</text>
     <line x1="0" y1="50" x2="472" y2="50" stroke="#26313b" stroke-width="2"/>
     <g transform="translate(24 84)">
-      <text y="0"><tspan fill="#5cc8a8">220</tspan><tspan fill="#d3dae1"> mail.example.com ESMTP ready</tspan></text>
-      <text y="25" fill="#f07a45">EHLO client.example.org</text>
-      <text y="50"><tspan fill="#5cc8a8">250-</tspan><tspan fill="#d3dae1">STARTTLS</tspan></text>
-      <text y="75"><tspan fill="#5cc8a8">250 </tspan><tspan fill="#d3dae1">SIZE 52428800</tspan></text>
-      <text y="100" fill="#f07a45">MAIL FROM:&lt;lena@example.org&gt;</text>
-      <text y="125"><tspan fill="#5cc8a8">250</tspan><tspan fill="#d3dae1"> 2.1.0 Ok</tspan></text>
-      <text y="150" fill="#f07a45">RCPT TO:&lt;team@example.com&gt;</text>
-      <text y="175"><tspan fill="#5cc8a8">250</tspan><tspan fill="#d3dae1"> 2.1.5 Ok</tspan></text>
-      <text y="200" fill="#8b97a3">…</text>
+      <text class="hero-line" style="animation-delay:0.9s" y="0"><tspan fill="#5cc8a8">220</tspan><tspan fill="#d3dae1"> mail.example.com ESMTP ready</tspan></text>
+      <text class="hero-line" style="animation-delay:1.4s" y="25" fill="#f07a45">EHLO client.example.org</text>
+      <text class="hero-line" style="animation-delay:1.9s" y="50"><tspan fill="#5cc8a8">250-</tspan><tspan fill="#d3dae1">STARTTLS</tspan></text>
+      <text class="hero-line" style="animation-delay:2.4s" y="75"><tspan fill="#5cc8a8">250 </tspan><tspan fill="#d3dae1">SIZE 52428800</tspan></text>
+      <text class="hero-line" style="animation-delay:2.9s" y="100" fill="#f07a45">MAIL FROM:&lt;lena@example.org&gt;</text>
+      <text class="hero-line" style="animation-delay:3.4s" y="125"><tspan fill="#5cc8a8">250</tspan><tspan fill="#d3dae1"> 2.1.0 Ok</tspan></text>
+      <text class="hero-line" style="animation-delay:3.9s" y="150" fill="#f07a45">RCPT TO:&lt;team@example.com&gt;</text>
+      <text class="hero-line" style="animation-delay:4.4s" y="175"><tspan fill="#5cc8a8">250</tspan><tspan fill="#d3dae1"> 2.1.5 Ok</tspan></text>
+      <text class="hero-line" style="animation-delay:4.9s" y="200" fill="#8b97a3">…</text>
     </g>
     <g transform="translate(24 309)">
-      <text y="0"><tspan fill="#5cc8a8">250</tspan><tspan fill="#eef1f4" font-weight="700"> 2.0.0 Ok: queued</tspan></text>
+      <text class="hero-line" style="animation-delay:5.4s" y="0"><tspan fill="#5cc8a8">250</tspan><tspan fill="#eef1f4" font-weight="700"> 2.0.0 Ok: queued</tspan></text>
+      <rect class="hero-cursor" opacity="0" x="232" y="-16" width="10" height="20" fill="#f07a45"/>
     </g>
   </g>
 

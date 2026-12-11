@@ -1,11 +1,21 @@
 <p align="center">
-  <img src="assets/readme/hero.svg" width="100%" alt="rmail, a self-hosted mail server written in Rust: mail, webmail, calendars, contacts and phone sync from one process">
+  <img src="assets/readme/hero.svg?v=2" width="100%" alt="rmail, a self-hosted mail server written in Rust: mail, webmail, calendars, contacts and phone sync from one process">
 </p>
 
 <p align="center">
   <a href="https://github.com/arumes31/rmail/actions/workflows/ci.yml"><img src="https://github.com/arumes31/rmail/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
   <a href="https://github.com/arumes31/rmail/actions/workflows/publish.yml"><img src="https://github.com/arumes31/rmail/actions/workflows/publish.yml/badge.svg" alt="Image publish status"></a>
 </p>
+
+<p align="center">
+  <a href="#getting-started">Getting started</a> ·
+  <a href="#key-features">Features</a> ·
+  <a href="#project-architecture">Architecture</a> ·
+  <a href="doc/operations.md">Operations guide</a> ·
+  <a href="doc/development.md">Development</a>
+</p>
+
+# rmail
 
 rmail runs the mail for your domains in one Rust process. It receives and
 sends mail over SMTP, serves IMAP to mail apps, syncs phones over ActiveSync,
@@ -21,28 +31,22 @@ and runs as an unprivileged user on a read-only root file system.
 
 <sub>The webmail with synthetic demo data from the device lab.</sub>
 
-## What you get
+## Technology stack
 
-- **Mail in and out**: MX on 25, submission on 587 and 465, SPF, DKIM,
-  DMARC with reports, MTA-STS, and a durable queue with retries and bounces.
-- **Spam and virus filtering**: rspamd and ClamAV, greylisting, DNSBLs, mail
-  flow rules, and a quarantine that users and admins can release from.
-- **Every client**: IMAP with IDLE, CONDSTORE and QRESYNC, ManageSieve,
-  ActiveSync for phones, CalDAV and CardDAV, autodiscover and autoconfig, and
-  JMAP if you switch it on.
-- **Webmail**: conversations, rich-text compose, send later, calendar,
-  contacts and tasks, passkey sign-in, English and German.
-- **Admin center**: domains, mailboxes, aliases, shared mailboxes, quotas,
-  DKIM keys, a DNS check, the queue, quarantine, message trace and an audit
-  log, with roles, TOTP and passkeys for admins.
-- **Built to run unattended**: TLS reload without restarts, ACME, incremental
-  verified file backups (restore a mailbox or a message from the admin
-  center), database backups, health checks, and staged updates that roll back on
-  failure.
+| Area | Choice |
+| --- | --- |
+| Language | Rust, edition 2024, toolchain 1.100.0, MSRV 1.94, `unsafe` forbidden |
+| Async and HTTP | tokio 1.53, axum 0.8, axum-server 0.9 |
+| Database | PostgreSQL 18 through sqlx 0.9 |
+| TLS and certificates | rustls 0.23 (ring), instant-acme 0.8 for ACME HTTP-01 and DNS-01 |
+| Mail storage | Maildir on disk; a per-account SQLite FTS5 index for webmail search |
+| Spam and virus | rspamd 4.2 with Redis 8, ClamAV 1.4 |
+| Web UIs | plain JavaScript and CSS, embedded in the binary, no CDN |
+| Container | multi-stage `Dockerfile`, `debian:bookworm-slim` runtime, UID 10001, images pinned by digest |
 
-The full list, protocol by protocol, is in [doc/features.md](doc/features.md).
+The full table is in [doc/development.md](doc/development.md#technology-stack).
 
-## How it works
+## Project architecture
 
 <p align="center">
   <img src="assets/readme/architecture.svg" width="100%" alt="Clients connect to one rmail process. Incoming mail passes SMTP, SPF, DKIM and DMARC, rspamd and ClamAV and the durable queue, then Sieve and Maildir or outbound SMTP. The same process serves IMAP, ManageSieve, JMAP, CalDAV, CardDAV, ActiveSync, webmail, the admin API and autoconfig, backed by PostgreSQL, Maildir under /data, rspamd with Redis, and ClamAV.">
@@ -51,14 +55,17 @@ The full list, protocol by protocol, is in [doc/features.md](doc/features.md).
 - Each listener is switched on by an environment variable (`SMTP_BIND`,
   `IMAPS_BIND`, `HTTP_BIND`, ...); a reverse proxy sits in front of the web
   listener.
-- PostgreSQL holds accounts, aliases, the queue, quarantine, settings and the
-  audit log, with separate roles for migrations, serving and backups.
+- Incoming mail passes SPF, DKIM and DMARC, mail flow rules, greylisting,
+  rspamd and ClamAV, then a durable queue on disk. A worker delivers it to the
+  Maildir (through Sieve) or to other servers, with retries and bounces.
+- PostgreSQL holds accounts, aliases, quarantine, settings and the audit log,
+  with separate roles for migrations, serving and backups.
 - Mail stays in Maildir under `/data/domains/<domain>/<user>/Maildir`, so it
   is readable without rmail.
 
-Architecture details are in [doc/development.md](doc/development.md#project-architecture).
+Details are in [doc/development.md](doc/development.md#project-architecture).
 
-## Quick start
+## Getting started
 
 You need Docker with Compose v2, a host name with MX and A records (for example
 `mail.example.com`) and a TLS certificate, or ACME (see the `ACME_*` settings).
@@ -104,23 +111,105 @@ mailboxes, and run the DNS check. Update later with
 `scripts/update.sh "$COMPOSE_FILE" rmail.compose.env`: it pulls or builds the
 new image, migrates, and rolls back if rmail does not come up healthy.
 
-## Documentation
+More in the [operations guide](doc/operations.md): production settings,
+reverse proxy, MTA-STS, backups and monitoring, updates, import from an
+existing server, CLI commands and a
+[troubleshooting runbook](doc/operations.md#troubleshooting).
 
-- [Operations guide](doc/operations.md): production settings, reverse proxy,
-  MTA-STS, backups and monitoring, migrations, updates, admin accounts,
-  passkeys, import from an existing server, CLI commands, and a
-  [troubleshooting runbook](doc/operations.md#troubleshooting) (expired
-  certificate, disk full, queue growing, blocklisting, restore and more).
-- [Features](doc/features.md): everything rmail does, protocol by protocol.
-- [Development](doc/development.md): architecture, technology stack, project
-  layout, tests and CI.
+## Project structure
+
+```text
+crates/rmail/          Server binary and library: protocols, queue, admin, webmail, DAV, ActiveSync
+  src/main.rs          CLI entry point and listener wiring
+  migrations/          PostgreSQL schema migrations (sqlx)
+  tests/               Integration tests and PostgreSQL contract tests
+crates/rmail-config/   Environment configuration parsing and validation
+crates/rmail-tls/      Certificate loading, TLS policy, live reload
+crates/rmail-import/   One-shot import from an existing server
+web/                   Embedded browser UIs: mail/ (webmail), adm/ (admin), quarantine/
+lab/                   PostgreSQL role init, rspamd config, device and browser test lab
+scripts/               Update, test and benchmark scripts; Playwright tests in scripts/ui/
+doc/                   Operations guide, feature reference, development guide
+compose.yaml           Production stack, built from this checkout
+compose.ghcr.yaml      Overlay: the same stack with the published images
+```
+
+## Key features
+
+- **Mail in and out**: MX on 25, submission on 587 and 465, SPF, DKIM,
+  DMARC with reports, MTA-STS, and a durable queue with retries and bounces.
+- **Spam and virus filtering**: rspamd and ClamAV, greylisting, DNSBLs, mail
+  flow rules, and a quarantine that users and admins can release from.
+- **Every client**: IMAP with IDLE, CONDSTORE and QRESYNC, ManageSieve,
+  ActiveSync for phones, CalDAV and CardDAV, autodiscover and autoconfig, and
+  JMAP if you switch it on.
+- **Webmail**: conversations, rich-text compose, send later, calendar,
+  contacts and tasks, passkey sign-in, English and German.
+- **Admin center**: domains, mailboxes, aliases, shared mailboxes, quotas,
+  DKIM keys, a DNS check, the queue, quarantine, message trace and an audit
+  log, with roles, TOTP and passkeys for admins.
+- **Built to run unattended**: TLS reload without restarts, ACME, incremental
+  verified file backups (restore a mailbox or a message from the admin
+  center), database backups, health checks, alerting, and staged updates that
+  roll back on failure.
+
+The full list, protocol by protocol, is in [doc/features.md](doc/features.md).
+
+## Development workflow
+
+Work on a branch and open a pull request; nothing is committed to `main`
+directly. Before pushing:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+CI runs the same on x64 and arm64, plus `cargo deny` (advisories and
+licences), line coverage with a floor, PostgreSQL contract tests, browser
+smoke tests, CodeQL and a vulnerability scan of the image. After CI passes on
+`main`, the images `ghcr.io/arumes31/rmail` and `ghcr.io/arumes31/rmail-import`
+are published for amd64 and arm64, tagged `latest` and with the short commit
+SHA. See [doc/development.md](doc/development.md#development-workflow).
+
+## Coding standards
+
+- `rustfmt` and `clippy -D warnings` on all targets; `unsafe_code = "forbid"`.
+- Every network input is bounded: line lengths, message sizes, header and MIME
+  budgets, connection counts and timeouts.
+- Secrets are never logged or echoed; password buffers are zeroized.
+- Logins are checked in constant time and failed attempts are throttled with
+  one budget across SMTP AUTH, IMAP, ManageSieve, DAV and webmail.
+- Database roles get only the privileges they need; migrations run under their
+  own role.
+- Dependencies are locked in `Cargo.lock`; container images are pinned by
+  digest. JavaScript, CSS and fonts are served by rmail itself.
+
+The full list is in [doc/development.md](doc/development.md#coding-standards).
+
+## Testing
+
+| Kind | Where | Run |
+| --- | --- | --- |
+| Unit tests | next to the code in `crates/*/src` | `cargo test --workspace --locked` |
+| Integration tests | `crates/*/tests` | same command |
+| PostgreSQL contract tests | `crates/rmail/tests/*_pg.rs` (`#[ignore]`) | `sh scripts/test-pg-contracts.sh` against a disposable database |
+| Browser smoke tests | `scripts/ui/` (Playwright, Chromium) | `sh scripts/test-ui.sh` |
+| Update and rollback | a throwaway compose stack | `sh scripts/test-update.sh` |
+| Device lab | `lab/compose.device.yaml` | `sh scripts/device-lab.sh up` |
+
+Never point the test variables at a database or scanner that holds real data.
+See [doc/development.md](doc/development.md#testing).
 
 ## Contributing
 
-Create a branch from `main`, keep changes focused, add tests for new
-behaviour, run `cargo fmt`, `cargo clippy` and the tests (see
-[doc/development.md](doc/development.md#development-workflow)), and open a pull
-request. CI must pass.
+1. Create a branch from `main`.
+2. Keep the change focused and add a test for new behaviour; the tests next to
+   the code you touch show the style.
+3. Run fmt, clippy and the tests (see above), and update `doc/` when a command,
+   setting, listener or migration changes.
+4. Open a pull request and wait for CI to pass.
 
 ## License
 

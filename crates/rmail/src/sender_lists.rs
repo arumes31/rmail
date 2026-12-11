@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, Row};
 
+use crate::admin_audit::{Client, client_ip};
 use crate::admin_auth::AdminAuthorizer;
 
 const CACHE_TTL: Duration = Duration::from_secs(30);
@@ -346,6 +347,7 @@ async fn list(
 
 async fn add(
     State(state): State<Arc<ListsAdminState>>,
+    client: Client,
     headers: HeaderMap,
     Json(entry): Json<NewEntry>,
 ) -> Response {
@@ -382,6 +384,15 @@ async fn add(
     match result {
         Ok(_) => {
             state.lists.invalidate();
+            crate::admin_audit::record(
+                &state.lists.pool,
+                &headers,
+                client_ip(client),
+                "lists.add",
+                &pattern,
+                json!({ "owner": owner, "kind": kind }),
+            )
+            .await;
             (
                 StatusCode::CREATED,
                 Json(json!({ "owner": owner, "kind": kind, "pattern": pattern })),
@@ -394,20 +405,32 @@ async fn add(
 
 async fn remove(
     State(state): State<Arc<ListsAdminState>>,
+    client: Client,
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
     authorize!(state, headers);
-    match sqlx::query("DELETE FROM rmail.sender_lists WHERE id = $1")
-        .bind(id)
-        .execute(&state.lists.pool)
-        .await
+    match sqlx::query_as::<_, (String, String, String)>(
+        "DELETE FROM rmail.sender_lists WHERE id = $1 RETURNING owner, kind, pattern",
+    )
+    .bind(id)
+    .fetch_optional(&state.lists.pool)
+    .await
     {
-        Ok(done) if done.rows_affected() == 1 => {
+        Ok(Some((owner, kind, pattern))) => {
             state.lists.invalidate();
+            crate::admin_audit::record(
+                &state.lists.pool,
+                &headers,
+                client_ip(client),
+                "lists.remove",
+                &pattern,
+                json!({ "owner": owner, "kind": kind }),
+            )
+            .await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(_) => reply(StatusCode::NOT_FOUND, "no such entry"),
+        Ok(None) => reply(StatusCode::NOT_FOUND, "no such entry"),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "lists unavailable"),
     }
 }

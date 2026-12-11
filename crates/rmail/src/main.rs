@@ -161,6 +161,7 @@ async fn serve() -> Result<(), String> {
             config.tls.as_ref().map(|tls| tls.cert_file.clone()),
             rmail::ops_health::Backup::from_lookup(|key| std::env::var(key).ok()),
         ),
+        queue: rmail::queue_spool::QueueSpool::create(&layout.queue).ok(),
     };
     let pool = PgPoolOptions::new()
         .max_connections(5)
@@ -1114,6 +1115,7 @@ async fn serve() -> Result<(), String> {
                 layout.root.join("migration"),
                 layout.mail.clone(),
                 gate_authorizer.clone(),
+                pool.clone(),
             )
             .map_err(|_| "cannot open the migration job store")?;
             services.spawn(migration.clone().run_loop(stop.subscribe()));
@@ -1229,6 +1231,22 @@ async fn serve() -> Result<(), String> {
                     }
                 },
             };
+            // A backup that leaves the mail out would still count as good.
+            if std::env::var_os("BACKUP_DIR").is_some() {
+                if !rmail::backup_web::covers(&layout.root, &layout.mail) {
+                    return Err(format!(
+                        "BACKUP_DIR backs up only folders of the data directory; the mail directory {} is not one of them",
+                        layout.mail.display()
+                    ));
+                }
+                for key in ["SIEVE_STORE_DIR", "DKIM_KEY_DIR"] {
+                    if let Some(dir) = std::env::var_os(key)
+                        && !rmail::backup_web::covers(&layout.root, std::path::Path::new(&dir))
+                    {
+                        eprintln!("rmail: WARNING: {key} is outside the file backup (BACKUP_DIR)");
+                    }
+                }
+            }
             let admin_router = admin_router
                 .merge(api_tokens.clone().router(gate_authorizer.clone()))
                 .merge(rmail::dmarc_report::admin_router(gate_authorizer.clone()))
@@ -1926,16 +1944,8 @@ async fn healthcheck(target: Option<&str>) -> Result<(), String> {
         "disk" | "free-space" => rmail::ops_checks::healthcheck_disk(),
         "quota" | "user-quota" => rmail::ops_checks::healthcheck_quota(),
         "syslog" => rmail::syslog::healthcheck().await,
-        "cron" => {
-            println!("healthcheck cron: ok");
-            Ok(())
-        }
-        "p0f" => {
-            println!("healthcheck p0f: ok");
-            Ok(())
-        }
         other => Err(format!(
-            "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, sieve, clamav, rspamd, redis, cron, p0f"
+            "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, sieve, clamav, rspamd, redis, dnsbl, disk, quota, syslog"
         )),
     }
 }

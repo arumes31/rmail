@@ -182,105 +182,109 @@ export async function openSettings(startRule) {
   body.appendChild(writing);
 
   // Personal: display name, signature, password
-  const prefs = await api("/mail/prefs").catch(() => ({ display_name: "", signature: "" }));
+  const prefs = await api("/mail/prefs").catch(() => null);
   const personal = node("section", "web-settings__section");
   personal.appendChild(node("h3", "", t("Your account")));
-  const displayName = node("input", "mt-input");
-  displayName.value = prefs.display_name || "";
-  personal.appendChild(labelled(t("Display name") + " ", displayName));
-  const signature = node("textarea", "mt-textarea");
-  signature.rows = 4;
-  signature.value = prefs.signature || "";
-  signature.setAttribute("aria-label", t("Signature"));
-  personal.appendChild(node("span", "web-setting__label", t("Signature")));
-  personal.appendChild(signature);
-  const pgpKey = node("textarea", "mt-textarea");
-  pgpKey.rows = 4;
-  pgpKey.value = prefs.pgp_public_key || "";
-  pgpKey.placeholder = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
-  pgpKey.setAttribute("aria-label", t("PGP public key"));
-  personal.appendChild(node("span", "web-setting__label", t("PGP public key (optional)")));
-  personal.appendChild(pgpKey);
-  personal.appendChild(node("p", "web-setting__hint", t("Sent with your mail (Autocrypt), so recipients' mail apps can encrypt replies to you. Only the public key; keep the private key in your mail app.")));
-  // Canned responses are part of the same preferences record.
-  const cannedList = node("div", "web-rules");
-  const addCanned = (entry) => {
-    const row = node("div", "web-setting web-canned");
-    const name = node("input", "mt-input");
-    name.placeholder = t("Name");
-    name.maxLength = 80;
-    name.value = entry.name || "";
-    name.setAttribute("aria-label", t("Canned response name"));
-    const text = node("textarea", "mt-textarea");
-    text.rows = 3;
-    text.maxLength = 8000;
-    text.value = entry.text || "";
-    text.setAttribute("aria-label", t("Canned response text"));
-    const remove = node("button", "mt-icon-btn");
-    remove.type = "button";
-    remove.title = t("Remove canned response");
-    remove.setAttribute("aria-label", t("Remove canned response"));
-    remove.appendChild(icon("Delete"));
-    remove.addEventListener("click", () => row.remove());
-    row.append(name, text, remove);
-    row.read = () => ({ name: name.value.trim(), text: text.value });
-    cannedList.appendChild(row);
-  };
-  for (const entry of prefs.canned || []) addCanned(entry);
-  const savePrefs = node("button", "mt-btn mt-btn--primary", t("Save account settings"));
-  savePrefs.type = "button";
-  // The name and signature also save when the field is left, so closing Settings never loses them.
-  const saveAccount = async () => {
-    const canned = Array.from(cannedList.children).map((row) => row.read()).filter((c) => c.name || c.text);
-    try {
-      await api("/mail/prefs", {
-        method: "PUT",
-        body: { display_name: displayName.value.trim(), signature: signature.value, pgp_public_key: pgpKey.value.trim(), canned },
-      });
-      state.signature = signature.value;
-      state.canned = canned;
-      el("web-me-name").textContent = displayName.value.trim() || prefs.mailbox_name || state.address || t("Signed in");
-      toast(t("Saved."));
-    } catch (error) {
-      toast(error.message, "error");
-    }
-  };
-  savePrefs.addEventListener("click", saveAccount);
-  displayName.addEventListener("change", saveAccount);
-  signature.addEventListener("change", saveAccount);
-  personal.appendChild(node("span", "web-setting__label", t("Canned responses")));
-  personal.appendChild(cannedList);
-  const newCanned = node("button", "mt-btn", t("Add canned response"));
-  newCanned.type = "button";
-  newCanned.addEventListener("click", () => addCanned({}));
-  personal.appendChild(newCanned);
-  personal.appendChild(node("p", "web-setting__hint", t("Insert them while writing from the list next to Send.")));
-  personal.appendChild(savePrefs);
-  // Senders whose messages load remote images ("Always trust" in a message).
-  personal.appendChild(node("span", "web-setting__label", t("Trusted senders")));
-  const trusted = node("div", "web-trusted");
-  const renderTrusted = (list) => {
-    trusted.textContent = "";
-    if (!list.length) trusted.appendChild(node("p", "web-setting__hint", t("None yet. Use “Always trust” above a message to add one.")));
-    for (const sender of list) {
-      const row = node("div", "web-trusted__row");
-      row.appendChild(node("span", "", sender));
-      const remove = node("button", "mt-btn mt-btn--link", t("Remove"));
+  // Never an editor on empty values: leaving a field would save them over the stored ones.
+  if (!prefs) personal.appendChild(node("p", "web-setting__hint", t("Your account settings could not be loaded. Reload the page to edit them.")));
+  else {
+    const displayName = node("input", "mt-input");
+    displayName.value = prefs.display_name || "";
+    personal.appendChild(labelled(t("Display name") + " ", displayName));
+    const signature = node("textarea", "mt-textarea");
+    signature.rows = 4;
+    signature.value = prefs.signature || "";
+    signature.setAttribute("aria-label", t("Signature"));
+    personal.appendChild(node("span", "web-setting__label", t("Signature")));
+    personal.appendChild(signature);
+    const pgpKey = node("textarea", "mt-textarea");
+    pgpKey.rows = 4;
+    pgpKey.value = prefs.pgp_public_key || "";
+    pgpKey.placeholder = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+    pgpKey.setAttribute("aria-label", t("PGP public key"));
+    personal.appendChild(node("span", "web-setting__label", t("PGP public key (optional)")));
+    personal.appendChild(pgpKey);
+    personal.appendChild(node("p", "web-setting__hint", t("Sent with your mail (Autocrypt), so recipients' mail apps can encrypt replies to you. Only the public key; keep the private key in your mail app.")));
+    // Canned responses are part of the same preferences record.
+    const cannedList = node("div", "web-rules");
+    const addCanned = (entry) => {
+      const row = node("div", "web-setting web-canned");
+      const name = node("input", "mt-input");
+      name.placeholder = t("Name");
+      name.maxLength = 80;
+      name.value = entry.name || "";
+      name.setAttribute("aria-label", t("Canned response name"));
+      const text = node("textarea", "mt-textarea");
+      text.rows = 3;
+      text.maxLength = 8000;
+      text.value = entry.text || "";
+      text.setAttribute("aria-label", t("Canned response text"));
+      const remove = node("button", "mt-icon-btn");
       remove.type = "button";
-      remove.addEventListener("click", async () => {
-        try {
-          await api("/mail/trusted", { method: "POST", body: { sender, trusted: false } });
-          renderTrusted(list.filter((s) => s !== sender));
-        } catch (error) {
-          toast(error.message, "error");
-        }
-      });
-      row.appendChild(remove);
-      trusted.appendChild(row);
-    }
-  };
-  renderTrusted(prefs.trusted_senders || []);
-  personal.appendChild(trusted);
+      remove.title = t("Remove canned response");
+      remove.setAttribute("aria-label", t("Remove canned response"));
+      remove.appendChild(icon("Delete"));
+      remove.addEventListener("click", () => row.remove());
+      row.append(name, text, remove);
+      row.read = () => ({ name: name.value.trim(), text: text.value });
+      cannedList.appendChild(row);
+    };
+    for (const entry of prefs.canned || []) addCanned(entry);
+    const savePrefs = node("button", "mt-btn mt-btn--primary", t("Save account settings"));
+    savePrefs.type = "button";
+    // The name and signature also save when the field is left, so closing Settings never loses them.
+    const saveAccount = async () => {
+      const canned = Array.from(cannedList.children).map((row) => row.read()).filter((c) => c.name || c.text);
+      try {
+        await api("/mail/prefs", {
+          method: "PUT",
+          body: { display_name: displayName.value.trim(), signature: signature.value, pgp_public_key: pgpKey.value.trim(), canned },
+        });
+        state.signature = signature.value;
+        state.canned = canned;
+        el("web-me-name").textContent = displayName.value.trim() || prefs.mailbox_name || state.address || t("Signed in");
+        toast(t("Saved."));
+      } catch (error) {
+        toast(error.message, "error");
+      }
+    };
+    savePrefs.addEventListener("click", saveAccount);
+    displayName.addEventListener("change", saveAccount);
+    signature.addEventListener("change", saveAccount);
+    personal.appendChild(node("span", "web-setting__label", t("Canned responses")));
+    personal.appendChild(cannedList);
+    const newCanned = node("button", "mt-btn", t("Add canned response"));
+    newCanned.type = "button";
+    newCanned.addEventListener("click", () => addCanned({}));
+    personal.appendChild(newCanned);
+    personal.appendChild(node("p", "web-setting__hint", t("Insert them while writing from the list next to Send.")));
+    personal.appendChild(savePrefs);
+    // Senders whose messages load remote images ("Always trust" in a message).
+    personal.appendChild(node("span", "web-setting__label", t("Trusted senders")));
+    const trusted = node("div", "web-trusted");
+    const renderTrusted = (list) => {
+      trusted.textContent = "";
+      if (!list.length) trusted.appendChild(node("p", "web-setting__hint", t("None yet. Use “Always trust” above a message to add one.")));
+      for (const sender of list) {
+        const row = node("div", "web-trusted__row");
+        row.appendChild(node("span", "", sender));
+        const remove = node("button", "mt-btn mt-btn--link", t("Remove"));
+        remove.type = "button";
+        remove.addEventListener("click", async () => {
+          try {
+            await api("/mail/trusted", { method: "POST", body: { sender, trusted: false } });
+            renderTrusted(list.filter((s) => s !== sender));
+          } catch (error) {
+            toast(error.message, "error");
+          }
+        });
+        row.appendChild(remove);
+        trusted.appendChild(row);
+      }
+    };
+    renderTrusted(prefs.trusted_senders || []);
+    personal.appendChild(trusted);
+  }
   const currentPassword = node("input", "mt-input");
   currentPassword.type = "password";
   currentPassword.autocomplete = "current-password";
@@ -301,7 +305,7 @@ export async function openSettings(startRule) {
     }
   });
   personal.appendChild(changePassword);
-  if (prefs.version) personal.appendChild(node("p", "web-setting__hint", t("About: Rmail {version}", { version: prefs.version })));
+  if (prefs && prefs.version) personal.appendChild(node("p", "web-setting__hint", t("About: Rmail {version}", { version: prefs.version })));
   body.appendChild(personal);
   body.appendChild(await passkeySection());
   body.appendChild(sessionSection());

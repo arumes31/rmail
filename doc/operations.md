@@ -350,9 +350,11 @@ update runs.
 The dump goes to `$RMAIL_BACKUPS/db/pre-update-<time>.dump` (read from the env
 file, relative to the compose file). With `BACKUP_AGE_RECIPIENT` set it is
 encrypted with `age` on the host after a successful update (the script refuses
-to start without `age`); after a rollback the plaintext dump stays for manual
-use. Pre-update dumps are not pruned: delete them once the new version runs
-well.
+to start without `age`); when that fails the update ends with an error and
+names the plaintext dump. A rollback first saves what the new version wrote
+as `failed-update-<time>.dump` next to it, restores the pre-update dump in one
+transaction and then encrypts both. A good update deletes pre-update and
+failed-update dumps older than `UPDATE_DUMP_KEEP_DAYS` (default 30).
 
 Upgrade note (calendar answers, 2026-11): a mail answer (iTIP REPLY) now updates
 the organiser's event only when our own `Authentication-Results` say
@@ -704,7 +706,8 @@ docker system df
   purged after 30 days; delete older ones by hand if needed), the queue
   spool (see "Queue growing").
 - Backup disk: `backups/files` keeps `BACKUP_KEEP` full copies; lower it or
-  move old ones off the host. `backups/db/pre-update-*.dump` are never pruned.
+  move old ones off the host. `backups/db/pre-update-*.dump` are deleted
+  after 30 days by the next update.
 - Docker: old images (`docker image prune` removes dangling ones only; keep
   `rmail:previous`).
 

@@ -16,6 +16,8 @@
     "Browsers signed in to this webmail. Mail apps with a saved password are not listed.": "Browser, die in diesem Webmail angemeldet sind. Mail-Apps mit gespeichertem Passwort werden nicht aufgeführt.",
     "Sign out everywhere else": "Überall sonst abmelden",
     "Signed out everywhere else.": "Überall sonst abgemeldet.",
+    "Signed out here, but the server did not confirm it. The session may stay valid until it expires.": "Hier abgemeldet, aber der Server hat es nicht bestätigt. Die Sitzung kann bis zu ihrem Ablauf gültig bleiben.",
+    "Your account settings could not be loaded. Reload the page to edit them.": "Ihre Kontoeinstellungen konnten nicht geladen werden. Laden Sie die Seite neu, um sie zu bearbeiten.",
     "passkey": "Passkey",
     "password": "Passwort",
     "Unknown browser": "Unbekannter Browser",

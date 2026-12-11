@@ -1300,6 +1300,59 @@ async fn mailbox_admin_postgres_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
+    // An IMAP migration copies only into a mailbox that exists.
+    let migration = rmail::imap_migration::MigrationState::open_with(
+        data.path().join("migration"),
+        mail_root.clone(),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+        false,
+        Some(app.clone()),
+    )
+    .unwrap()
+    .router();
+    for (mailbox, expected) in [
+        ("nobody@native.test", StatusCode::NOT_FOUND),
+        ("ann@native.test", StatusCode::CREATED),
+    ] {
+        let body = format!(
+            r#"{{"mailbox":"{mailbox}","host":"imap.remote.example","security":"tls","username":"old","password":"secret"}}"#
+        );
+        let (status, _) = call(&migration, "POST", "/api/v1/admin/migration", Some(&body)).await;
+        assert_eq!(status, expected, "{mailbox}");
+        assert!(!mail_root.join("native.test/nobody").exists());
+    }
+    // A job of a mailbox deleted since (queued again by a restart) fails
+    // without creating its Maildir.
+    let ghost_dir = data.path().join("ghost-migration");
+    std::fs::create_dir_all(&ghost_dir).unwrap();
+    std::fs::write(
+        ghost_dir.join("jobs.json"),
+        r#"[{"id":"ghost","mailbox":"ghost@native.test","host":"imap.remote.example","port":993,
+            "security":"tls","username":"old","password":"secret","state":"queued","created_at":0}]"#,
+    )
+    .unwrap();
+    let ghost = rmail::imap_migration::MigrationState::open_with(
+        ghost_dir,
+        mail_root.clone(),
+        Arc::new(StaticToken::new(TOKEN).unwrap()),
+        false,
+        Some(app.clone()),
+    )
+    .unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let runner = tokio::spawn(ghost.clone().run_loop(stopped));
+    let ghost = ghost.router();
+    let mut job = serde_json::Value::Null;
+    for _ in 0..200 {
+        job = call(&ghost, "GET", "/api/v1/admin/migration", None).await.1["jobs"][0].clone();
+        if job["state"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    runner.abort();
+    assert_eq!(job["error"], "no such mailbox", "{job}");
+    assert!(!mail_root.join("native.test/ghost").exists());
     // The names of a domain's DKIM key files are not mailboxes (migration 61).
     for local in [
         "private",

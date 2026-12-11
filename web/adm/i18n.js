@@ -46,6 +46,7 @@
     "Sign in with a passkey": "Mit einem Passkey anmelden",
     "Your session has ended. Sign in again.": "Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an.",
     "You have signed out.": "Sie haben sich abgemeldet.",
+    "Signed out here, but the server did not confirm it. The session may stay valid until it expires.": "Hier abgemeldet, aber der Server hat es nicht bestätigt. Die Sitzung kann bis zu ihrem Ablauf gültig bleiben.",
     "Enter your admin user and password.": "Geben Sie Admin-Benutzer und Kennwort ein.",
     "Enter the 6-digit code from your authenticator app.": "Geben Sie den 6-stelligen Code aus Ihrer Authenticator-App ein.",
     "This code was already used. Wait for the next code.": "Dieser Code wurde bereits verwendet. Warten Sie auf den nächsten Code.",

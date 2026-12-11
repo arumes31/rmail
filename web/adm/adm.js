@@ -6309,12 +6309,14 @@
   const CODE_REUSED = "This code was already used. Wait for the next code.";
 
   async function signOut() {
+    let message = "You have signed out.";
     try {
       if (session.token) await api("/session", "DELETE");
-    } catch {
-      /* the session may already be gone; the local token is dropped anyway */
+    } catch (error) {
+      // 401: the session is already gone. Anything else left it valid on the server.
+      if (error.status !== 401) message = "Signed out here, but the server did not confirm it. The session may stay valid until it expires.";
     }
-    showLogin("You have signed out.");
+    showLogin(message);
   }
 
   // Applied in place: a reload would end the session (the token lives only here).

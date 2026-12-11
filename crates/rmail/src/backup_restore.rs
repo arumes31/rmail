@@ -291,8 +291,10 @@ pub fn restore(
         maildir.sync();
     }
     let address = label(mailbox);
-    if mailbox.starts_with("mail/") && address.contains('@') && bytes > 0 {
-        crate::maildir_sink::charge_store_quota(&data.join("mail"), &address, &root, bytes);
+    // The mail root is `mail` or `domains` (RMAIL_MAIL_DIR).
+    let top = mailbox.split('/').next().unwrap_or_default();
+    if matches!(top, "mail" | "domains") && address.contains('@') && bytes > 0 {
+        crate::maildir_sink::charge_store_quota(&data.join(top), &address, &root, bytes);
     }
     report
 }
