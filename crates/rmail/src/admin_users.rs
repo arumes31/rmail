@@ -38,6 +38,41 @@ pub const MAX_PASSWORD_BYTES: usize = 1024;
 const SALT_BYTES: usize = 12;
 const DB_TIMEOUT: Duration = Duration::from_secs(5);
 const HASH_FAILED: &str = "cannot hash the admin password";
+/// Secret box context of the two-factor seeds.
+const TOTP_CONTEXT: &str = "admin-totp";
+
+/// How many admin two-factor seeds are stored as plaintext (written before a
+/// secret key was configured); with `key` they are sealed in place
+/// (migration 63). See [`crate::secret_box::legacy_plaintext`].
+pub(crate) async fn legacy_totp(
+    pool: &PgPool,
+    key: Option<&crate::secret_box::SecretBox>,
+) -> Result<usize, &'static str> {
+    let database = |_| "the database is unavailable";
+    let rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT username, secret FROM rmail.admin_totp_unsealed()",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(database)?;
+    let found = rows.len();
+    for (username, secret) in rows {
+        let secret = Zeroizing::new(secret);
+        let Some(key) = key else { continue };
+        let sealed = key
+            .seal(TOTP_CONTEXT, &secret)
+            .map_err(|_| "a secret could not be sealed")?;
+        // Swaps only the value read: a seed enrolled since then is sealed already.
+        sqlx::query("SELECT rmail.admin_totp_reseal($1, $2, $3)")
+            .bind(&username)
+            .bind(secret.as_str())
+            .bind(sealed)
+            .execute(pool)
+            .await
+            .map_err(database)?;
+    }
+    Ok(found)
+}
 
 /// Lower-case and validate an admin username: 1-64 bytes of `[a-z0-9._-]`.
 /// '@' is never allowed, so a username can never be a mailbox address.
@@ -165,7 +200,7 @@ impl AdminUserLookup for PgAdminUsers {
             .map_err(|_| ())?
             .map_err(|_| ())?
             // Sealed with RMAIL_SECRET_KEY_FILE when configured; legacy plain seeds pass through.
-            .map(|stored| crate::secret_box::open("admin-totp", &stored))
+            .map(|stored| crate::secret_box::open(TOTP_CONTEXT, &stored))
             .transpose()
             .map_err(|_| ())
         })
@@ -179,7 +214,7 @@ impl AdminUserLookup for PgAdminUsers {
         let username = username.to_owned();
         Box::pin(async move {
             let secret = secret
-                .map(|plain| crate::secret_box::seal("admin-totp", &plain))
+                .map(|plain| crate::secret_box::seal(TOTP_CONTEXT, &plain))
                 .transpose()
                 .map_err(|_| ())?;
             tokio::time::timeout(

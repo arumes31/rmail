@@ -757,3 +757,120 @@ async fn install_mailbox(owner: &mut PgConnection) {
     .await
     .expect("mailbox activation");
 }
+
+/// Secrets stored before a secret key was configured are sealed in place
+/// (migration 63): admin two-factor seeds, relay passwords and the VAPID
+/// private key. Counting changes nothing, a second run finds none, and every
+/// value still opens.
+#[tokio::test]
+#[ignore = "requires fresh isolated PostgreSQL and service-role env"]
+async fn stored_plaintext_secrets_are_sealed_postgres_contract() {
+    use rmail::secret_box::{SecretBox, is_sealed, legacy_plaintext_with};
+    let migrator_url = std::env::var("RMAIL_TEST_MIGRATOR_URL").expect("migrator URL");
+    rmail::migration::run(&migrator_url)
+        .await
+        .expect("migrations");
+    let mut owner = connect("RMAIL_TEST_MIGRATOR_URL").await;
+    let app = pool("RMAIL_TEST_APP_URL").await;
+    let mut dovecot = connect("RMAIL_TEST_DOVECOT_URL").await;
+
+    let seed = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    sqlx::query(
+        "INSERT INTO rmail.admin_users(username,password_hash,totp_secret) \
+         VALUES('seeded',$1,$2),('without',$1,NULL)",
+    )
+    .bind(MAILBOX_HASH)
+    .bind(seed)
+    .execute(&mut owner)
+    .await
+    .unwrap();
+    let routes = serde_json::json!({ "routes": [
+        { "domain": "", "host": "relay.example.net", "port": 587, "username": "u",
+          "password": "relay-plain", "disabled": false },
+        { "domain": "a.example", "host": "mx.example.net", "port": 25, "username": "",
+          "password": null, "disabled": true },
+    ] });
+    sqlx::query("INSERT INTO rmail.server_settings(key, value) VALUES('smtp-routes', $1)")
+        .bind(&routes)
+        .execute(&app)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO rmail.jmap_vapid_key(private_key) VALUES('cGxhaW4gdmFwaWQga2V5')")
+        .execute(&app)
+        .await
+        .unwrap();
+
+    let key = SecretBox::from_key_bytes(&[7u8; 32]).unwrap();
+    assert_eq!(legacy_plaintext_with(&app, None).await, Ok(3));
+    assert_eq!(legacy_plaintext_with(&app, None).await, Ok(3));
+    assert_eq!(legacy_plaintext_with(&app, Some(&key)).await, Ok(3));
+    assert_eq!(legacy_plaintext_with(&app, Some(&key)).await, Ok(0));
+    assert_eq!(legacy_plaintext_with(&app, None).await, Ok(0));
+
+    let (totp, without): (String, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT totp_secret FROM rmail.admin_users WHERE username='seeded'), \
+                (SELECT totp_secret FROM rmail.admin_users WHERE username='without')",
+    )
+    .fetch_one(&mut owner)
+    .await
+    .unwrap();
+    assert!(is_sealed(&totp) && without.is_none());
+    assert_eq!(key.open("admin-totp", &totp).unwrap(), seed);
+    let (stored, revision): (serde_json::Value, i64) = sqlx::query_as(
+        "SELECT value, revision FROM rmail.server_settings WHERE key = 'smtp-routes'",
+    )
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    let password = stored["routes"][0]["password"].as_str().unwrap();
+    assert!(is_sealed(password));
+    assert_eq!(key.open("relay-password", password).unwrap(), "relay-plain");
+    // Nothing else of the routes changed.
+    let mut expected = routes.clone();
+    expected["routes"][0]["password"] = password.into();
+    assert_eq!((stored.clone(), revision), (expected, 2));
+    let vapid: String = sqlx::query_scalar("SELECT private_key FROM rmail.jmap_vapid_key")
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert!(is_sealed(&vapid));
+    assert_eq!(
+        key.open("jmap-vapid", &vapid).unwrap(),
+        "cGxhaW4gdmFwaWQga2V5"
+    );
+
+    // Only a plaintext value is swapped, and only for a sealed one.
+    let swapped: bool = sqlx::query_scalar("SELECT rmail.admin_totp_reseal('seeded', $1, $2)")
+        .bind(&totp)
+        .bind(key.seal("admin-totp", "AAAAAAAAAAAAAAAA").unwrap())
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert!(!swapped);
+    let swapped: bool = sqlx::query_scalar("SELECT rmail.jmap_vapid_reseal($1, 'plain')")
+        .bind(&vapid)
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert!(!swapped);
+    // Dovecot's role reaches none of it.
+    for sql in [
+        "SELECT * FROM rmail.admin_totp_unsealed()",
+        "SELECT rmail.admin_totp_reseal('seeded', 'a', 'v1:b')",
+        "SELECT rmail.jmap_vapid_reseal('a', 'v1:b')",
+        "SELECT rmail.mailbox_forget('a@example.test')",
+        "SELECT 1 FROM rmail.mailbox_pending_cleanup",
+    ] {
+        assert!(
+            sqlx::query(sql).execute(&mut dovecot).await.is_err(),
+            "{sql}"
+        );
+    }
+    // The app role cannot forget a mailbox's records on its own.
+    assert!(
+        sqlx::query("SELECT rmail.mailbox_forget('a@example.test')")
+            .execute(&app)
+            .await
+            .is_err()
+    );
+}
