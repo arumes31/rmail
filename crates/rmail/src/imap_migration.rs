@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::admin_audit::client_ip;
+use crate::admin_audit::{client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 use crate::imap::{AuthenticatedUser, Mailbox as _};
 use crate::maildir_mailbox::MaildirMailboxLimits;
@@ -854,10 +854,6 @@ struct CreateRequest {
 #[derive(Deserialize, Default)]
 struct RunRequest {
     password: Option<String>,
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 fn view(job: &Job) -> serde_json::Value {

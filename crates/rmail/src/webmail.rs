@@ -101,6 +101,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::admin_audit::reply;
 use crate::imap::{AuthenticatedUser, FlagUpdate, Mailbox, MailboxError, Message, StoreMode};
 use crate::maildir_mailbox::MaildirMailboxLimits;
 use crate::user_mailbox::UserMailbox;
@@ -568,10 +569,6 @@ fn large_body(
             },
         ))
         .layer(axum::extract::DefaultBodyLimit::max(LARGE_BODY_BYTES))
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 fn mailbox_error(error: MailboxError) -> Response {

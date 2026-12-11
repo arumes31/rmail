@@ -1017,14 +1017,7 @@ fn is_valid_hash_token(token: &str, minimum: usize, maximum: usize) -> bool {
 mod tests {
     use super::*;
 
-    fn hex(bytes: &[u8]) -> String {
-        let mut output = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            output.push(char::from_digit(u32::from(byte >> 4), 16).unwrap());
-            output.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap());
-        }
-        output
-    }
+    use crate::util::hex;
 
     #[test]
     fn sha1_known_vectors() {

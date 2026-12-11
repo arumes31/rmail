@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, Row};
 
+use crate::admin_audit::{client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 use crate::lmtp::Failure;
 
@@ -730,14 +731,6 @@ async fn test(
 }
 
 type Client = Option<axum::Extension<crate::http_guard::ClientAddr>>;
-
-fn client_ip(client: Client) -> Option<std::net::IpAddr> {
-    client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip)
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
-}
 
 macro_rules! authorize {
     ($state:expr, $headers:expr) => {

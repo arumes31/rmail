@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 
+use crate::admin_audit::reply;
 use crate::admin_auth::AdminAuthorizer;
 use crate::smtp_routes::{SmtpAuth, SmtpRoute, SmtpRoutes};
 
@@ -131,10 +132,6 @@ impl RelayAdmin {
             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
             .with_state(self)
     }
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 async fn show(State(state): State<Arc<RelayAdmin>>, headers: HeaderMap) -> Response {

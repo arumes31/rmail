@@ -318,7 +318,7 @@ fn base64_query(raw: &str) -> Option<EasQuery> {
         "ResolveRecipients",
         "ValidateCert",
     ];
-    let decoded = percent_decode(raw);
+    let decoded = crate::dav_server::percent_decode(raw);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(decoded.trim())
         .ok()?;
@@ -354,25 +354,6 @@ fn base64_query(raw: &str) -> Option<EasQuery> {
         }
     }
     (!query.cmd.is_empty()).then_some(query)
-}
-
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(hex) = raw.get(i + 1..i + 3)
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            out.push(byte);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn unauthorized() -> Response {

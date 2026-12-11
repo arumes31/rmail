@@ -20,7 +20,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::admin_audit::{Client, client_ip};
+use crate::admin_audit::{Client, client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 use crate::dav_server::{Kind, Share};
 
@@ -52,10 +52,6 @@ struct ShareRequest {
     address: String,
     #[serde(default)]
     write: bool,
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 fn kind_name(kind: Kind) -> &'static str {

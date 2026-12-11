@@ -237,7 +237,7 @@ impl AuditAdminState {
     }
 }
 
-fn reply(status: StatusCode, message: &str) -> Response {
+pub(crate) fn reply(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 

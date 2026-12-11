@@ -46,6 +46,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::admin_audit::reply;
 use crate::alias_forward::AliasForwarder;
 use crate::quarantine_store::{QuarantineError, QuarantineStore};
 use crate::smtp_auth::{SmtpAuthGrant, SmtpAuthenticator};
@@ -113,12 +114,6 @@ impl SessionMeta {
     }
 }
 
-fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
 impl UserSession {
     /// Live, and its last check is older than [`REVALIDATE_INTERVAL`].
     fn is_due(&self, now: Instant) -> bool {
@@ -154,7 +149,7 @@ impl Sessions {
     ) -> Option<(String, Vec<Ended>)> {
         let token = crate::util::random_hex(32)?;
         let id = crate::util::random_hex(8)?;
-        let created = unix_secs();
+        let created = crate::util::unix_now();
         let mut map = self.map.lock().ok()?;
         let now = Instant::now();
         map.retain(|_, session| session.expiry > now);
@@ -196,7 +191,7 @@ impl Sessions {
         if session.expiry <= Instant::now() {
             return None;
         }
-        session.last_seen = unix_secs();
+        session.last_seen = crate::util::unix_now();
         Some((session.address.clone(), session.grant.clone()))
     }
 
@@ -784,10 +779,6 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .ok()?
         .strip_prefix("Bearer ")
         .filter(|t| t.len() == 64)
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 #[derive(Deserialize)]

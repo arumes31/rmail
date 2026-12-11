@@ -482,7 +482,7 @@ fn monitoring_denied(settings: &MonitoringConfig, headers: &HeaderMap) -> Option
         .unwrap_or("");
     let (scheme, token) = value.split_once(' ').unwrap_or(("", ""));
     if !scheme.eq_ignore_ascii_case("Bearer")
-        || !constant_time_eq(token.as_bytes(), settings.token.as_bytes())
+        || !crate::admin_auth::constant_time_eq(token.as_bytes(), settings.token.as_bytes())
     {
         let mut response = text_response(StatusCode::UNAUTHORIZED, "Unauthorized");
         response.headers_mut().insert(
@@ -492,17 +492,6 @@ fn monitoring_denied(settings: &MonitoringConfig, headers: &HeaderMap) -> Option
         return Some(response);
     }
     None
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (left, right) in left.iter().zip(right) {
-        difference |= left ^ right;
-    }
-    difference == 0
 }
 
 async fn runtime_schema_version(pool: &PgPool) -> Result<i64, ()> {

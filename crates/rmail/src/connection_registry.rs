@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::connection_diagnostics::{
     ConnectionSource, ConnectionState, DiagnosticsError, MAX_CONNECTIONS, MAX_USER_BYTES,
@@ -88,7 +87,7 @@ impl ConnectionRegistry {
                 tls,
                 authenticated: None,
                 state: ConnectionState::Ready,
-                last_activity: unix_seconds(),
+                last_activity: crate::util::unix_now(),
             },
         );
         Some(TrackedConnection {
@@ -111,7 +110,7 @@ impl ConnectionRegistry {
 
 impl ConnectionSource for ConnectionRegistry {
     fn observe(&self, max: usize) -> Result<Vec<Observation>, DiagnosticsError> {
-        let now = unix_seconds();
+        let now = crate::util::unix_now();
         let entries = self.entries.lock().map_err(|_| DiagnosticsError::Source)?;
         if entries.len() > max {
             return Err(DiagnosticsError::TooMany);
@@ -167,7 +166,7 @@ impl TrackedConnection {
         };
         if let Some(entry) = entries.get_mut(&self.id) {
             apply(entry);
-            entry.last_activity = unix_seconds();
+            entry.last_activity = crate::util::unix_now();
         }
     }
 }
@@ -178,13 +177,6 @@ impl Drop for TrackedConnection {
             entries.remove(&self.id);
         }
     }
-}
-
-fn unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 #[cfg(test)]

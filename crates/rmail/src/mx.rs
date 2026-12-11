@@ -954,12 +954,6 @@ impl SrsRewriter {
         }
     }
 
-    fn now() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    }
-
     /// The original address behind one of our SRS addresses, if valid.
     pub(crate) fn reverse(&self, address: &str) -> Option<Result<String, ()>> {
         self.reverse_checked(address)
@@ -972,12 +966,16 @@ impl SrsRewriter {
         if !domain.eq_ignore_ascii_case(&self.domain) || !crate::srs::is_srs_address(address) {
             return None;
         }
-        Some(self.srs.reverse(address, Self::now()).map(|r| r.address))
+        Some(
+            self.srs
+                .reverse(address, crate::util::unix_now())
+                .map(|r| r.address),
+        )
     }
 
     pub(crate) fn forward(&self, sender: &str) -> Result<String, ()> {
         self.srs
-            .forward(sender, &self.domain, Self::now())
+            .forward(sender, &self.domain, crate::util::unix_now())
             .map(|f| f.address)
             .map_err(|_| ())
     }
@@ -2834,7 +2832,7 @@ mod tests {
         .forward(
             "x@sender.example",
             "mx.test",
-            SrsRewriter::now() - 40 * 86_400,
+            crate::util::unix_now() - 40 * 86_400,
         )
         .unwrap()
         .address;

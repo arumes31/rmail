@@ -525,10 +525,10 @@ pub async fn dkim_check(dns: &DnsHealthState, domain: &str) -> Item {
         "test@example.invalid",
         "dkim",
         &dns.hostname,
-        now(),
+        crate::util::unix_now(),
     );
     let signed = tokio::task::spawn_blocking(move || {
-        crate::dkim::DkimSigner::new(dir).sign(&message, now())
+        crate::dkim::DkimSigner::new(dir).sign(&message, crate::util::unix_now())
     })
     .await;
     let signed = match signed {
@@ -636,12 +636,18 @@ impl SetupTestState {
         let key: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let recipient = format!("rmail-probe-{key}@{domain}");
         let from = format!("postmaster@{domain}");
-        let message = probe_message(&from, &recipient, &key, &self.dns.hostname, now());
+        let message = probe_message(
+            &from,
+            &recipient,
+            &key,
+            &self.dns.hostname,
+            crate::util::unix_now(),
+        );
         // Signed like real outgoing mail, so DKIM and DMARC can pass.
         let message = match self.dns.dkim_dir.clone() {
             Some(dir) => tokio::task::spawn_blocking(move || {
                 crate::dkim::DkimSigner::new(dir)
-                    .sign(&message, now())
+                    .sign(&message, crate::util::unix_now())
                     .ok()
                     .flatten()
                     .unwrap_or(message)
@@ -733,7 +739,13 @@ impl SetupTestState {
             );
         }
         let message_key: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let message = test_message(&from, &to, &message_key, &self.dns.hostname, now());
+        let message = test_message(
+            &from,
+            &to,
+            &message_key,
+            &self.dns.hostname,
+            crate::util::unix_now(),
+        );
         let (sender, recipient) = (from.clone(), to.clone());
         let submitted = tokio::time::timeout(
             SUBMIT_TIMEOUT,
@@ -777,12 +789,6 @@ impl SetupTestState {
             Ok(Err(_)) => (item(id, "fail", "The submission failed.", SEND_HINT), None),
         }
     }
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 fn error(status: StatusCode, message: &str) -> Response {

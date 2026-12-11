@@ -26,6 +26,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+use crate::admin_audit::{client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 use crate::connection_checks::ConnectionChecks;
 
@@ -417,15 +418,7 @@ pub async fn load_karma(pool: &PgPool, checks: &ConnectionChecks) {
     }
 }
 
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
-}
-
 type Client = Option<axum::Extension<crate::http_guard::ClientAddr>>;
-
-fn client_ip(client: Client) -> Option<std::net::IpAddr> {
-    client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip)
-}
 
 async fn settings(State(state): State<Arc<SettingsAdminState>>, headers: HeaderMap) -> Response {
     if !state.authorizer.authorize(&headers) {

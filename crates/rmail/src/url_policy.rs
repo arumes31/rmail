@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 
+use crate::admin_audit::reply;
 use crate::admin_auth::AdminAuthorizer;
 
 const KEY: &str = "url-policy";
@@ -400,10 +401,6 @@ impl UrlPolicy {
 }
 
 type AdminState = (Arc<UrlPolicy>, Arc<dyn AdminAuthorizer + Send + Sync>);
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
-}
 
 async fn show(State((policy, authorizer)): State<AdminState>, headers: HeaderMap) -> Response {
     if !authorizer.authorize(&headers) {

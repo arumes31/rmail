@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::admin_audit::{Client, client_ip};
+use crate::admin_audit::{Client, client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 use crate::alias_forward::AliasForwarder;
 use crate::queue_spool::{QueuePolicy, QueueSpool};
@@ -468,10 +468,6 @@ pub struct AlertState {
     writes: tokio::sync::Mutex<()>,
     /// Bumped by every save: a pass started under older settings stops.
     generation: AtomicU64,
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 fn breach_if(rule: &str, on: bool, observed: Option<(bool, String)>) -> Option<(String, Check)> {

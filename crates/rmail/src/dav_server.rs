@@ -429,7 +429,7 @@ fn segment_ok(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "@._+-%".contains(c))
 }
 
-fn percent_decode(value: &str) -> String {
+pub(crate) fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
