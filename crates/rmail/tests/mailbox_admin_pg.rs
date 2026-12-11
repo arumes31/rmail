@@ -2082,6 +2082,21 @@ async fn mailbox_lifecycle_postgres_contract() {
         1
     );
     assert!(message.is_file(), "the old mail is still in place");
+    let unclaimed: bool = sqlx::query_scalar(
+        "SELECT bool_and(claimed_until IS NULL) FROM rmail.mailbox_pending_cleanup \
+         WHERE address = 'old@life.test'",
+    )
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    assert!(unclaimed, "the failed cleanup gave its lease back");
+    // What a session of the deleted mailbox still wrote afterwards.
+    sqlx::query("INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)")
+        .bind("user-prefs:old@life.test")
+        .bind(serde_json::json!({ "signature": "Late" }))
+        .execute(&app)
+        .await
+        .unwrap();
     // No mailbox, alias or imported row takes the address meanwhile.
     for body in [
         old,
@@ -2110,11 +2125,11 @@ async fn mailbox_lifecycle_postgres_contract() {
         .unwrap();
     let imported: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(imported["results"][0]["ok"], false, "{imported}");
-    assert_eq!(state.retry_cleanups().await, 1);
+    assert_eq!(state.retry_cleanups().await.unwrap(), 1);
     assert!(message.is_file());
 
     // The retry finishes the cleanup and frees the address, unless another
-    // instance holds it.
+    // instance holds it; a lease that ran out (a crashed instance) is taken over.
     std::fs::remove_file(&archive).unwrap();
     let claim = |until: &'static str| {
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2125,10 +2140,12 @@ async fn mailbox_lifecycle_postgres_contract() {
     claim("clock_timestamp() + interval '1 hour'")
         .await
         .unwrap();
-    assert_eq!(state.retry_cleanups().await, 1);
+    assert_eq!(state.retry_cleanups().await.unwrap(), 1);
     assert!(message.is_file());
-    claim("NULL").await.unwrap();
-    assert_eq!(state.retry_cleanups().await, 0);
+    claim("clock_timestamp() - interval '1 minute'")
+        .await
+        .unwrap();
+    assert_eq!(state.retry_cleanups().await.unwrap(), 0);
     assert!(!mail_root.join("life.test/old").exists());
     assert_eq!(
         std::fs::read_dir(archive.join("life.test"))
@@ -2350,4 +2367,15 @@ async fn mailbox_lifecycle_postgres_contract() {
         .await
         .unwrap();
     assert_eq!(kept.as_deref(), Some("Kept"));
+    // A cleanup still pending for that address finds the mailbox in any
+    // case and leaves its mail in place.
+    sqlx::query("INSERT INTO rmail.mailbox_pending_cleanup(address, home) VALUES($1, '')")
+        .bind("old@life.test")
+        .execute(&mut owner)
+        .await
+        .unwrap();
+    std::fs::create_dir_all(message.parent().unwrap()).unwrap();
+    std::fs::write(&message, b"Subject: live\r\n\r\nmail\r\n").unwrap();
+    assert_eq!(state.retry_cleanups().await.unwrap(), 0);
+    assert!(message.is_file());
 }

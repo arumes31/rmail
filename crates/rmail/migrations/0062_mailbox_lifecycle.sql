@@ -58,6 +58,20 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION rmail.mailbox_forget(text) FROM PUBLIC, rmail_app, rmail_dovecot;
 
+-- Whether a mailbox of the generation has the address, in any case, as its
+-- stored address or as its login (username@domain): an imported row may
+-- differ in the two, and its records are kept under either.
+CREATE FUNCTION rmail.mailbox_has_address(p_generation bigint, p_address text)
+RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,pg_temp AS $$
+    SELECT EXISTS (SELECT 1 FROM rmail.identity_users u
+        WHERE u.generation_id=p_generation
+            AND lower(p_address) IN (lower(u.address),
+                lower(concat_ws('@',u.username,u.domain_name))));
+$$;
+REVOKE ALL ON FUNCTION rmail.mailbox_has_address(bigint,text)
+    FROM PUBLIC, rmail_app, rmail_dovecot;
+
 -- Body copied from 0030; new: the forget and the reservation.
 CREATE OR REPLACE FUNCTION rmail.admin_mailbox_delete(p_address text)
 RETURNS text
@@ -80,10 +94,9 @@ BEGIN
     END IF;
     INSERT INTO rmail.mailbox_pending_cleanup(address,home)
         VALUES(lower(p_address),deleted_home) ON CONFLICT DO NOTHING;
-    -- The records are keyed by the lower-case address: they stay while a
-    -- mailbox stored in another case still has it.
-    IF NOT EXISTS (SELECT 1 FROM rmail.identity_users
-            WHERE generation_id=gen.id AND lower(address)=lower(p_address)) THEN
+    -- The records are keyed by the lower-case address: they stay while
+    -- another mailbox (stored in another case, or with it as login) has it.
+    IF NOT rmail.mailbox_has_address(gen.id,p_address) THEN
         PERFORM rmail.mailbox_forget(p_address);
         INSERT INTO rmail.mailbox_deleted(address) VALUES(lower(p_address))
             ON CONFLICT DO NOTHING;
@@ -156,7 +169,8 @@ BEGIN
             MESSAGE='the address is reserved until the data of its deleted mailbox is removed';
     END IF;
     DELETE FROM rmail.mailbox_deleted WHERE address=p_address;
-    IF FOUND THEN
+    -- Not while an imported mailbox signs in with this address.
+    IF FOUND AND NOT rmail.mailbox_has_address(gen.id,p_address) THEN
         PERFORM rmail.mailbox_forget(p_address);
     END IF;
     n:=rmail.admin_identity_row(gen.import_id,1000001);
@@ -184,23 +198,16 @@ BEGIN
         RETURN;
     END IF;
     DELETE FROM rmail.server_settings s WHERE s.key LIKE 'user-prefs:%'
-        AND NOT EXISTS (SELECT 1 FROM rmail.identity_users u
-            WHERE u.generation_id=gen AND lower(u.address)=substr(s.key,12));
+        AND NOT rmail.mailbox_has_address(gen,substr(s.key,12));
     DELETE FROM rmail.webmail_push_subscriptions s
-        WHERE NOT EXISTS (SELECT 1 FROM rmail.identity_users u
-            WHERE u.generation_id=gen AND lower(u.address)=lower(s.address));
+        WHERE NOT rmail.mailbox_has_address(gen,s.address);
     DELETE FROM rmail.jmap_push_subscriptions s
-        WHERE NOT EXISTS (SELECT 1 FROM rmail.identity_users u
-            WHERE u.generation_id=gen AND lower(u.address)=lower(s.address));
+        WHERE NOT rmail.mailbox_has_address(gen,s.address);
     DELETE FROM rmail.jmap_push_creates s
-        WHERE NOT EXISTS (SELECT 1 FROM rmail.identity_users u
-            WHERE u.generation_id=gen AND lower(u.address)=lower(s.address));
+        WHERE NOT rmail.mailbox_has_address(gen,s.address);
     DELETE FROM rmail.sender_lists s WHERE s.owner<>''
-        AND NOT EXISTS (SELECT 1 FROM rmail.identity_users u
-            WHERE u.generation_id=gen AND lower(u.address)=lower(s.owner));
+        AND NOT rmail.mailbox_has_address(gen,s.owner);
     DELETE FROM rmail.imap_annotations s
-        WHERE NOT EXISTS (SELECT 1 FROM rmail.identity_users u
-            WHERE u.generation_id=gen AND lower(u.address)=lower(s.owner))
-           OR (s.viewer<>'' AND NOT EXISTS (SELECT 1 FROM rmail.identity_users u
-            WHERE u.generation_id=gen AND lower(u.address)=lower(s.viewer)));
+        WHERE NOT rmail.mailbox_has_address(gen,s.owner)
+           OR (s.viewer<>'' AND NOT rmail.mailbox_has_address(gen,s.viewer));
 END $$;

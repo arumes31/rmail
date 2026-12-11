@@ -283,3 +283,138 @@ async fn webmail_push_subscriptions_postgres_contract() {
             .is_err()
     );
 }
+
+/// The one-time cleanup at the end of migration 62, on a database with
+/// mailboxes: only records whose address no mailbox has (as stored address
+/// or as login, in any case; disabled mailboxes and aliases count) are
+/// removed. The migration applies it to an empty database here, so its text
+/// is run once more after seeding (it reads nothing the later migration adds).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires fresh isolated PostgreSQL and service-role env"]
+async fn mailbox_lifecycle_orphan_cleanup_postgres_contract() {
+    let migrator = std::env::var("RMAIL_TEST_MIGRATOR_URL").expect("migrator URL");
+    rmail::migration::run(&migrator).await.expect("migrations");
+    let app = pool("RMAIL_TEST_APP_URL").await;
+    let mut owner = sqlx::PgConnection::connect(&migrator).await.expect("owner");
+    for domain in ["sweep.test", "other.test"] {
+        sqlx::query("SELECT rmail.admin_domain_upsert($1, false)")
+            .bind(domain)
+            .execute(&app)
+            .await
+            .unwrap();
+    }
+    // (address, disabled, redirect only)
+    for (address, disabled, alias) in [
+        ("live@sweep.test", false, false),
+        ("off@sweep.test", true, false),
+        ("alias@sweep.test", false, true),
+        ("mixed@sweep.test", false, false),
+        ("login@sweep.test", false, false),
+        ("nd@sweep.test", false, false),
+        ("live@other.test", false, false),
+    ] {
+        sqlx::query("SELECT rmail.admin_mailbox_upsert($1, NULL, $2, $3, $4, $5, NULL)")
+            .bind(address)
+            .bind((!alias).then_some("$6$synthetic"))
+            .bind(disabled)
+            .bind(alias.then_some("live@sweep.test"))
+            .bind(alias)
+            .execute(&app)
+            .await
+            .unwrap();
+    }
+    // What an import leaves: an address stored in mixed case, one that is
+    // not the login (login@ signs in, stored@ is the address), no domain.
+    sqlx::raw_sql(
+        "UPDATE rmail.identity_users SET address='Mixed@sweep.test' WHERE address='mixed@sweep.test';
+         UPDATE rmail.identity_users SET address='stored@sweep.test' WHERE address='login@sweep.test';
+         UPDATE rmail.identity_users SET domain_name=NULL WHERE address='nd@sweep.test'",
+    )
+    .execute(&mut owner)
+    .await
+    .unwrap();
+    let live = [
+        "alias@sweep.test",
+        "live@other.test",
+        "live@sweep.test",
+        "login@sweep.test",
+        "mixed@sweep.test",
+        "nd@sweep.test",
+        "off@sweep.test",
+        "stored@sweep.test",
+    ];
+    let mut seeded: Vec<&str> = live.to_vec();
+    seeded.extend(["gone@sweep.test", "live@gone.test", "mixed@other.test"]);
+    for sql in [
+        "INSERT INTO rmail.server_settings(key, value) \
+         SELECT 'user-prefs:'||k, '{}'::jsonb FROM unnest($1) k",
+        "INSERT INTO rmail.webmail_push_subscriptions(address, endpoint) \
+         SELECT k, 'https://push.example.net/send' FROM unnest($1) k",
+        "INSERT INTO rmail.jmap_push_subscriptions(id, address, device_client_id, url, \
+            verification_code, expires_at, credential) \
+         SELECT 'P'||left(md5(k), 24), k, 'device', 'https://push.example.net/jmap', md5(k), \
+            clock_timestamp() + interval '1 day', 'session' FROM unnest($1) k",
+        "INSERT INTO rmail.jmap_push_creates(address, window_start, creates) \
+         SELECT k, clock_timestamp(), 1 FROM unnest($1) k",
+        "INSERT INTO rmail.sender_lists(owner, kind, pattern) \
+         SELECT k, 'allow', 'friend@example.org' FROM unnest($1) k \
+         UNION ALL SELECT '', 'block', 'spam@example.org'",
+        // Each owner's shared note, and private ones of a live and of a gone viewer.
+        "INSERT INTO rmail.imap_annotations(owner, mailbox, uidvalidity, uid, entry, viewer, value) \
+         SELECT k, 'INBOX', 1, 1, '/comment', '', '\\x00'::bytea FROM unnest($1) k \
+         UNION ALL SELECT 'live@sweep.test', 'INBOX', 1, 1, '/comment', v, '\\x00'::bytea \
+            FROM unnest(ARRAY['off@sweep.test', 'gone@sweep.test']) v",
+    ] {
+        sqlx::query(sql)
+            .bind(&seeded)
+            .execute(&mut owner)
+            .await
+            .unwrap();
+    }
+
+    const MIGRATION: &str = include_str!("../migrations/0062_mailbox_lifecycle.sql");
+    let orphans: &'static str = &MIGRATION[MIGRATION.find("DO $$").expect("cleanup block")..];
+    sqlx::raw_sql(orphans).execute(&mut owner).await.unwrap();
+
+    for (what, sql) in [
+        (
+            "preferences",
+            "SELECT substr(key, 12) FROM rmail.server_settings WHERE key LIKE 'user-prefs:%' ORDER BY 1",
+        ),
+        (
+            "web push",
+            "SELECT address FROM rmail.webmail_push_subscriptions ORDER BY 1",
+        ),
+        (
+            "jmap push",
+            "SELECT address FROM rmail.jmap_push_subscriptions ORDER BY 1",
+        ),
+        (
+            "jmap creates",
+            "SELECT address FROM rmail.jmap_push_creates ORDER BY 1",
+        ),
+        (
+            "sender lists",
+            "SELECT owner FROM rmail.sender_lists WHERE owner <> '' ORDER BY 1",
+        ),
+        (
+            "annotations",
+            "SELECT owner FROM rmail.imap_annotations WHERE viewer = '' ORDER BY 1",
+        ),
+    ] {
+        let mut left: Vec<String> = sqlx::query_scalar(sql).fetch_all(&mut owner).await.unwrap();
+        left.sort();
+        assert_eq!(left, live, "{what}");
+    }
+    let (admin_wide, viewers): (i64, Vec<String>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM rmail.sender_lists WHERE owner = ''), \
+                ARRAY(SELECT viewer FROM rmail.imap_annotations WHERE viewer <> '' ORDER BY 1)",
+    )
+    .fetch_one(&mut owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        (admin_wide, viewers),
+        (1, vec!["off@sweep.test".to_owned()])
+    );
+}

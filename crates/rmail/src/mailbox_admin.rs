@@ -912,18 +912,23 @@ impl MailboxAdminState {
     async fn finish_cleanup(&self, address: &str) -> Result<(), ()> {
         // shortcut: file work longer than the lease lets a second instance
         // start over; use a session lock if a cleanup can take that long.
-        let homes: Vec<String> = sqlx::query_scalar(
+        // One time for every row of the claim (statement_timestamp): it names
+        // this claim below, so a claim that outlived its lease ends or gives
+        // back nothing that another instance (or a later delete) holds now.
+        let claimed: Vec<(String, String)> = sqlx::query_as(
             "UPDATE rmail.mailbox_pending_cleanup \
-             SET claimed_until = clock_timestamp() + make_interval(secs => $2) \
+             SET claimed_until = statement_timestamp() + make_interval(secs => $2) \
              WHERE address = $1 \
                AND (claimed_until IS NULL OR claimed_until <= clock_timestamp()) \
-             RETURNING home",
+             RETURNING home, claimed_until::text",
         )
         .bind(address)
         .bind(CLEANUP_LEASE.as_secs_f64())
         .fetch_all(&self.pool)
         .await
         .map_err(drop)?;
+        let lease = claimed.first().map(|(_, until)| until.clone());
+        let homes: Vec<String> = claimed.into_iter().map(|(home, _)| home).collect();
         if homes.is_empty() {
             // Nothing pending, or claimed by another instance.
             let claimed = sqlx::query_scalar::<_, bool>(
@@ -940,11 +945,16 @@ impl MailboxAdminState {
             // import may bring one: its mail is not the deleted mailbox's.
             // An activation between this check and the rename below is not
             // excluded (that would take the activation lock for the file work).
-            if find_mailbox(&self.pool, address)
+            // In any case: the Maildir path is the lower-case address.
+            let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
+            let exists = sqlx::query(MAILBOX_COLUMNS)
+                .bind(domain)
+                .fetch_all(&self.pool)
                 .await
                 .map_err(drop)?
-                .is_some()
-            {
+                .iter()
+                .any(|row| mailbox_row(row).address.eq_ignore_ascii_case(address));
+            if exists {
                 eprintln!(
                     "rmail: {address} exists again; the stored data of its deleted mailbox is left in place"
                 );
@@ -973,16 +983,18 @@ impl MailboxAdminState {
         // Done: end the reservation. Failed: give the lease back for the retry.
         let finish = match removed {
             Ok(()) => {
-                "DELETE FROM rmail.mailbox_pending_cleanup WHERE address = $1 AND home = ANY($2)"
+                "DELETE FROM rmail.mailbox_pending_cleanup \
+                 WHERE address = $1 AND home = ANY($2) AND claimed_until = $3::timestamptz"
             }
             Err(()) => {
                 "UPDATE rmail.mailbox_pending_cleanup SET claimed_until = NULL \
-                 WHERE address = $1 AND home = ANY($2)"
+                 WHERE address = $1 AND home = ANY($2) AND claimed_until = $3::timestamptz"
             }
         };
         sqlx::query(finish)
             .bind(address)
             .bind(&homes)
+            .bind(lease)
             .execute(&self.pool)
             .await
             .map_err(drop)?;
@@ -990,14 +1002,14 @@ impl MailboxAdminState {
     }
 
     /// Finish the cleanups of deleted mailboxes that are still pending (a
-    /// crash or a full disk during the delete). Returns how many remain.
-    pub async fn retry_cleanups(&self) -> usize {
+    /// crash or a full disk during the delete). Returns how many remain;
+    /// `Err` when they could not be listed.
+    pub async fn retry_cleanups(&self) -> Result<usize, sqlx::Error> {
         let pending = sqlx::query_scalar::<_, String>(
             "SELECT DISTINCT address FROM rmail.mailbox_pending_cleanup ORDER BY address LIMIT 1000",
         )
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let mut left = 0;
         for address in pending {
             if self.finish_cleanup(&address).await.is_err() {
@@ -1007,7 +1019,7 @@ impl MailboxAdminState {
                 left += 1;
             }
         }
-        left
+        Ok(left)
     }
 
     /// [`Self::retry_cleanups`] at start and every [`CLEANUP_RETRY`]; what a
@@ -1018,7 +1030,10 @@ impl MailboxAdminState {
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
         loop {
-            health.set_mailbox_cleanup_pending(self.retry_cleanups().await > 0);
+            // A pass that could not list them says nothing about what is pending.
+            if let Ok(left) = self.retry_cleanups().await {
+                health.set_mailbox_cleanup_pending(left > 0);
+            }
             tokio::select! {
                 changed = stop.changed() => {
                     if changed.is_err() || *stop.borrow() {
