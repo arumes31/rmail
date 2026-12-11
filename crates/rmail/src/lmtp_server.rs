@@ -320,16 +320,15 @@ where
                     let Ok(sink) = make_sink() else {
                         return;
                     };
-                    let _ = tokio::time::timeout(
-                        SESSION_DEADLINE,
-                        handle_connection(
-                            stream,
-                            sink,
-                            config,
-                            limits.idle_timeout,
-                            stats,
-                            registry,
-                        ),
+                    let deadline = tokio::time::Instant::now() + SESSION_DEADLINE;
+                    let _ = handle_connection(
+                        stream,
+                        sink,
+                        config,
+                        limits.idle_timeout,
+                        deadline,
+                        stats,
+                        registry,
                     )
                     .await;
                 });
@@ -360,6 +359,7 @@ async fn handle_connection<S: crate::lmtp::RecipientSink + Send + 'static>(
     sink: S,
     config: Config,
     idle_timeout: Duration,
+    deadline: tokio::time::Instant,
     stats: Option<Arc<DovecotStats>>,
     registry: Option<Arc<crate::connection_registry::ConnectionRegistry>>,
 ) -> Result<(), &'static str> {
@@ -392,7 +392,14 @@ async fn handle_connection<S: crate::lmtp::RecipientSink + Send + 'static>(
         if session.is_closed() {
             break;
         }
-        match tokio::time::timeout(idle_timeout, stream.read(&mut buf)).await {
+        // The deadline only ends a wait for the client: a feed in flight may
+        // be delivering, so it always finishes and its reply is written.
+        let read = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => break,
+            read = tokio::time::timeout(idle_timeout, stream.read(&mut buf)) => read,
+        };
+        match read {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(read)) => {
                 // Maildir delivery, quota scans and Sieve run on the blocking
@@ -406,16 +413,20 @@ async fn handle_connection<S: crate::lmtp::RecipientSink + Send + 'static>(
                 let Ok((returned, replies)) = fed else {
                     // Session state is lost with the panicked worker; defer
                     // every pending recipient through a transient close.
-                    let _ = stream
-                        .write_all(b"421 4.3.0 Internal error, closing connection\r\n")
-                        .await;
+                    let reply = b"421 4.3.0 Internal error, closing connection\r\n";
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(5), stream.write_all(reply)).await;
                     return Ok(());
                 };
                 session = returned;
-                if !replies.is_empty() && stream.write_all(&replies).await.is_err() {
-                    return Ok(());
-                }
-                if stream.flush().await.is_err() {
+                // Bounded on its own: a peer that never reads must not hold the slot.
+                let write = async {
+                    if !replies.is_empty() {
+                        stream.write_all(&replies).await?;
+                    }
+                    stream.flush().await
+                };
+                if !matches!(tokio::time::timeout(idle_timeout, write).await, Ok(Ok(()))) {
                     return Ok(());
                 }
             }
@@ -452,6 +463,48 @@ mod tests {
         for ip in ["192.0.2.7", "2001:db8::1", "::ffff:192.0.2.7"] {
             assert!(!trusted_network(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_delivery_in_flight_at_the_deadline_still_gets_its_reply() {
+        use crate::lmtp::{DeliveryResult, RcptResult, RecipientSink};
+        struct SlowSink;
+        impl RecipientSink for SlowSink {
+            fn rcpt(&mut self, _address: &str) -> RcptResult {
+                RcptResult::Accepted
+            }
+            fn deliver(&mut self, _address: &str, _message: &[u8]) -> DeliveryResult {
+                std::thread::sleep(Duration::from_millis(300));
+                DeliveryResult::Delivered
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let server = tokio::spawn(handle_connection(
+            stream,
+            SlowSink,
+            Config::new("mx.test"),
+            Duration::from_secs(5),
+            deadline,
+            None,
+            None,
+        ));
+        client
+            .write_all(
+                b"LHLO c.example\r\nMAIL FROM:<s@y.test>\r\nRCPT TO:<a@x.test>\r\nDATA\r\n\
+Subject: s\r\n\r\nbody\r\n.\r\n",
+            )
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        server.await.unwrap().unwrap();
+        let after_data = reply.rsplit("354 ").next().unwrap();
+        assert!(after_data.contains("\r\n250 "), "{reply}");
     }
 
     #[tokio::test]

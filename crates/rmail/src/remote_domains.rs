@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 
+use crate::admin_audit::{Client, client_ip};
 use crate::admin_auth::AdminAuthorizer;
 
 const KEY: &str = "remote-domains";
@@ -151,6 +152,7 @@ async fn show(State((admin, authorizer)): State<AdminState>, headers: HeaderMap)
 
 async fn update(
     State((admin, authorizer)): State<AdminState>,
+    client: Client,
     headers: HeaderMap,
     Json(mut policy): Json<RemoteDomains>,
 ) -> Response {
@@ -198,6 +200,19 @@ async fn update(
         return reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable");
     }
     activate(policy.clone());
+    crate::admin_audit::record(
+        &admin.pool,
+        &headers,
+        client_ip(client),
+        "remote_domains.settings",
+        KEY,
+        // Bounded: the audit detail holds at most 8 KiB, the policy 500 domains.
+        json!({
+            "count": policy.domains.len(),
+            "first": policy.domains.iter().take(20).map(|d| &d.domain).collect::<Vec<_>>(),
+        }),
+    )
+    .await;
     Json(policy).into_response()
 }
 

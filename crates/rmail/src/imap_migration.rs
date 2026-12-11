@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+use crate::admin_audit::client_ip;
 use crate::admin_auth::AdminAuthorizer;
 use crate::imap::{AuthenticatedUser, Mailbox as _};
 use crate::maildir_mailbox::MaildirMailboxLimits;
@@ -88,6 +89,12 @@ pub struct MigrationState {
     file: PathBuf,
     mail_root: PathBuf,
     jobs: Mutex<Vec<Job>>,
+    /// Held through a file write, so saves land in snapshot order while
+    /// `jobs` stays free.
+    writing: Mutex<()>,
+    /// Where the local mailbox is looked up; without it (tests) no job is
+    /// accepted over the API and a run does not check.
+    pool: Option<sqlx::PgPool>,
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
     wake: tokio::sync::Notify,
     /// Allow remote hosts on loopback/private/link-local addresses
@@ -101,10 +108,11 @@ impl MigrationState {
         dir: PathBuf,
         mail_root: PathBuf,
         authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
+        pool: sqlx::PgPool,
     ) -> std::io::Result<Arc<Self>> {
         let allow_private = std::env::var("MIGRATION_ALLOW_PRIVATE")
             .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"));
-        Self::open_with(dir, mail_root, authorizer, allow_private)
+        Self::open_with(dir, mail_root, authorizer, allow_private, Some(pool))
     }
 
     /// [`Self::open`] with an explicit private-address policy.
@@ -113,6 +121,7 @@ impl MigrationState {
         mail_root: PathBuf,
         authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
         allow_private: bool,
+        pool: Option<sqlx::PgPool>,
     ) -> std::io::Result<Arc<Self>> {
         std::fs::create_dir_all(&dir)?;
         let file = dir.join("jobs.json");
@@ -134,6 +143,8 @@ impl MigrationState {
             file,
             mail_root,
             jobs: Mutex::new(jobs),
+            writing: Mutex::new(()),
+            pool,
             authorizer,
             wake: tokio::sync::Notify::new(),
             allow_private,
@@ -142,9 +153,15 @@ impl MigrationState {
         Ok(state)
     }
 
+    /// Blocking (writes and renames a file): [`Self::save_async`] on the runtime.
     fn save(&self) {
-        let Ok(jobs) = self.jobs.lock() else { return };
-        let Ok(bytes) = serde_json::to_vec_pretty(&*jobs) else {
+        let _writing = self.writing.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(bytes) = self
+            .jobs
+            .lock()
+            .map_err(|_| ())
+            .and_then(|jobs| serde_json::to_vec_pretty(&*jobs).map_err(|_| ()))
+        else {
             return;
         };
         let temp = self.file.with_extension("tmp");
@@ -156,13 +173,18 @@ impl MigrationState {
         }
     }
 
-    fn update(&self, id: &str, change: impl FnOnce(&mut Job)) {
+    async fn save_async(self: &Arc<Self>) {
+        let state = self.clone();
+        let _ = tokio::task::spawn_blocking(move || state.save()).await;
+    }
+
+    async fn update(self: &Arc<Self>, id: &str, change: impl FnOnce(&mut Job)) {
         if let Ok(mut jobs) = self.jobs.lock()
             && let Some(job) = jobs.iter_mut().find(|j| j.id == id)
         {
             change(job);
         }
-        self.save();
+        self.save_async().await;
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -204,7 +226,7 @@ impl MigrationState {
                 Some(job.clone())
             });
             if let Some(job) = next {
-                self.save();
+                self.save_async().await;
                 let result = tokio::select! {
                     result = migrate(&self, &job) => result,
                     // Deleted while running: nothing is left to record.
@@ -215,7 +237,8 @@ impl MigrationState {
                     j.error = result.err();
                     j.password = None;
                     j.finished_at = Some(crate::util::unix_now());
-                });
+                })
+                .await;
                 continue;
             }
             tokio::select! {
@@ -639,8 +662,28 @@ fn local_name(remote: &str, remote_delimiter: Option<char>) -> String {
         .collect()
 }
 
+/// Whether `mailbox` is a mailbox with storage.
+async fn mailbox_exists(pool: &sqlx::PgPool, mailbox: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM rmail.admin_mailbox_list($1)
+            WHERE lower(address) = $2 AND NOT redirect_only)",
+    )
+    .bind(mailbox.split_once('@').map_or("", |(_, domain)| domain))
+    .bind(mailbox)
+    .fetch_one(pool)
+    .await
+}
+
 async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + RUN_DEADLINE;
+    // Deleted since the job was created (run again, restart): no Maildir comes back.
+    if let Some(pool) = &state.pool {
+        match mailbox_exists(pool, &job.mailbox).await {
+            Ok(true) => {}
+            Ok(false) => return Err("no such mailbox".into()),
+            Err(_) => return Err("mailbox list unavailable".into()),
+        }
+    }
     let password = job
         .password
         .clone()
@@ -772,19 +815,23 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
             progress.insert(remote.clone(), (validity, highest));
             // Saved after every message: a failure or restart must never copy it again.
             let (p, c) = (progress.clone(), copied);
-            state.update(&job.id, |j| {
-                j.progress = p;
-                j.copied = c;
-            });
+            state
+                .update(&job.id, |j| {
+                    j.progress = p;
+                    j.copied = c;
+                })
+                .await;
         }
         progress.insert(remote.clone(), (validity, highest));
         done_folders += 1;
         let (p, c) = (progress.clone(), copied);
-        state.update(&job.id, |j| {
-            j.progress = p;
-            j.copied = c;
-            j.folders = done_folders;
-        });
+        state
+            .update(&job.id, |j| {
+                j.progress = p;
+                j.copied = c;
+                j.folders = done_folders;
+            })
+            .await;
     }
     let _ = client.command("LOGOUT").await;
     Ok(())
@@ -837,6 +884,7 @@ async fn list(State(state): State<Arc<MigrationState>>, headers: HeaderMap) -> R
 
 async fn create(
     State(state): State<Arc<MigrationState>>,
+    client: crate::admin_audit::Client,
     headers: HeaderMap,
     Json(request): Json<CreateRequest>,
 ) -> Response {
@@ -872,6 +920,15 @@ async fn create(
             "control characters are not allowed",
         );
     }
+    // The job creates the Maildir it copies into: only for a mailbox that exists.
+    let Some(pool) = &state.pool else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox list unavailable");
+    };
+    match mailbox_exists(pool, &mailbox).await {
+        Ok(true) => {}
+        Ok(false) => return reply(StatusCode::NOT_FOUND, "no such mailbox"),
+        Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "mailbox list unavailable"),
+    }
     let port = request.port.unwrap_or(match request.security {
         Security::Tls => 993,
         _ => 143,
@@ -906,11 +963,11 @@ async fn create(
         }
         jobs.push(job);
     }
-    state.save();
+    state.save_async().await;
     state.wake.notify_one();
     crate::admin_audit::record_global(
         &headers,
-        None,
+        client_ip(client),
         "migration.create",
         body["mailbox"].as_str().unwrap_or_default(),
         json!({ "host": body["host"], "port": body["port"], "id": body["id"] }),
@@ -922,6 +979,7 @@ async fn create(
 async fn rerun(
     State(state): State<Arc<MigrationState>>,
     UrlPath(id): UrlPath<String>,
+    client: crate::admin_audit::Client,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -932,6 +990,7 @@ async fn rerun(
     let password = request
         .password
         .filter(|p| !p.is_empty() && p.len() <= 1024 && !p.chars().any(char::is_control));
+    let new_password = password.is_some();
     let outcome = {
         let Ok(mut jobs) = state.jobs.lock() else {
             return reply(StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
@@ -961,8 +1020,16 @@ async fn rerun(
     };
     match outcome {
         Ok(body) => {
-            state.save();
+            state.save_async().await;
             state.wake.notify_one();
+            crate::admin_audit::record_global(
+                &headers,
+                client_ip(client),
+                "migration.run",
+                &id,
+                json!({ "mailbox": body["mailbox"], "new_password": new_password }),
+            )
+            .await;
             Json(body).into_response()
         }
         Err(response) => response,
@@ -972,6 +1039,7 @@ async fn rerun(
 async fn remove(
     State(state): State<Arc<MigrationState>>,
     UrlPath(id): UrlPath<String>,
+    client: crate::admin_audit::Client,
     headers: HeaderMap,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
@@ -990,8 +1058,15 @@ async fn remove(
     if !removed {
         return reply(StatusCode::NOT_FOUND, "no such job");
     }
-    state.save();
-    crate::admin_audit::record_global(&headers, None, "migration.delete", &id, json!({})).await;
+    state.save_async().await;
+    crate::admin_audit::record_global(
+        &headers,
+        client_ip(client),
+        "migration.delete",
+        &id,
+        json!({}),
+    )
+    .await;
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -1209,6 +1284,23 @@ mod tests {
     }
 
     #[tokio::test]
+    // The held guard stands for a write that is still on the disk.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_slow_save_blocks_neither_the_runtime_nor_the_job_list() {
+        let (_data, _mail, state) = migration_fixture();
+        let writing = state.writing.lock().unwrap();
+        let save = tokio::spawn({
+            let state = state.clone();
+            async move { state.save_async().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!save.is_finished());
+        assert!(state.jobs.try_lock().is_ok());
+        drop(writing);
+        save.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn greeting_text_is_not_echoed() {
         let mut client = scripted_client(b"-ERR internal banner 10.0.0.5\r\n".to_vec());
         let error = client.greeting().await.unwrap_err();
@@ -1299,6 +1391,7 @@ mod tests {
             mail.clone(),
             Arc::new(Allow),
             true,
+            None,
         )
         .unwrap();
         let mut runs = 0;
@@ -1378,9 +1471,14 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mail = data.path().join("mail");
         std::fs::create_dir_all(mail.join("example.com/ann/Maildir")).unwrap();
-        let state =
-            MigrationState::open_with(data.path().join("migration"), mail, Arc::new(Allow), true)
-                .unwrap();
+        let state = MigrationState::open_with(
+            data.path().join("migration"),
+            mail,
+            Arc::new(Allow),
+            true,
+            None,
+        )
+        .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(fake_server(listener, false));
@@ -1515,6 +1613,7 @@ mod tests {
             mail.clone(),
             Arc::new(Allow),
             true,
+            None,
         )
         .unwrap();
         (data, mail, state)

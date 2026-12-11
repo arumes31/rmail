@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 
+use crate::admin_audit::{Client, client_ip};
 use crate::admin_auth::AdminAuthorizer;
 
 const KEY: &str = "organization";
@@ -141,6 +142,7 @@ async fn system(State(state): State<Arc<OrgState>>, headers: HeaderMap) -> Respo
 
 async fn update(
     State(state): State<Arc<OrgState>>,
+    client: Client,
     headers: HeaderMap,
     Json(org): Json<Organization>,
 ) -> Response {
@@ -160,7 +162,7 @@ async fn update(
             revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
     )
     .bind(KEY)
-    .bind(value)
+    .bind(&value)
     .execute(&state.pool)
     .await
     {
@@ -169,6 +171,15 @@ async fn update(
                 BRANDING_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 *cached = None;
             }
+            crate::admin_audit::record(
+                &state.pool,
+                &headers,
+                client_ip(client),
+                "organization.settings",
+                KEY,
+                value,
+            )
+            .await;
             Json(org).into_response()
         }
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable"),

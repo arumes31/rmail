@@ -49,7 +49,7 @@ pub fn generate_secret() -> Option<String> {
     Some(base32_encode(&raw))
 }
 
-fn code_at(secret: &[u8], counter: u64) -> u32 {
+pub(crate) fn code_at(secret: &[u8], counter: u64) -> u32 {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret);
     let digest = ring::hmac::sign(&key, &counter.to_be_bytes());
     let digest = digest.as_ref();

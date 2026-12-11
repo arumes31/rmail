@@ -237,6 +237,9 @@ pub(super) fn delete_uids(
     folder: &str,
     uids: &[u32],
 ) -> Result<(usize, Option<Vec<u32>>), MailboxError> {
+    if uids.is_empty() {
+        return Ok((0, None));
+    }
     let in_trash = folder.eq_ignore_ascii_case("Trash");
     // Existence only: reads the uidlist header, not the whole Trash folder.
     let trash_exists = mailbox.uid_validity("Trash")?.is_some();

@@ -318,12 +318,13 @@ impl Sessions {
         session.meta.impersonator.clone()
     }
 
-    /// Whether a live session has this id.
-    fn alive(&self, id: &str) -> bool {
+    /// The address of the live session with this id.
+    fn address_of(&self, id: &str) -> Option<String> {
         let now = Instant::now();
-        self.map
-            .lock()
-            .is_ok_and(|map| map.values().any(|s| s.id == id && s.expiry > now))
+        let map = self.map.lock().ok()?;
+        map.values()
+            .find(|s| s.id == id && s.expiry > now)
+            .map(|s| s.address.clone())
     }
 }
 
@@ -461,7 +462,12 @@ impl UserQuarantineState {
 
     /// Whether the webmail session with this id is still signed in here.
     pub(crate) fn session_alive(&self, id: &str) -> bool {
-        self.sessions.alive(id)
+        self.session_address(id).is_some()
+    }
+
+    /// Who the webmail session with this id is signed in as, while it lasts.
+    pub(crate) fn session_address(&self, id: &str) -> Option<String> {
+        self.sessions.address_of(id)
     }
 
     pub fn router(self: Arc<Self>) -> Router {

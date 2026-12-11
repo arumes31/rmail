@@ -8,6 +8,10 @@
 # previous image, schema dropped and restored from the dump, rmail restarted.
 # Senders retry while rmail is stopped (SMTP 4xx/connection refused), so no mail
 # is lost. Run it under tmux or screen.
+# The rollback first dumps what the new version wrote (failed-update-*.dump).
+# With BACKUP_AGE_RECIPIENT the dumps are encrypted; an update whose dump could
+# not be encrypted ends with an error. Pre-update and failed-update dumps older
+# than UPDATE_DUMP_KEEP_DAYS (default 30) are deleted after a good update.
 # UPDATE_HEALTH_GRACE (seconds, default 120): an "unhealthy" rmail counts as
 # failed only this long after the start (slow first start after a migration);
 # not healthy within 5 minutes always fails.
@@ -35,7 +39,23 @@ if [ -n "$AGE_TO" ] && ! command -v age >/dev/null; then
 fi
 GRACE=${UPDATE_HEALTH_GRACE:-120}
 case $GRACE in '' | *[!0-9]*) echo "UPDATE_HEALTH_GRACE must be seconds" >&2; exit 1 ;; esac
-DUMP="$BACKUPS/db/pre-update-$(date -u +%Y%m%d-%H%M%S).dump"
+KEEP_DAYS=${UPDATE_DUMP_KEEP_DAYS:-30}
+case $KEEP_DAYS in '' | *[!0-9]*) echo "UPDATE_DUMP_KEEP_DAYS must be days" >&2; exit 1 ;; esac
+STAMP=$(date -u +%Y%m%d-%H%M%S)
+DUMP="$BACKUPS/db/pre-update-$STAMP.dump"
+FAILED="$BACKUPS/db/failed-update-$STAMP.dump"
+# Encrypt a dump in place; prints where it ended up.
+seal() {
+  if [ -z "$AGE_TO" ] || [ ! -s "$1" ]; then
+    echo "$1"
+  elif age -r "$AGE_TO" -o "$1.age" "$1" && rm -f "$1"; then
+    echo "$1.age"
+  else
+    rm -f "$1.age"
+    echo "$1"
+    return 1
+  fi
+}
 
 CID=$(dc ps -q rmail)
 [ -n "$CID" ] || { echo "rmail is not running" >&2; exit 1; }
@@ -69,16 +89,32 @@ rollback() {
   rm -f "$DUMP.tmp"
   dc stop rmail
   if [ -s "$DUMP" ]; then
+    # The new version may have served for minutes: its writes go with the schema.
+    if dc exec -T postgres pg_dump -Fc -n rmail -U rmail_bootstrap -d rmail > "$FAILED"; then
+      echo "== what the new version wrote is kept at $FAILED"
+    else
+      rm -f "$FAILED"
+      echo "== WARNING: could not dump the current database; changes since the update started are lost"
+    fi
     # Not pg_restore --clean: it would keep objects the new migrations created.
     if ! { dc exec -T postgres psql -v ON_ERROR_STOP=1 -U rmail_bootstrap -d rmail \
              -c 'SET client_min_messages = warning' -c 'DROP SCHEMA IF EXISTS rmail CASCADE' &&
-           dc exec -T postgres pg_restore --exit-on-error -U rmail_bootstrap -d rmail < "$DUMP"; }; then
+           dc exec -T postgres pg_restore --exit-on-error --single-transaction -U rmail_bootstrap -d rmail < "$DUMP"; }; then
       echo "== RESTORE FAILED; rmail stays stopped. Dump: $DUMP"
+      [ ! -s "$FAILED" ] || echo "== if the disk is full, move $FAILED away and restore again"
       exit 1
     fi
   fi
   dc up -d --no-build rmail
-  echo "== rolled back to the previous image; plaintext dump kept at $DUMP (delete it when done)"
+  echo "== rolled back to the previous image"
+  for f in "$DUMP" "$FAILED"; do
+    [ -s "$f" ] || continue
+    if kept=$(seal "$f") && [ -n "$AGE_TO" ]; then
+      echo "== dump kept at $kept"
+    else
+      echo "== PLAINTEXT dump kept at $kept (delete it when done)"
+    fi
+  done
   exit 1
 }
 
@@ -108,7 +144,10 @@ while :; do
   sleep 5
 done
 trap - EXIT INT TERM HUP
-if [ -n "$AGE_TO" ]; then
-  age -r "$AGE_TO" -o "$DUMP.age" "$DUMP" && rm -f "$DUMP" && DUMP="$DUMP.age"
+find "$BACKUPS/db" -maxdepth 1 -type f \( -name 'pre-update-*' -o -name 'failed-update-*' \) \
+  -mtime +"$KEEP_DAYS" -exec rm -f {} + 2>/dev/null || true
+if ! kept=$(seal "$DUMP"); then
+  echo "== updated, but encrypting the pre-update dump FAILED; PLAINTEXT dump kept at $kept" >&2
+  exit 1
 fi
-echo "== updated; pre-update dump kept at $DUMP (not pruned automatically)"
+echo "== updated; pre-update dump kept at $kept (deleted after $KEEP_DAYS days by the next update)"

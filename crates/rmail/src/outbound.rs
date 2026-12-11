@@ -139,7 +139,6 @@ impl DeliveryPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutboundError {
     InvalidLimits,
-    InvalidAddress,
     TooManyDomains,
 }
 
@@ -147,7 +146,6 @@ impl std::fmt::Display for OutboundError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::InvalidLimits => "invalid outbound limits",
-            Self::InvalidAddress => "invalid outbound recipient address",
             Self::TooManyDomains => "too many outbound recipient domains",
         })
     }
@@ -165,12 +163,16 @@ pub async fn plan_deliveries(
     limits.validate()?;
     let mut domains: Vec<String> = Vec::new();
     for recipient in &job.recipients {
-        let domain = recipient
+        // A recipient without a domain gets no plan; the caller fails it
+        // alone instead of holding back the whole job.
+        let Some(domain) = recipient
             .address
             .rsplit_once('@')
             .map(|(_, domain)| domain.trim_end_matches('.').to_ascii_lowercase())
             .filter(|domain| !domain.is_empty())
-            .ok_or(OutboundError::InvalidAddress)?;
+        else {
+            continue;
+        };
         if !domains.iter().any(|known| known == &domain) {
             if domains.len() >= limits.max_domains {
                 return Err(OutboundError::TooManyDomains);
@@ -959,17 +961,18 @@ mod tests {
             )),
             Err(OutboundError::TooManyDomains)
         );
-        let mut invalid = make_job(&["a@example.test"]);
-        invalid.recipients[0].address = "no-at".into();
-        assert_eq!(
-            block_on(plan_deliveries(
-                &invalid,
-                &resolver,
-                limits(),
-                TlsPolicy::None
-            )),
-            Err(OutboundError::InvalidAddress)
-        );
+        // A recipient without a domain is left out, not an error for the job.
+        let mut invalid = make_job(&["a@example.test", "b@example.test"]);
+        invalid.recipients[0].address = "bob@.".into();
+        let plan = block_on(plan_deliveries(
+            &invalid,
+            &resolver,
+            limits(),
+            TlsPolicy::None,
+        ))
+        .unwrap();
+        assert_eq!(plan.domains.len(), 1);
+        assert_eq!(plan.domains[0].domain, "example.test");
     }
 
     #[test]

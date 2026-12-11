@@ -716,12 +716,10 @@ impl SenderClaim {
         };
         let from_local = match &from {
             Some(from) => is_local(from),
-            None => froms.iter().any(|value| {
-                value
-                    .split(|c: char| c.is_whitespace() || "<>,;:()\"[]".contains(c))
-                    .filter_map(domain)
-                    .any(|d| is_local(&d))
-            }),
+            None => crate::dkim::from_addresses(message)
+                .iter()
+                .filter_map(|a| domain(a))
+                .any(|d| is_local(&d)),
         };
         Self {
             from_local,
@@ -2583,53 +2581,57 @@ async fn handle_connection<S: RecipientSink + Send + 'static>(
 }
 
 /// Drive the session until close, EOF, idle timeout, a STARTTLS request or
-/// `deadline`, which closes the connection with a 421.
+/// `deadline`, which closes the connection with a 421. The deadline only
+/// ends a wait for the client: a feed in flight may be queuing the message,
+/// so it always finishes and its reply is written first.
 async fn run<T: AsyncRead + AsyncWrite + Unpin, S: RecipientSink + Send + 'static>(
     stream: &mut T,
     mut session: Session<S>,
     deadline: tokio::time::Instant,
 ) -> Result<Session<S>, &'static str> {
-    let io = &mut *stream;
-    let driven = tokio::time::timeout_at(deadline, async move {
-        let mut buf = [0u8; 8192];
-        while !session.is_closed() && !session.starttls_requested() {
-            let wait = session.read_timeout(IDLE_TIMEOUT);
-            let read = match tokio::time::timeout(wait, io.read(&mut buf)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(read)) => read,
-            };
-            // Directory lookups, AUTH hashing and queue writes block; move the
-            // session to the blocking pool and back per read.
-            let chunk = buf[..read].to_vec();
-            let Ok((returned, replies)) = tokio::task::spawn_blocking(move || {
-                let replies = session.feed(&chunk);
-                (session, replies)
-            })
-            .await
-            else {
-                let _ = io
-                    .write_all(b"421 4.3.0 Internal error, closing connection\r\n")
-                    .await;
-                return Err("SMTP session worker failed");
-            };
-            session = returned;
-            if (!replies.is_empty() && io.write_all(&replies).await.is_err())
-                || io.flush().await.is_err()
-            {
-                break;
-            }
-        }
-        Ok(session)
-    })
-    .await;
-    match driven {
-        Ok(result) => result,
-        Err(_) => {
+    let mut buf = [0u8; 8192];
+    while !session.is_closed() && !session.starttls_requested() {
+        let wait = session.read_timeout(IDLE_TIMEOUT);
+        let read = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => None,
+            read = tokio::time::timeout(wait, stream.read(&mut buf)) => Some(read),
+        };
+        let Some(read) = read else {
             let reply = b"421 4.4.2 Session time limit exceeded, closing connection\r\n";
             let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(reply)).await;
-            Err("SMTP session deadline exceeded")
+            return Err("SMTP session deadline exceeded");
+        };
+        let read = match read {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(read)) => read,
+        };
+        // Directory lookups, AUTH hashing and queue writes block; move the
+        // session to the blocking pool and back per read.
+        let chunk = buf[..read].to_vec();
+        let Ok((returned, replies)) = tokio::task::spawn_blocking(move || {
+            let replies = session.feed(&chunk);
+            (session, replies)
+        })
+        .await
+        else {
+            let reply = b"421 4.3.0 Internal error, closing connection\r\n";
+            let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(reply)).await;
+            return Err("SMTP session worker failed");
+        };
+        session = returned;
+        // Bounded on its own: a client that never reads must not hold the slot.
+        let write = async {
+            if !replies.is_empty() {
+                stream.write_all(&replies).await?;
+            }
+            stream.flush().await
+        };
+        if !matches!(tokio::time::timeout(IDLE_TIMEOUT, write).await, Ok(Ok(()))) {
+            break;
         }
     }
+    Ok(session)
 }
 
 #[cfg(test)]
@@ -3451,6 +3453,43 @@ mod tests {
         client.read_to_end(&mut reply).await.unwrap();
         let reply = text(reply);
         assert!(reply.ends_with("421 4.4.2 Session time limit exceeded, closing connection\r\n"));
+    }
+
+    #[tokio::test]
+    async fn a_message_accepted_while_the_deadline_passes_still_gets_its_reply() {
+        struct SlowSink;
+        impl RecipientSink for SlowSink {
+            fn rcpt(&mut self, _address: &str) -> RcptResult {
+                RcptResult::Accepted
+            }
+            fn deliver(&mut self, _address: &str, _message: &[u8]) -> DeliveryResult {
+                std::thread::sleep(Duration::from_millis(300));
+                DeliveryResult::Delivered
+            }
+        }
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let session = Session::new(Config::smtp("mx.test", false), SlowSink).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let driver = tokio::spawn(async move { run(&mut server, session, deadline).await.err() });
+        client
+            .write_all(
+                b"EHLO c.example\r\nMAIL FROM:<s@y.test>\r\nRCPT TO:<a@x.test>\r\nDATA\r\n\
+Subject: s\r\n\r\nbody\r\n.\r\n",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            driver.await.unwrap(),
+            Some("SMTP session deadline exceeded")
+        );
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        // The message was taken, so the client must hear it (or it resends).
+        let reply = text(reply);
+        assert!(
+            reply.contains("250 2.0.0 Ok: queued\r\n421 4.4.2 "),
+            "{reply}"
+        );
     }
 
     #[tokio::test]

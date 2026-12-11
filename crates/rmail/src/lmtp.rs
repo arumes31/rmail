@@ -1127,7 +1127,9 @@ where
                         complete_line = true;
                     }
                     _ => {
-                        if data.line.len() >= self.config.limits.max_line_bytes {
+                        // The limit is on the line without its stuffed dot.
+                        let stuffed = usize::from(data.line.first() == Some(&b'.'));
+                        if data.line.len() >= self.config.limits.max_line_bytes + stuffed {
                             if !data.line_too_long {
                                 data.line_too_long = true;
                                 data.release();
@@ -1418,7 +1420,9 @@ fn parse_path(rest: &str, kind: PathKind) -> Result<ParsedPath, PathError> {
     }
     if at_count == 1 {
         let (local, domain) = address.split_once('@').ok_or(PathError::Syntax)?;
-        if local.is_empty() || domain.is_empty() {
+        // One trailing root dot is fine; `a@.` or `a@b..c` names no host.
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
+        if local.is_empty() || domain.split('.').any(str::is_empty) {
             return Err(PathError::Syntax);
         }
     }
@@ -1601,6 +1605,31 @@ mod session_limit_tests {
         session.feed(greeting);
         session.feed(b"MAIL FROM:<s@y.test>\r\nRCPT TO:<a@x.test>\r\n");
         session
+    }
+
+    #[test]
+    fn a_full_length_line_may_start_with_a_dot() {
+        let max = Limits::default().max_line_bytes;
+        let send = |line: String| {
+            let mut session = open(&Config::smtp("mx.test", false));
+            session.feed(b"DATA\r\n");
+            text(session.feed(format!("Subject: s\r\n\r\n{line}\r\n.\r\n").as_bytes()))
+        };
+        // On the wire the dot is doubled: one byte more than the limit.
+        let reply = send(format!("..{}", "x".repeat(max - 1)));
+        assert!(reply.starts_with("250 "), "{reply}");
+        let reply = send(format!("..{}", "x".repeat(max)));
+        assert!(reply.starts_with("5"), "{reply}");
+    }
+
+    #[test]
+    fn a_domain_without_a_label_is_a_syntax_error() {
+        for bad in ["bob@.", "bob@a..test", "bob@.test"] {
+            let mut session = open(&Config::smtp("mx.test", false));
+            let reply = text(session.feed(format!("RCPT TO:<{bad}>\r\n").as_bytes()));
+            assert!(reply.starts_with("501 "), "{bad}: {reply}");
+        }
+        assert!(parse_path("TO:<a@x.test.>", PathKind::Rcpt).is_ok());
     }
 
     #[test]

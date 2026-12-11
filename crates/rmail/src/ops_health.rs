@@ -56,6 +56,8 @@ struct Inner {
     backup: Option<Backup>,
     /// Sidecars the alert loop found not answering on its last pass.
     sidecars_down: Mutex<Vec<&'static str>>,
+    /// Whether the last sidecar probe answered; `None` before the first one.
+    sidecars_probed: Mutex<Option<bool>>,
     /// Expiry of the certificate in service (set when a TLS configuration
     /// is activated; a rejected reload keeps the previous one).
     active_not_after: Mutex<Option<SystemTime>>,
@@ -84,6 +86,7 @@ impl Health {
             certificate_file,
             backup,
             sidecars_down: Mutex::new(Vec::new()),
+            sidecars_probed: Mutex::new(None),
             active_not_after: Mutex::new(None),
             started: Instant::now(),
             plaintext_secrets: std::sync::atomic::AtomicBool::new(false),
@@ -116,12 +119,44 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner()) = Some(not_after);
     }
 
+    pub fn sidecars_down(&self) -> Vec<&'static str> {
+        self.0
+            .sidecars_down
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The result of a probe that answered.
     pub fn set_sidecars_down(&self, names: Vec<&'static str>) {
         *self
             .0
             .sidecars_down
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = names;
+        self.set_sidecars_probed(true);
+    }
+
+    /// A probe timed out: the last result stays, but it is no longer current.
+    pub fn sidecar_probe_timed_out(&self) {
+        self.set_sidecars_probed(false);
+    }
+
+    fn set_sidecars_probed(&self, answered: bool) {
+        *self
+            .0
+            .sidecars_probed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(answered);
+    }
+
+    /// Whether the last sidecar probe answered; `None` before the first one.
+    pub fn sidecars_probed(&self) -> Option<bool> {
+        *self
+            .0
+            .sidecars_probed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Seconds until the served certificate expires (negative: expired):
@@ -151,16 +186,10 @@ impl Health {
 
     /// The current reasons; blocking (reads the certificate, stats a file).
     pub fn reasons(&self) -> Vec<&'static str> {
-        let sidecars = self
-            .0
-            .sidecars_down
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
         let mut reasons = reasons(
             self.certificate_seconds_left(),
             self.backup_overdue(),
-            &sidecars,
+            &self.sidecars_down(),
         );
         if self
             .0
