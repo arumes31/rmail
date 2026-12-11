@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 
-use crate::admin_audit::{Client, client_ip};
+use crate::admin_audit::{Client, client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 
 const KEY: &str = "organization";
@@ -102,10 +102,6 @@ pub fn public_router(pool: PgPool) -> Router {
     Router::new()
         .route("/api/v1/branding", get(branding))
         .with_state(pool)
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 async fn show(State(state): State<Arc<OrgState>>, headers: HeaderMap) -> Response {

@@ -18,14 +18,11 @@ use axum::{Json, Router};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::admin_audit::{client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 use crate::spam_policy::{SpamSettings, SpamThresholds};
 
 type Client = Option<axum::Extension<crate::http_guard::ClientAddr>>;
-
-fn client_ip(client: Client) -> Option<std::net::IpAddr> {
-    client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip)
-}
 
 pub struct SpamAdminState {
     settings: Arc<SpamSettings>,
@@ -151,10 +148,6 @@ impl SpamAdminState {
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
             .with_state(self)
     }
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 async fn show(State(state): State<Arc<SpamAdminState>>, headers: HeaderMap) -> Response {

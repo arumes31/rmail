@@ -89,7 +89,7 @@ impl AdminAuthorizer for AnyAuthorizer {
     }
 }
 
-fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
     if expected.len() != provided.len() {
         return false;
     }

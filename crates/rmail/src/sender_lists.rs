@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, Row};
 
-use crate::admin_audit::{Client, client_ip};
+use crate::admin_audit::{Client, client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 
 const CACHE_TTL: Duration = Duration::from_secs(30);
@@ -318,10 +318,6 @@ struct NewEntry {
     owner: String,
     kind: ListKind,
     pattern: String,
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 macro_rules! authorize {

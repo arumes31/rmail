@@ -40,6 +40,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::admin_audit::reply;
 use crate::admin_auth::AdminAuthorizer;
 use crate::backup::{self, BackupLimits, Manifest};
 use crate::backup_restore;
@@ -223,10 +224,6 @@ fn utc_stamp() -> String {
         s / 60 % 60,
         s % 60
     )
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 /// A full admin: the authorizer without the read-only markers the API layer

@@ -45,6 +45,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::admin_audit::reply;
 use crate::dav_server::{Kind, Share};
 use crate::user_quarantine::UserQuarantineState;
 
@@ -163,10 +164,6 @@ impl PimState {
         let _ = std::fs::create_dir_all(&dir);
         dir
     }
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 /// Unfolded `NAME;PARAMS:VALUE` lines of an iCalendar / vCard text.

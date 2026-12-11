@@ -1148,7 +1148,7 @@ fn hash_stream(
                 .map_err(|_| BackupError::Io)?;
         }
     }
-    Ok((total, hex(&hasher.finalize())))
+    Ok((total, crate::util::hex(&hasher.finalize())))
 }
 
 fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), BackupError> {
@@ -1162,16 +1162,6 @@ fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), BackupError> {
     let mut file = options.open(path).map_err(|_| BackupError::Io)?;
     file.write_all(bytes).map_err(|_| BackupError::Io)?;
     file.sync_all().map_err(|_| BackupError::Io)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1601,7 +1591,7 @@ mod tests {
         let mut total = 0;
         for (number, (path, bytes)) in files.iter().enumerate() {
             fs::write(backup.join("objects").join(object_name(number)), bytes).unwrap();
-            let hash = hex(&Sha256::digest(bytes));
+            let hash = crate::util::hex(&Sha256::digest(bytes));
             let encoded = STANDARD.encode(path);
             lines.push_str(&format!(
                 "file {encoded} {} {hash} {number:08}\n",

@@ -282,7 +282,7 @@ impl fmt::Debug for MessageSnapshot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MessageSnapshot")
-            .field("digest", &hex_digest(&self.digest))
+            .field("digest", &crate::util::hex(&self.digest))
             .field("state_bytes", &self.bytes.len())
             .field("urls", &self.parts.urls.len())
             .field("attachments", &self.parts.attachments.len())
@@ -674,17 +674,6 @@ fn snapshot_digest(bytes: &[u8]) -> [u8; 32] {
     hasher.update(DIGEST_DOMAIN);
     hasher.update(bytes);
     hasher.finalize().into()
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        // Writing to a `String` cannot fail.
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
 }
 
 #[cfg(test)]

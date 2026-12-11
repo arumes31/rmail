@@ -115,7 +115,6 @@ impl std::error::Error for LlmError {}
 
 /// Audit label for the local model. Kept in one place so evidence and tests
 /// cannot drift from the deployed image.
-#[allow(dead_code)]
 pub fn model_name() -> &'static str {
     MODEL_NAME
 }

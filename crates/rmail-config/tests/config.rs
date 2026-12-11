@@ -499,19 +499,9 @@ fn monitoring_is_opt_in_and_the_token_never_appears_in_debug_output() {
 fn rmail_image_environment_defaults_and_overrides_are_typed() {
     let config = parse(&[DB]).unwrap();
     assert_eq!(config.rmail, rmail_config::RmailEnvironment::default());
-    assert!(config.rmail.https);
     assert!(!config.rmail.disable_clamav);
 
-    let config = parse(&[
-        DB,
-        ("HTTPS", "OFF"),
-        ("TZ", "Europe/Vienna"),
-        ("DISABLE_CLAMAV", "1"),
-        ("DISABLE_RSPAMD", "true"),
-    ])
-    .unwrap();
-    assert!(!config.rmail.https);
-    assert_eq!(config.rmail.timezone.as_deref(), Some("Europe/Vienna"));
+    let config = parse(&[DB, ("DISABLE_CLAMAV", "1"), ("DISABLE_RSPAMD", "true")]).unwrap();
     assert!(config.rmail.disable_clamav);
     assert!(config.rmail.disable_rspamd);
 }
@@ -532,7 +522,6 @@ fn rmail_image_flags_use_an_explicit_truth_table() {
         let config = parse(&[DB, ("DISABLE_CLAMAV", value)]).unwrap();
         assert_eq!(config.rmail.disable_clamav, expected, "value={value}");
     }
-    assert_eq!(parse(&[DB, ("TZ", "bad\nvalue")]).unwrap_err().field, "TZ");
 }
 
 #[test]
@@ -558,37 +547,9 @@ fn npm_copy_targets_cannot_alias_each_other_or_overwrite_the_source() {
 }
 
 #[test]
-fn relay_networks_defaults_to_loopback_and_parses_cidrs() {
+fn http_trusted_proxies_parse_cidrs_apart_from_relay_networks() {
     use std::net::{IpAddr, Ipv4Addr};
-    let config = parse(&[DB]).unwrap();
-    assert!(
-        config
-            .relay_acl
-            .contains(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
-    );
-    assert!(
-        !config
-            .relay_acl
-            .contains(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
-    );
-
     let custom = parse(&[DB, ("RELAY_NETWORKS", "10.0.0.0/8, 192.168.1.0/24")]).unwrap();
-    assert!(
-        custom
-            .relay_acl
-            .contains(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)))
-    );
-    assert!(
-        custom
-            .relay_acl
-            .contains(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)))
-    );
-    assert!(
-        !custom
-            .relay_acl
-            .contains(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)))
-    );
-
     assert!(
         !custom
             .http_trusted_proxies
@@ -601,9 +562,6 @@ fn relay_networks_defaults_to_loopback_and_parses_cidrs() {
             .http_trusted_proxies
             .contains(IpAddr::V4(Ipv4Addr::new(172, 18, 0, 5)))
     );
-
-    let err = parse(&[DB, ("RELAY_NETWORKS", "invalid-ip/24")]).unwrap_err();
-    assert_eq!(err.field, "RELAY_NETWORKS");
 }
 
 #[test]

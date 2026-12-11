@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+use crate::admin_audit::{client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 use crate::dns::{DnsError, DnsResolver, Record, RecordType};
 
@@ -474,15 +475,7 @@ struct AdminState {
     authorizer: Arc<dyn AdminAuthorizer + Send + Sync>,
 }
 
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
-}
-
 type Client = Option<axum::Extension<crate::http_guard::ClientAddr>>;
-
-fn client_ip(client: Client) -> Option<IpAddr> {
-    client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip)
-}
 
 fn status_json(monitor: &DnsblMonitor) -> Value {
     json!({

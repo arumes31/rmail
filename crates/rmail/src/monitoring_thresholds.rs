@@ -319,7 +319,7 @@ async fn status(State(state): State<Arc<ThresholdsWebState>>, headers: HeaderMap
             .into_response();
     }
     let thresholds = state.current();
-    match state.report(unix_seconds()) {
+    match state.report(crate::util::unix_now()) {
         Ok(report) => Json(json!({
             "healthy": report.healthy,
             "incomplete": report.incomplete,
@@ -344,13 +344,6 @@ async fn status(State(state): State<Arc<ThresholdsWebState>>, headers: HeaderMap
         )
             .into_response(),
     }
-}
-
-fn unix_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 #[cfg(test)]
