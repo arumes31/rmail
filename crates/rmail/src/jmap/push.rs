@@ -240,6 +240,36 @@ pub(crate) async fn load_vapid(pool: &sqlx::PgPool) -> Result<Vapid, String> {
     Vapid::from_pkcs8(&der)
 }
 
+/// 1 when the stored VAPID private key is plaintext (written before a secret
+/// key was configured), else 0; with `key` it is sealed in place (migration
+/// 63). See [`crate::secret_box::legacy_plaintext`].
+pub(crate) async fn legacy_vapid(
+    pool: &sqlx::PgPool,
+    key: Option<&crate::secret_box::SecretBox>,
+) -> Result<usize, &'static str> {
+    let database = |_| "the database is unavailable";
+    let stored = sqlx::query_scalar::<_, String>("SELECT private_key FROM rmail.jmap_vapid_key")
+        .fetch_optional(pool)
+        .await
+        .map_err(database)?
+        .map(zeroize::Zeroizing::new);
+    let Some(plain) = stored.filter(|stored| !crate::secret_box::is_sealed(stored)) else {
+        return Ok(0);
+    };
+    if let Some(key) = key {
+        let sealed = key
+            .seal(VAPID_CONTEXT, &plain)
+            .map_err(|_| "a secret could not be sealed")?;
+        sqlx::query("SELECT rmail.jmap_vapid_reseal($1, $2)")
+            .bind(plain.as_str())
+            .bind(sealed)
+            .execute(pool)
+            .await
+            .map_err(database)?;
+    }
+    Ok(1)
+}
+
 /// RFC 8292 `vapid t=<JWT>, k=<key>` for a POST to `url`: ES256, `aud` the
 /// URL's origin, `exp` [`VAPID_LIFETIME`] after `now`.
 pub(crate) fn vapid_authorization(

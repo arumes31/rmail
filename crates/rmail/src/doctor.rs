@@ -129,6 +129,7 @@ pub async fn run(inputs: &Inputs) -> Vec<Finding> {
             .hint("Fix the variable named above (see rmail.compose.env.example)."),
     }];
     findings.push(database(inputs.pool.as_ref()).await);
+    findings.push(secrets(inputs.pool.as_ref()).await);
     findings.extend(tls(inputs).await);
     findings.extend(dns(inputs).await);
     findings.extend(disks(inputs));
@@ -533,6 +534,48 @@ async fn sidecars() -> Vec<Finding> {
     vec![rspamd, clamav, redis]
 }
 
+/// Secrets at rest: a key is configured, and nothing stored before it is
+/// still plaintext (counted, never shown).
+async fn secrets(pool: Option<&PgPool>) -> Finding {
+    let plaintext = match pool {
+        Some(pool) => {
+            tokio::time::timeout(DB_TIMEOUT, crate::secret_box::legacy_plaintext(pool, false))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
+        None => None,
+    };
+    secrets_finding(crate::secret_box::configured(), plaintext)
+}
+
+fn secrets_finding(
+    configured: Result<bool, crate::secret_box::SecretError>,
+    plaintext: Option<usize>,
+) -> Finding {
+    const CHECK: &str = "Secret key";
+    match (configured, plaintext) {
+        (Err(error), _) => finding(CHECK, "fail", error.to_string())
+            .hint("Fix the file named by RMAIL_SECRET_KEY_FILE (32 bytes, mode 600)."),
+        (Ok(true), Some(count)) if count > 0 => finding(
+            CHECK,
+            "warn",
+            format!("configured, but {count} stored secret(s) are still plaintext"),
+        )
+        .hint("Restart rmail: it seals them at startup."),
+        (Ok(true), _) => finding(CHECK, "ok", "configured"),
+        (Ok(false), count) => finding(
+            CHECK,
+            "warn",
+            format!(
+                "RMAIL_SECRET_KEY_FILE is not set: secrets are stored as plaintext ({} now)",
+                count.map_or_else(|| "unknown".to_owned(), |count| count.to_string())
+            ),
+        )
+        .hint("Create a key (openssl rand -base64 32), set RMAIL_SECRET_KEY_FILE and restart."),
+    }
+}
+
 async fn alerting(pool: Option<&PgPool>) -> Finding {
     let stored = match pool {
         Some(pool) => tokio::time::timeout(
@@ -706,6 +749,24 @@ mod tests {
             "warn"
         );
         assert_eq!(database_finding(None, &known).status, "ok");
+    }
+
+    #[test]
+    fn secrets_need_a_key_and_no_plaintext_left() {
+        use crate::secret_box::SecretError;
+        assert_eq!(secrets_finding(Ok(true), Some(0)).status, "ok");
+        // The database is down: its own finding says so.
+        assert_eq!(secrets_finding(Ok(true), None).status, "ok");
+        let left = secrets_finding(Ok(true), Some(2));
+        assert_eq!(left.status, "warn");
+        assert!(left.detail.contains('2') && left.hint.contains("Restart"));
+        let keyless = secrets_finding(Ok(false), Some(3));
+        assert_eq!(keyless.status, "warn");
+        assert!(keyless.detail.contains("RMAIL_SECRET_KEY_FILE") && keyless.detail.contains('3'));
+        assert_eq!(
+            secrets_finding(Err(SecretError::Permissive), None).status,
+            "fail"
+        );
     }
 
     #[test]

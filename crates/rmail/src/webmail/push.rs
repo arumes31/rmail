@@ -23,13 +23,31 @@ const MAX_POSTS: usize = 8;
 const TTL_SECONDS: u32 = 3600;
 
 /// Register `endpoint` for `address`; false when the account already has
-/// [`MAX_DEVICES`] others.
+/// [`MAX_DEVICES`] others, or is no mailbox (any more).
 pub async fn subscribe(
     pool: &sqlx::PgPool,
     address: &str,
     endpoint: &str,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+    let mut tx = pool.begin().await?;
+    // Under the mailbox delete's address lock, like app passwords: one
+    // registration per mailbox at a time, so the count below holds (the
+    // statement after the lock sees every earlier one), and a late session
+    // of a deleted mailbox adds nothing that would outlive it.
+    let mailbox = address.to_ascii_lowercase();
+    crate::mailbox_admin::lock_address(&mut tx, &mailbox).await?;
+    // The mailboxes the push pass serves.
+    let exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM rmail.identity_recipient_users \
+         WHERE lower(address) = $1 AND redirect_only IS NOT TRUE)",
+    )
+    .bind(&mailbox)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !exists {
+        return Ok(false);
+    }
+    let subscribed = sqlx::query_scalar(
         "WITH added AS (\
            INSERT INTO rmail.webmail_push_subscriptions (address, endpoint) \
            SELECT $1, $2 WHERE (SELECT count(*) FROM rmail.webmail_push_subscriptions \
@@ -41,8 +59,10 @@ pub async fn subscribe(
     .bind(address)
     .bind(endpoint)
     .bind(MAX_DEVICES)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(subscribed)
 }
 
 pub async fn unsubscribe(
