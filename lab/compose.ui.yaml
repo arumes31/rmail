@@ -9,7 +9,7 @@ services:
         aliases: [mail.lab.test]
 
   ui:
-    image: mcr.microsoft.com/playwright:v1.65.1-noble
+    image: mcr.microsoft.com/playwright:v1.65.2-noble
     profiles: [test]
     init: true
     ipc: host
