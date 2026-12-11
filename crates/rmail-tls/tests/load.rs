@@ -36,7 +36,7 @@ fn fixture_from_params(root_params: CertificateParams, leaf_params: CertificateP
     let root_key = KeyPair::generate().unwrap();
     let root = root_params.self_signed(&root_key).unwrap().pem();
     let issuer = Issuer::from_params(&root_params, &root_key);
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = leaf_params.signed_by(&key, &issuer).unwrap().pem();
     let key = key.serialize_pem();
     let files = TlsFiles {

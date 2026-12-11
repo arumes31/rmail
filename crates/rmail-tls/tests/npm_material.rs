@@ -29,7 +29,7 @@ fn fixture() -> Fixture {
     root_params.serial_number = Some(1.into());
     let root_key = KeyPair::generate().unwrap();
     let root = root_params.self_signed(&root_key).unwrap();
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = params("localhost")
         .signed_by(&key, &Issuer::from_params(&root_params, &root_key))
         .unwrap();
