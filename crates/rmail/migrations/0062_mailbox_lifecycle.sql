@@ -5,9 +5,11 @@
 --    service) and those a delete left behind: webmail preferences (saved
 --    replies, signature, PGP key, trusted senders, folder policies), Web Push
 --    and JMAP push subscriptions, the mailbox's own allow/block lists and
---    IMAP annotations. A mailbox delete calls it, and so does a mailbox
---    creation: whatever a late session or a failed cleanup wrote for the old
---    mailbox is gone before the new one exists.
+--    IMAP annotations. A mailbox delete calls it, and so does the creation of
+--    a mailbox whose address had one before (rmail.mailbox_deleted): whatever
+--    a late session wrote for the old mailbox is gone before the new one
+--    exists. Records stored for an address that never had a mailbox (an
+--    import, an allow list made ahead) stay.
 -- 2. A delete reserves the address in rmail.mailbox_pending_cleanup until the
 --    service has moved the stored mail and removed the DAV, Sieve and
 --    quarantine data (mailbox_admin.rs); no mailbox or alias is created with
@@ -20,11 +22,22 @@ CREATE TABLE rmail.mailbox_pending_cleanup (
     -- The deleted row's home; '' when another mailbox still uses it.
     home text COLLATE "C" NOT NULL,
     deleted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    -- The instance doing the cleanup holds it until then (a lease, so no
+    -- transaction stays open across the file work).
+    claimed_until timestamptz,
     PRIMARY KEY (address, home)
 );
 REVOKE ALL ON rmail.mailbox_pending_cleanup FROM PUBLIC, rmail_app, rmail_dovecot;
--- The service lists the pending cleanups and ends one; only a delete adds one.
-GRANT SELECT, DELETE ON rmail.mailbox_pending_cleanup TO rmail_app;
+-- The service lists the pending cleanups, claims and ends one; only a delete
+-- adds one.
+GRANT SELECT, DELETE, UPDATE (claimed_until) ON rmail.mailbox_pending_cleanup TO rmail_app;
+
+-- Addresses whose mailbox was deleted and that have none since.
+CREATE TABLE rmail.mailbox_deleted (
+    address text COLLATE "C" PRIMARY KEY CHECK (address = lower(address)),
+    deleted_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON rmail.mailbox_deleted FROM PUBLIC, rmail_app, rmail_dovecot;
 
 CREATE FUNCTION rmail.mailbox_forget(p_address text)
 RETURNS void
@@ -65,14 +78,22 @@ BEGIN
             WHERE generation_id=gen.id AND home=deleted_home) THEN
         deleted_home:='';
     END IF;
-    PERFORM rmail.mailbox_forget(p_address);
     INSERT INTO rmail.mailbox_pending_cleanup(address,home)
         VALUES(lower(p_address),deleted_home) ON CONFLICT DO NOTHING;
+    -- The records are keyed by the lower-case address: they stay while a
+    -- mailbox stored in another case still has it.
+    IF NOT EXISTS (SELECT 1 FROM rmail.identity_users
+            WHERE generation_id=gen.id AND lower(address)=lower(p_address)) THEN
+        PERFORM rmail.mailbox_forget(p_address);
+        INSERT INTO rmail.mailbox_deleted(address) VALUES(lower(p_address))
+            ON CONFLICT DO NOTHING;
+    END IF;
     RETURN deleted_home;
 END $$;
 
--- Body copied from 0061; new: a reserved address is refused and a new
--- mailbox starts without records of an earlier one.
+-- Body copied from 0061; new: an address a mailbox has in another case or
+-- that is reserved is refused, and a new mailbox starts without records of
+-- an earlier one.
 CREATE OR REPLACE FUNCTION rmail.admin_mailbox_upsert(p_address text, p_name text,
     p_password_hash text, p_disabled boolean, p_redirect_to text,
     p_redirect_only boolean, p_domain_admin boolean)
@@ -122,13 +143,22 @@ BEGIN
     IF p_password_hash IS NULL AND NOT coalesce(p_redirect_only,false) THEN
         RAISE EXCEPTION USING ERRCODE='22023',MESSAGE='password required';
     END IF;
+    -- A mailbox stored in another case (an import) has this address and its
+    -- records: no second one, and nothing of it is forgotten below.
+    IF EXISTS (SELECT 1 FROM rmail.identity_users
+            WHERE generation_id=gen.id AND lower(address)=p_address) THEN
+        RAISE EXCEPTION USING ERRCODE='23505',MESSAGE='already exists';
+    END IF;
     -- Every native edit holds the activation row lock (admin_identity_generation),
     -- so a delete's reservation is either visible here or not made yet.
     IF EXISTS (SELECT 1 FROM rmail.mailbox_pending_cleanup WHERE address=p_address) THEN
         RAISE EXCEPTION USING ERRCODE='55006',
             MESSAGE='the address is reserved until the data of its deleted mailbox is removed';
     END IF;
-    PERFORM rmail.mailbox_forget(p_address);
+    DELETE FROM rmail.mailbox_deleted WHERE address=p_address;
+    IF FOUND THEN
+        PERFORM rmail.mailbox_forget(p_address);
+    END IF;
     n:=rmail.admin_identity_row(gen.import_id,1000001);
     INSERT INTO rmail.identity_users(generation_id,import_id,source_table_ordinal,
             source_row_ordinal,address,username,password,home,uid,domain_name,name,

@@ -897,40 +897,64 @@ async fn delete_mailbox(
 
 /// How often cleanups a delete could not finish are retried.
 const CLEANUP_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
+/// How long one instance holds a pending cleanup (after a crash in the
+/// middle of one, the next retry waits this long).
+const CLEANUP_LEASE: std::time::Duration = std::time::Duration::from_secs(900);
 
 impl MailboxAdminState {
     /// Archive the stored mail of the deleted mailbox `address` and remove
     /// its DAV, Sieve, ActiveSync and quarantine data, then end the
-    /// reservation of the address (migration 62). Under the address lock:
-    /// instances take turns, and the next one finds nothing to do. `Err`
-    /// keeps the reservation for [`Self::retry_cleanups`].
+    /// reservation of the address (migration 62). No transaction stays open
+    /// across the file work (the pool is small): a lease on the reservation
+    /// keeps other instances off it, and the reservation keeps a new owner
+    /// out until the files are gone. `Err` (failed, or another instance is at
+    /// it) keeps the reservation for [`Self::retry_cleanups`].
     async fn finish_cleanup(&self, address: &str) -> Result<(), ()> {
-        let mut tx = self.pool.begin().await.map_err(drop)?;
-        lock_address(&mut tx, address).await.map_err(drop)?;
-        let homes: Vec<String> =
-            sqlx::query_scalar("SELECT home FROM rmail.mailbox_pending_cleanup WHERE address = $1")
-                .bind(address)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(drop)?;
+        // shortcut: file work longer than the lease lets a second instance
+        // start over; use a session lock if a cleanup can take that long.
+        let homes: Vec<String> = sqlx::query_scalar(
+            "UPDATE rmail.mailbox_pending_cleanup \
+             SET claimed_until = clock_timestamp() + make_interval(secs => $2) \
+             WHERE address = $1 \
+               AND (claimed_until IS NULL OR claimed_until <= clock_timestamp()) \
+             RETURNING home",
+        )
+        .bind(address)
+        .bind(CLEANUP_LEASE.as_secs_f64())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(drop)?;
         if homes.is_empty() {
-            return Ok(());
-        }
-        // No mailbox is created with a reserved address, but an activated
-        // import may bring one: its mail is not the deleted mailbox's.
-        if find_mailbox(&mut *tx, address)
+            // Nothing pending, or claimed by another instance.
+            let claimed = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM rmail.mailbox_pending_cleanup WHERE address = $1)",
+            )
+            .bind(address)
+            .fetch_one(&self.pool)
             .await
-            .map_err(drop)?
-            .is_some()
-        {
-            eprintln!(
-                "rmail: {address} exists again; the stored data of its deleted mailbox is left in place"
-            );
-        } else {
+            .map_err(drop)?;
+            return if claimed { Err(()) } else { Ok(()) };
+        }
+        let removed = async {
+            // No mailbox is created with a reserved address, but an activated
+            // import may bring one: its mail is not the deleted mailbox's.
+            // An activation between this check and the rename below is not
+            // excluded (that would take the activation lock for the file work).
+            if find_mailbox(&self.pool, address)
+                .await
+                .map_err(drop)?
+                .is_some()
+            {
+                eprintln!(
+                    "rmail: {address} exists again; the stored data of its deleted mailbox is left in place"
+                );
+                return Ok(());
+            }
             let root = self.mail_root.clone();
             let home_roots = self.home_roots.clone();
             let cleanup = self.cleanup.clone();
             let target = address.to_owned();
+            let homes = homes.clone();
             let removed = tokio::task::spawn_blocking(move || {
                 archive_maildir(&root, &target)?;
                 for home in &homes {
@@ -939,16 +963,30 @@ impl MailboxAdminState {
                 remove_address_data(&cleanup, &target)
             })
             .await;
-            if !matches!(removed, Ok(Ok(()))) {
-                return Err(());
+            if matches!(removed, Ok(Ok(()))) {
+                Ok(())
+            } else {
+                Err(())
             }
         }
-        sqlx::query("DELETE FROM rmail.mailbox_pending_cleanup WHERE address = $1")
+        .await;
+        // Done: end the reservation. Failed: give the lease back for the retry.
+        let finish = match removed {
+            Ok(()) => {
+                "DELETE FROM rmail.mailbox_pending_cleanup WHERE address = $1 AND home = ANY($2)"
+            }
+            Err(()) => {
+                "UPDATE rmail.mailbox_pending_cleanup SET claimed_until = NULL \
+                 WHERE address = $1 AND home = ANY($2)"
+            }
+        };
+        sqlx::query(finish)
             .bind(address)
-            .execute(&mut *tx)
+            .bind(&homes)
+            .execute(&self.pool)
             .await
             .map_err(drop)?;
-        tx.commit().await.map_err(drop)
+        removed
     }
 
     /// Finish the cleanups of deleted mailboxes that are still pending (a
@@ -972,13 +1010,15 @@ impl MailboxAdminState {
         left
     }
 
-    /// [`Self::retry_cleanups`] at start and every [`CLEANUP_RETRY`].
+    /// [`Self::retry_cleanups`] at start and every [`CLEANUP_RETRY`]; what a
+    /// pass leaves pending shows as degraded (`mailbox_cleanup_pending`).
     pub async fn retry_cleanups_loop(
         self: Arc<Self>,
+        health: crate::ops_health::Health,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
         loop {
-            self.retry_cleanups().await;
+            health.set_mailbox_cleanup_pending(self.retry_cleanups().await > 0);
             tokio::select! {
                 changed = stop.changed() => {
                     if changed.is_err() || *stop.borrow() {

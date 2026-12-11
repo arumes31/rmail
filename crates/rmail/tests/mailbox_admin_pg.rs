@@ -1969,6 +1969,14 @@ async fn mailbox_lifecycle_postgres_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    // Stored ahead of the mailbox (an import): its creation keeps it.
+    let kept_prefs = "SELECT value ->> 'signature' FROM rmail.server_settings WHERE key = $1";
+    sqlx::query("INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)")
+        .bind("user-prefs:peer@life.test")
+        .bind(serde_json::json!({ "signature": "Kept" }))
+        .execute(&app)
+        .await
+        .unwrap();
     for body in [
         old,
         r#"{"address":"peer@life.test","password":"correct horse battery"}"#,
@@ -1976,6 +1984,12 @@ async fn mailbox_lifecycle_postgres_contract() {
         let (status, created) = call(&router, "POST", mailboxes, Some(body)).await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
     }
+    let kept: Option<String> = sqlx::query_scalar(kept_prefs)
+        .bind("user-prefs:peer@life.test")
+        .fetch_optional(&app)
+        .await
+        .unwrap();
+    assert_eq!(kept.as_deref(), Some("Kept"));
 
     // What the first owner of old@life.test leaves behind.
     let message = mail_root.join("life.test/old/Maildir/cur/1:2,S");
@@ -2046,8 +2060,21 @@ async fn mailbox_lifecycle_postgres_contract() {
     assert_eq!(state.retry_cleanups().await, 1);
     assert!(message.is_file());
 
-    // The retry finishes the cleanup and frees the address.
+    // The retry finishes the cleanup and frees the address, unless another
+    // instance holds it.
     std::fs::remove_file(&archive).unwrap();
+    let claim = |until: &'static str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE rmail.mailbox_pending_cleanup SET claimed_until = {until}"
+        )))
+        .execute(&app)
+    };
+    claim("clock_timestamp() + interval '1 hour'")
+        .await
+        .unwrap();
+    assert_eq!(state.retry_cleanups().await, 1);
+    assert!(message.is_file());
+    claim("NULL").await.unwrap();
     assert_eq!(state.retry_cleanups().await, 0);
     assert!(!mail_root.join("life.test/old").exists());
     assert_eq!(
@@ -2244,4 +2271,30 @@ async fn mailbox_lifecycle_postgres_contract() {
         stored().await.unwrap(),
         serde_json::json!(["@shop.example"])
     );
+
+    // An imported mailbox stored in mixed case, whose address was deleted
+    // once: a password change by its lower-case address is refused and
+    // forgets nothing of it (it is no new mailbox).
+    sqlx::raw_sql(
+        "UPDATE rmail.identity_users SET address='Old@life.test' WHERE address='old@life.test';
+         INSERT INTO rmail.mailbox_deleted(address) VALUES('old@life.test')",
+    )
+    .execute(&mut owner)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)")
+        .bind("user-prefs:old@life.test")
+        .bind(serde_json::json!({ "signature": "Kept" }))
+        .execute(&app)
+        .await
+        .unwrap();
+    let reset = r#"{"address":"old@life.test","password":"another horse battery"}"#;
+    let (status, refused) = call(&router, "POST", mailboxes, Some(reset)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let kept: Option<String> = sqlx::query_scalar(kept_prefs)
+        .bind("user-prefs:old@life.test")
+        .fetch_optional(&app)
+        .await
+        .unwrap();
+    assert_eq!(kept.as_deref(), Some("Kept"));
 }

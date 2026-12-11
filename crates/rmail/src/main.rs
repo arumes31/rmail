@@ -1103,7 +1103,11 @@ async fn serve() -> Result<(), String> {
             );
             // A delete whose cleanup failed keeps its address reserved until
             // this finishes it.
-            services.spawn(mailbox_admin.clone().retry_cleanups_loop(stop.subscribe()));
+            services.spawn(
+                mailbox_admin
+                    .clone()
+                    .retry_cleanups_loop(http_settings.health.clone(), stop.subscribe()),
+            );
             let admin_router = admin_router.merge(mailbox_admin.router());
             let admin_router = match std::env::var_os("DKIM_KEY_DIR") {
                 Some(dir) => admin_router.merge(

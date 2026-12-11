@@ -250,12 +250,13 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   sidecar that does not answer is printed as degraded and does not fail it.
 - **Degraded**: rmail serves mail but needs an operator when the certificate
   has expired or expires within 7 days, rspamd or ClamAV do not answer, the
-  file backup is overdue, or it runs without a secret key. `/readyz` still
+  file backup is overdue, it runs without a secret key, or the stored data
+  of a deleted mailbox cannot be removed. `/readyz` still
   answers 200 with `"status":"degraded"`; with the monitoring token
   (`Authorization: Bearer ...`) it adds `"degraded_reasons"`
   (`certificate_expired`, `certificate_expiring`, `rspamd_down`,
-  `clamav_down`, `backup_overdue`, `secrets_plaintext`), which are not shown
-  to anonymous callers;
+  `clamav_down`, `backup_overdue`, `secrets_plaintext`,
+  `mailbox_cleanup_pending`), which are not shown to anonymous callers;
   `/api/v1/monitoring/health` adds `degraded` and `degraded_reasons`, the
   metrics `rmail_degraded`, and the admin dashboard shows a banner.
 - **Admin notices** (always on, independent of the alerting settings): give
@@ -527,6 +528,10 @@ docker compose -f compose.yaml --env-file rmail.compose.env \
 docker compose -f compose.yaml --env-file rmail.compose.env \
   --profile tools run --rm import import-legacy /data /data/dav /data/sieve /data/quarantine
 ```
+
+Keep this order when upgrading in the middle of an import: the upgrade to
+schema version 62 removes, once, webmail settings and per-mailbox allow/block
+lists whose mailbox does not exist at that moment.
 
 Imported password hashes keep their cost (often SHA512-CRYPT with the default
 5000 rounds; rmail creates new ones with 100000). They are strengthened only
@@ -819,7 +824,11 @@ target and checks every hash.)
   contacts, filters, device partnerships). If the stored mail or those files
   cannot be removed (a full disk), the delete answers 500 and the address
   stays reserved: no mailbox or alias takes it until rmail has finished the
-  cleanup, which it retries at start and every five minutes.
+  cleanup, which it retries at start and every five minutes. While one is
+  pending rmail is degraded (`mailbox_cleanup_pending`); list them with
+  `SELECT * FROM rmail.mailbox_pending_cleanup` and, after removing
+  `data/domains/<domain>/<user>` and the address's DAV data by hand, free the
+  address with `DELETE FROM rmail.mailbox_pending_cleanup WHERE address = '...'`.
 
 ### DNS records missing
 
