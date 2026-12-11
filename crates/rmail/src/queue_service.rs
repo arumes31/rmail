@@ -575,39 +575,60 @@ impl QueueService {
         pass_on: Option<&Notify>,
         mut stop: watch::Receiver<bool>,
     ) {
-        use futures_util::StreamExt as _;
-        // A wake or poll starts the next cycle beside those still running: it
-        // takes the jobs that became due meanwhile, so they do not wait for a
-        // delivery that stalls (up to 30 minutes) in an earlier cycle.
+        use futures_util::{FutureExt as _, StreamExt as _};
+        // A wake or poll asks for one more cycle beside those still running:
+        // it takes the jobs that became due meanwhile, so they do not wait
+        // for a delivery that stalls (up to 30 minutes) in an earlier cycle.
+        // It starts once no cycle of this loop is listing the spool, so
+        // wakes during a listing cost one more listing, not one each.
         let slots = Slots::default();
         let mut cycles = futures_util::stream::FuturesUnordered::new();
-        'serve: while !*stop.borrow() {
-            let leader = match lock.lock().await.as_mut() {
-                Some(lock) => lock.acquire().await,
-                None => true,
-            };
-            // Not the leader: another instance works the shared spool.
-            if leader {
-                cycles.push(self.run_lane_once(crate::util::unix_now(), lane, &slots));
-            }
-            let poll = tokio::time::sleep(self.config.poll_interval);
-            tokio::pin!(poll);
-            loop {
-                tokio::select! {
-                    changed = stop.changed() => {
-                        if changed.is_err() || *stop.borrow() {
-                            break 'serve;
-                        }
-                    }
-                    Some(cycle) = cycles.next(), if !cycles.is_empty() => self.account(cycle),
-                    () = &mut poll => break,
-                    () = wake.notified() => {
-                        if let Some(pass_on) = pass_on {
-                            pass_on.notify_one();
-                        }
+        let mut poll = tokio::time::interval(self.config.poll_interval);
+        let mut rerun = false;
+        while !*stop.borrow() {
+            let mut start = false;
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() {
                         break;
                     }
                 }
+                Some(cycle) = cycles.next(), if !cycles.is_empty() => self.account(cycle),
+                _ = poll.tick() => rerun = true,
+                () = wake.notified() => {
+                    if let Some(pass_on) = pass_on {
+                        pass_on.notify_one();
+                    }
+                    rerun = true;
+                }
+                () = slots.listing_idle(), if rerun => start = true,
+            }
+            if !start {
+                continue;
+            }
+            rerun = false;
+            // The lock is a database round trip: the deliveries in flight
+            // keep moving meanwhile.
+            let acquire = async {
+                match lock.lock().await.as_mut() {
+                    Some(lock) => lock.acquire().await,
+                    None => true,
+                }
+            };
+            tokio::pin!(acquire);
+            let leader = loop {
+                tokio::select! {
+                    leader = &mut acquire => break leader,
+                    Some(cycle) = cycles.next(), if !cycles.is_empty() => self.account(cycle),
+                }
+            };
+            // Not the leader: another instance works the shared spool.
+            if leader {
+                // Boxed: keeps the huge cycle type out of this future.
+                cycles.push(
+                    self.run_lane_once(crate::util::unix_now(), lane, &slots)
+                        .boxed(),
+                );
             }
         }
         // As before, a stop lets the deliveries in flight finish.
@@ -1012,9 +1033,15 @@ mod tests {
     async fn a_stalled_first_attempt_does_not_delay_mail_published_afterwards() {
         // The outbound port is one for all hosts: a tarpit (accepts, never
         // greets) on 127.0.0.2 and a working server on 127.0.0.1 share it.
-        let tarpit = TcpListener::bind("127.0.0.2:0").await.unwrap();
+        // The port free on 127.0.0.2 may be taken on 127.0.0.1: try again.
+        let (tarpit, good) = loop {
+            let tarpit = TcpListener::bind("127.0.0.2:0").await.unwrap();
+            let port = tarpit.local_addr().unwrap().port();
+            if let Ok(good) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                break (tarpit, good);
+            }
+        };
         let port = tarpit.local_addr().unwrap().port();
-        let good = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         spawn_smtp_on(good, &["alice@example.test"]);
         let mut resolver = resolver();
         resolver
