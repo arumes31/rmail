@@ -1327,7 +1327,8 @@ impl MaildirSink {
                         part.starts_with("dmarc=fail")
                     })
                 });
-                match lists.for_mailbox(address, &senders) {
+                let claimed = crate::dkim::from_addresses(message);
+                match lists.for_mailbox(address, &senders, &claimed) {
                     Some(crate::sender_lists::ListKind::Allow) if forged => junk,
                     Some(crate::sender_lists::ListKind::Allow) => false,
                     Some(crate::sender_lists::ListKind::Block) => true,

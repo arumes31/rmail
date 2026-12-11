@@ -155,7 +155,7 @@ pub struct RecipientState {
 impl RecipientState {
     pub fn new(address: impl Into<String>) -> Result<Self, QueueError> {
         let address = address.into();
-        validate_recipient(&address)?;
+        validate_new_recipient(&address)?;
         Ok(Self {
             address,
             outcome: RecipientOutcome::Pending,
@@ -966,7 +966,23 @@ fn validate_recipient(address: &str) -> Result<(), QueueError> {
 /// Whether the queue takes `address` as a recipient: SMTP refuses anything
 /// else at RCPT instead of failing the whole message at DATA.
 pub fn valid_recipient(address: &str) -> bool {
-    validate_recipient(address).is_ok()
+    validate_new_recipient(address).is_ok()
+}
+
+/// [`validate_recipient`] plus a domain without empty labels (`a@.`), which
+/// could never be delivered. Jobs already spooled load without this check.
+fn validate_new_recipient(address: &str) -> Result<(), QueueError> {
+    validate_recipient(address)?;
+    let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
+    if domain
+        .strip_suffix('.')
+        .unwrap_or(domain)
+        .split('.')
+        .any(str::is_empty)
+    {
+        return Err(QueueError::InvalidAddress);
+    }
+    Ok(())
 }
 
 fn validate_address(address: &str) -> Result<(), QueueError> {
@@ -1300,6 +1316,12 @@ mod tests {
         assert!(valid_recipient("a/b@example.test"));
         assert!(!valid_recipient("postmaster"));
         assert!(!valid_recipient("<>"));
+        // A domain without a label could never be delivered.
+        for bad in ["bob@.", "bob@", "bob@a..test", "bob@.test"] {
+            assert!(!valid_recipient(bad), "{bad}");
+            assert!(RecipientState::new(bad).is_err(), "{bad}");
+        }
+        assert!(valid_recipient("bob@example.test."));
     }
 
     #[test]

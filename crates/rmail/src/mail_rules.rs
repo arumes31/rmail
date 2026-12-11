@@ -308,6 +308,8 @@ struct View<'a> {
     facts: &'a MessageFacts<'a>,
     fields: std::cell::OnceCell<Vec<(String, String)>>,
     from: std::cell::OnceCell<Option<String>>,
+    /// Every address-like token of every From field (lenient reading).
+    claimed: std::cell::OnceCell<Vec<String>>,
     names: std::cell::OnceCell<Vec<String>>,
 }
 
@@ -334,17 +336,28 @@ impl View<'_> {
     }
 }
 
-fn condition_matches(condition: &Condition, view: &View<'_>) -> bool {
+/// `lenient`: the rule can only restrict, so its sender conditions also
+/// match the lenient From reading (a From the strict parser refuses must not
+/// slip past a block). Any other rule gets the strict reading: a token in a
+/// display name must not earn a redirect, a header or a `stop`.
+fn condition_matches(condition: &Condition, view: &View<'_>, lenient: bool) -> bool {
     let facts = view.facts;
     match condition {
         Condition::Sender { value } => {
             let from = view
                 .from
                 .get_or_init(|| crate::dkim::from_address(facts.message));
+            let claimed: &[String] = if lenient {
+                view.claimed
+                    .get_or_init(|| crate::dkim::from_addresses(facts.message))
+            } else {
+                &[]
+            };
             facts
                 .sender
                 .into_iter()
                 .chain(from.as_deref())
+                .chain(claimed.iter().map(String::as_str))
                 .any(|s| address_matches(value, s))
         }
         Condition::Recipient { value } => {
@@ -378,11 +391,23 @@ pub fn evaluate(rules: &[Rule], facts: &MessageFacts<'_>) -> Outcome {
         facts,
         fields: Default::default(),
         from: Default::default(),
+        claimed: Default::default(),
         names: Default::default(),
     };
     let mut outcome = Outcome::default();
     for rule in rules.iter().filter(|r| r.enabled) {
-        if !rule.conditions.iter().all(|c| condition_matches(c, &view)) {
+        let restricts = !rule.stop
+            && rule.actions.iter().all(|action| {
+                matches!(
+                    action,
+                    Action::Reject { .. } | Action::Quarantine | Action::Junk
+                )
+            });
+        if !rule
+            .conditions
+            .iter()
+            .all(|c| condition_matches(c, &view, restricts))
+        {
             continue;
         }
         outcome.matched.push((rule.id, rule.name.clone()));
@@ -1037,10 +1062,37 @@ mod tests {
             let outcome = evaluate(&rules, &facts(message));
             assert!(outcome.junk, "{}", String::from_utf8_lossy(message));
         }
-        // Two From headers: the first one is displayed, so it is the one checked.
-        let two_from: &[u8] =
-            b"From: x@blocked.example\r\nFrom: ok@fine.example\r\nSubject: s\r\n\r\nbody\r\n";
-        assert!(evaluate(&rules, &facts(two_from)).reject.is_some());
+        // Every From address counts, also where the strict parser gives up:
+        // two From headers, two mailboxes, a raw 8-bit byte, headers only.
+        for message in [
+            &b"From: x@blocked.example\r\nFrom: ok@fine.example\r\nSubject: s\r\n\r\nbody\r\n"[..],
+            b"From: ok@fine.example, X <x@blocked.example>\r\n\r\nbody\r\n",
+            b"Subject: \xff\r\nFrom: x@blocked.example\r\n\r\nbody\r\n",
+            b"From: x@blocked.example\r\nSubject: no body\r\n",
+        ] {
+            let outcome = evaluate(&rules, &facts(message));
+            assert!(outcome.reject.is_some(), "{}", message.escape_ascii());
+        }
+        // A rule that does more than restrict reads From strictly: an
+        // address in a display name earns no `stop`, header or redirect.
+        let exe: &[u8] = b"From: \"a@partner.example\" <x@evil.example>\r\nContent-Type: application/octet-stream; name=x.exe\r\n\r\nMZ\r\n";
+        let trusted = |rest: &str| {
+            rule(&format!(
+                r#"{{"name":"partner","priority":1,"conditions":[{{"type":"sender","value":"partner.example"}}],{rest}}}"#
+            ))
+        };
+        for first in [
+            trusted(
+                r#""actions":[{"type":"add_header","name":"X-Trusted","value":"yes"}],"stop":true"#,
+            ),
+            trusted(r#""actions":[{"type":"redirect","to":["audit@example.test"]}]"#),
+            trusted(r#""actions":[{"type":"junk"}],"stop":true"#),
+        ] {
+            let outcome = evaluate(&[first, rules[0].clone()], &facts(exe));
+            assert_eq!(outcome.matched.len(), 1, "{:?}", outcome.matched);
+            assert!(outcome.junk && outcome.headers.is_empty());
+            assert_eq!(outcome.recipients(&recipients), recipients);
+        }
         // An encoded-word subject is matched decoded.
         let subject_rule = vec![rule(
             r#"{"name":"s","conditions":[{"type":"subject_contains","value":"invoice"}],"actions":[{"type":"junk"}]}"#,
