@@ -125,10 +125,12 @@ impl Lane {
 }
 
 /// What the overlapping cycles of one loop share: the ids being worked, so
-/// no job is delivered by two of them, and the delivery slots.
+/// no job is delivered by two of them, the delivery slots, and the turn to
+/// list the spool (one listing at a time).
 pub struct Slots {
     claimed: Claimed,
     deliveries: std::sync::Arc<tokio::sync::Semaphore>,
+    listing: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 type Claimed = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
@@ -138,15 +140,22 @@ impl Default for Slots {
         Self {
             claimed: Default::default(),
             deliveries: std::sync::Arc::new(tokio::sync::Semaphore::new(DELIVERY_CONCURRENCY)),
+            listing: Default::default(),
         }
     }
 }
 
 impl Slots {
-    fn is_claimed(&self, id: &str) -> bool {
+    /// Resolves once no cycle is listing the spool.
+    pub async fn listing_idle(&self) {
+        drop(self.listing.lock().await);
+    }
+
+    fn claimed(&self) -> std::collections::HashSet<String> {
         self.claimed
             .lock()
-            .is_ok_and(|claimed| claimed.contains(id))
+            .map(|claimed| claimed.clone())
+            .unwrap_or_default()
     }
 
     fn claim(&self, id: String) -> Option<Claim> {
@@ -222,18 +231,20 @@ where
     // Listing reads the spool directory and job files; keep it off the
     // async workers. Only heads are listed: a full job is loaded just before
     // it is used, so a cycle holds a few payloads, not every due one.
+    let listing_turn = slots.listing.clone().lock_owned().await;
     let listing = {
         let spool = spool.clone();
         let with_dsn = dsn.is_some();
+        // Taken before the spool is read: a job in flight in an overlapping
+        // cycle is left to it, and does not fill the bounded window either.
+        let claimed = slots.claimed();
         tokio::task::spawn_blocking(move || {
             spool.list_heads(limits.max_jobs_per_cycle, |job| {
-                if !lane.takes(job) {
+                if !lane.takes(job) || claimed.contains(&job.id) {
                     return false;
                 }
                 match job.state(now, policy) {
-                    QueueState::Pending | QueueState::Deferred => {
-                        job.next_attempt_at <= now && !job.held(now)
-                    }
+                    QueueState::Pending | QueueState::Deferred => is_due(job, now, policy),
                     QueueState::Delivered => true,
                     QueueState::Failed => with_dsn || failed_retention_over(job, now),
                 }
@@ -250,16 +261,8 @@ where
     let mut due = Vec::new();
     for (_, head) in listing.jobs {
         let state = head.state(now, policy);
-        if !matches!(state, QueueState::Pending | QueueState::Deferred)
-            || head.next_attempt_at > now
-            || head.held(now)
-        {
+        if !is_due(&head, now, policy) {
             summary.skipped += 1;
-            if slots.is_claimed(&head.id) {
-                // In flight in an overlapping cycle (it expired meanwhile):
-                // that cycle ends it.
-                continue;
-            }
             if state == QueueState::Delivered {
                 // Leftover from a crash between save and remove.
                 remove_job(spool, &head.id);
@@ -290,6 +293,7 @@ where
             None => summary.skipped += 1,
         }
     }
+    drop(listing_turn);
     // A few deliveries at once, each result saved as soon as it is in: a slow
     // or blackholed domain holds one slot, not the rest of the cycle. When
     // every slot is held by a stalled delivery the loop is full; that is
@@ -301,7 +305,10 @@ where
                 // The slot first: a job waiting for one holds no payload.
                 let permit = deliveries.acquire_owned().await.ok()?;
                 let job = load_job(spool, claim.id.clone()).await?;
-                Some((job, (claim, permit)))
+                // The head listed may be older than the job (saved by another
+                // cycle or changed by an admin while it waited for the slot).
+                let now = now.saturating_add(started.elapsed().as_secs());
+                (lane.takes(&job) && is_due(&job, now, policy)).then_some((job, (claim, permit)))
             }
         })
         .filter_map(std::future::ready)
@@ -384,7 +391,8 @@ where
             // A recipient that failed for good bounces now, not when the
             // slowest one ends (up to the queue expiry). Its failure is on
             // disk first, so a lost save cannot retry what was bounced;
-            // reported, it leaves the job.
+            // reported, it leaves the job. At-least-once: a crash or failed
+            // save after the publish can bounce it a second time.
             let failed = |recipient: &RecipientState| recipient.outcome == RecipientOutcome::Failed;
             if job.recipients.iter().any(failed)
                 && let Some(dsn) = dsn
@@ -416,6 +424,15 @@ where
         }
     }
     Ok(summary)
+}
+
+/// A job to deliver now: still open, its next attempt reached, not held.
+fn is_due(job: &QueueJob, now: u64, policy: QueuePolicy) -> bool {
+    matches!(
+        job.state(now, policy),
+        QueueState::Pending | QueueState::Deferred
+    ) && job.next_attempt_at <= now
+        && !job.held(now)
 }
 
 /// Deliveries run concurrently within one cycle.
@@ -712,7 +729,7 @@ mod tests {
         };
         let mut first = std::pin::pin!(cycle("stalled", true));
         // Run the first cycle up to its stalled delivery.
-        while !slots.is_claimed("stalled") {
+        while !slots.claimed().contains("stalled") {
             tokio::select! {
                 _ = &mut first => panic!("the first cycle must stall"),
                 () = tokio::task::yield_now() => {}
@@ -726,7 +743,72 @@ mod tests {
         assert_eq!((second.attempted, second.deferred), (1, 1));
         release.notify_one();
         assert_eq!(first.await.unwrap().attempted, 1);
-        assert!(!slots.is_claimed("stalled"));
+        assert!(slots.claimed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_rescheduled_after_the_listing_is_not_delivered() {
+        let (_root, spool) = make_spool();
+        spool.publish(&job("a-first")).unwrap();
+        spool.publish(&job("b-second")).unwrap();
+        let summary = run_cycle(&spool, policy(), limits(), 0, None, |job| {
+            assert_eq!(job.id, "a-first");
+            // As an overlapping cycle would: b-second was tried and deferred
+            // after this cycle listed it, before this cycle loads it.
+            let mut second = spool.load("b-second").unwrap();
+            second.schedule_next(0, policy()).unwrap();
+            spool.save(&second).unwrap();
+            async { Err(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(summary.attempted, 1);
+        assert_eq!(spool.load("b-second").unwrap().attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn claimed_jobs_do_not_fill_the_listing_window() {
+        let (_root, spool) = make_spool();
+        spool.publish(&job("a-stalled")).unwrap();
+        let slots = Slots::default();
+        let one = WorkerLimits {
+            max_jobs_per_cycle: 1,
+        };
+        let release = &tokio::sync::Notify::new();
+        let cycle = |stall: bool| {
+            run_lane(
+                &spool,
+                policy(),
+                one,
+                0,
+                None,
+                Lane::Fresh,
+                &slots,
+                move |_| async move {
+                    if stall {
+                        release.notified().await;
+                    }
+                    Err(())
+                },
+            )
+        };
+        let mut first = std::pin::pin!(cycle(true));
+        while !slots.claimed().contains("a-stalled") {
+            tokio::select! {
+                _ = &mut first => panic!("the first cycle must stall"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        // Sorted behind the claimed job, in a window of one.
+        spool.publish(&job("b-later")).unwrap();
+        let second = tokio::select! {
+            _ = &mut first => panic!("the first cycle must stall"),
+            second = cycle(false) => second.unwrap(),
+        };
+        assert_eq!(second.attempted, 1);
+        assert_eq!(spool.load("b-later").unwrap().attempts, 1);
+        release.notify_one();
+        first.await.unwrap();
     }
 
     #[tokio::test]
