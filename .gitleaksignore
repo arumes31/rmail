@@ -8,3 +8,4 @@ bbeecfb8448b926ce7c90e9bbe2813c8923d2a06:crates/rmail/tests/antispam_tls.rs:priv
 bbeecfb8448b926ce7c90e9bbe2813c8923d2a06:crates/rmail/tests/dav.rs:generic-api-key:100
 94fe7497f79cf5aa860f9d6cc64336a2e85497b4:crates/mailtron-config/tests/config.rs:generic-api-key:439
 94fe7497f79cf5aa860f9d6cc64336a2e85497b4:crates/mailtron/tests/legacy_http.rs:generic-api-key:23
+546bb74841faeb33ccf2839d86ce98d3e7704832:crates/rmail/src/admin_session.rs:generic-api-key:2462

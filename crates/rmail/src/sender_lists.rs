@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, Row};
 
+use crate::admin_audit::{Client, client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 
 const CACHE_TTL: Duration = Duration::from_secs(30);
@@ -208,28 +209,55 @@ impl SenderLists {
         }
     }
 
-    fn verdict(&self, owner: &str, ip: Option<IpAddr>, senders: &[String]) -> Option<ListKind> {
-        let entries = self.entries();
-        let mut found = None;
-        for (entry_owner, kind, pattern) in entries.iter() {
-            if entry_owner == owner && matches(pattern, ip, senders) {
-                if *kind == ListKind::Block {
-                    return Some(ListKind::Block);
-                }
-                found = Some(ListKind::Allow);
-            }
-        }
-        found
-    }
-
     /// Admin-wide verdict for a client IP and sender addresses (blocking).
     pub fn global(&self, ip: Option<IpAddr>, senders: &[String]) -> Option<ListKind> {
-        self.verdict("", ip, senders)
+        verdict(&self.entries(), "", ip, senders)
     }
 
-    /// One mailbox's safe/blocked-sender verdict (blocking).
-    pub fn for_mailbox(&self, mailbox: &str, senders: &[String]) -> Option<ListKind> {
-        self.verdict(&mailbox.to_ascii_lowercase(), None, senders)
+    /// One mailbox's safe/blocked-sender verdict (blocking). `claimed` are
+    /// addresses read leniently from `From:`: they can block, never make safe.
+    pub fn for_mailbox(
+        &self,
+        mailbox: &str,
+        senders: &[String],
+        claimed: &[String],
+    ) -> Option<ListKind> {
+        mailbox_verdict(
+            &self.entries(),
+            &mailbox.to_ascii_lowercase(),
+            senders,
+            claimed,
+        )
+    }
+}
+
+fn verdict(
+    entries: &[(String, ListKind, Pattern)],
+    owner: &str,
+    ip: Option<IpAddr>,
+    senders: &[String],
+) -> Option<ListKind> {
+    let mut found = None;
+    for (entry_owner, kind, pattern) in entries {
+        if entry_owner == owner && matches(pattern, ip, senders) {
+            if *kind == ListKind::Block {
+                return Some(ListKind::Block);
+            }
+            found = Some(ListKind::Allow);
+        }
+    }
+    found
+}
+
+fn mailbox_verdict(
+    entries: &[(String, ListKind, Pattern)],
+    owner: &str,
+    senders: &[String],
+    claimed: &[String],
+) -> Option<ListKind> {
+    match verdict(entries, owner, None, claimed) {
+        Some(ListKind::Block) => Some(ListKind::Block),
+        _ => verdict(entries, owner, None, senders),
     }
 }
 
@@ -292,10 +320,6 @@ struct NewEntry {
     pattern: String,
 }
 
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
-}
-
 macro_rules! authorize {
     ($state:expr, $headers:expr) => {
         if !$state.authorizer.authorize(&$headers) {
@@ -319,6 +343,7 @@ async fn list(
 
 async fn add(
     State(state): State<Arc<ListsAdminState>>,
+    client: Client,
     headers: HeaderMap,
     Json(entry): Json<NewEntry>,
 ) -> Response {
@@ -355,6 +380,15 @@ async fn add(
     match result {
         Ok(_) => {
             state.lists.invalidate();
+            crate::admin_audit::record(
+                &state.lists.pool,
+                &headers,
+                client_ip(client),
+                "lists.add",
+                &pattern,
+                json!({ "owner": owner, "kind": kind }),
+            )
+            .await;
             (
                 StatusCode::CREATED,
                 Json(json!({ "owner": owner, "kind": kind, "pattern": pattern })),
@@ -367,20 +401,32 @@ async fn add(
 
 async fn remove(
     State(state): State<Arc<ListsAdminState>>,
+    client: Client,
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
     authorize!(state, headers);
-    match sqlx::query("DELETE FROM rmail.sender_lists WHERE id = $1")
-        .bind(id)
-        .execute(&state.lists.pool)
-        .await
+    match sqlx::query_as::<_, (String, String, String)>(
+        "DELETE FROM rmail.sender_lists WHERE id = $1 RETURNING owner, kind, pattern",
+    )
+    .bind(id)
+    .fetch_optional(&state.lists.pool)
+    .await
     {
-        Ok(done) if done.rows_affected() == 1 => {
+        Ok(Some((owner, kind, pattern))) => {
             state.lists.invalidate();
+            crate::admin_audit::record(
+                &state.lists.pool,
+                &headers,
+                client_ip(client),
+                "lists.remove",
+                &pattern,
+                json!({ "owner": owner, "kind": kind }),
+            )
+            .await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(_) => reply(StatusCode::NOT_FOUND, "no such entry"),
+        Ok(None) => reply(StatusCode::NOT_FOUND, "no such entry"),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "lists unavailable"),
     }
 }
@@ -391,6 +437,27 @@ mod tests {
 
     fn senders(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_leniently_read_from_blocks_but_never_makes_safe() {
+        let entry = |kind, pattern| {
+            (
+                "u@here.example".to_owned(),
+                kind,
+                parse_pattern(pattern).unwrap().1,
+            )
+        };
+        let entries = [
+            entry(ListKind::Block, "spam@bad.example"),
+            entry(ListKind::Allow, "friend@ok.example"),
+        ];
+        // `From: friend@ok.example, spam@bad.example` with any envelope sender.
+        let envelope = senders(&["bounce@else.example"]);
+        let claimed = senders(&["friend@ok.example", "spam@bad.example"]);
+        let verdict = |claimed| mailbox_verdict(&entries, "u@here.example", &envelope, claimed);
+        assert_eq!(verdict(&claimed), Some(ListKind::Block));
+        assert_eq!(verdict(&claimed[..1]), None);
     }
 
     #[test]

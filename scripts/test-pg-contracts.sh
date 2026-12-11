@@ -10,7 +10,7 @@ PG_PORT=${PG_PORT:-55432}
 PG=rmail-contract-pg
 TESTS=${*:-"mailbox_admin_pg mx_pg admin_users_pg login_passdb_pg smtp_auth authority_entry_pg
   submission_limits_store_pg submission_relay_limits_pg passkeys_pg device_setup_pg
-  jmap_submission_pg instance_lock_pg webmail_push_pg"}
+  jmap_submission_pg instance_lock_pg webmail_push_pg jmap_push_pg"}
 
 hex() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
 BOOT=$(hex) MIG=$(hex) APP=$(hex) DOV=$(hex)

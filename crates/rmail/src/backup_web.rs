@@ -40,6 +40,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::admin_audit::reply;
 use crate::admin_auth::AdminAuthorizer;
 use crate::backup::{self, BackupLimits, Manifest};
 use crate::backup_restore;
@@ -61,6 +62,14 @@ fn existing_includes(data: &Path) -> Vec<&'static str> {
         .copied()
         .filter(|name| data.join(name).is_dir())
         .collect()
+}
+
+/// Whether a backup of `data` contains `dir`.
+pub fn covers(data: &Path, dir: &Path) -> bool {
+    dir.strip_prefix(data)
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .is_some_and(|top| INCLUDES.iter().any(|name| top.as_os_str() == *name))
 }
 
 /// Complete backups kept when `BACKUP_KEEP` is unset or invalid.
@@ -215,10 +224,6 @@ fn utc_stamp() -> String {
         s / 60 % 60,
         s % 60
     )
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 /// A full admin: the authorizer without the read-only markers the API layer
@@ -849,6 +854,16 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_covers_only_the_included_folders() {
+        let data = Path::new("/data");
+        assert!(covers(data, Path::new("/data/domains")));
+        assert!(covers(data, Path::new("/data/mail")));
+        assert!(!covers(data, Path::new("/data/vmail")));
+        assert!(!covers(data, Path::new("/srv/mail")));
+        assert!(!covers(data, data));
+    }
 
     #[derive(Default)]
     struct Outbox(Mutex<Vec<Vec<String>>>);

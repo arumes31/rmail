@@ -7,7 +7,9 @@
 //! is bound as associated data, so a value sealed for one purpose cannot be
 //! replayed as another. Values without the prefix are legacy plaintext and
 //! pass through [`open`] unchanged; without a key file [`seal`] stores
-//! plaintext (the previous behavior), so encryption is opt-in.
+//! plaintext (the server starts without one only with
+//! `RMAIL_ALLOW_PLAINTEXT_SECRETS=true`). Once a key is configured,
+//! [`legacy_plaintext`] seals what was stored before.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -173,6 +175,29 @@ impl SecretBox {
 /// [`SecretBox::mac_key`] of the configured key; `Ok(None)` without one.
 pub fn mac_key(context: &str) -> Result<Option<ring::hmac::Key>, SecretError> {
     Ok(global()?.map(|key| key.mac_key(context)))
+}
+
+/// How many stored secrets are plaintext (written before a key was
+/// configured): admin two-factor seeds, relay passwords and the VAPID
+/// private key. With `seal` and a configured key they are sealed in place
+/// first; running it again finds none. Counts only: no value is returned or
+/// logged.
+pub async fn legacy_plaintext(pool: &sqlx::PgPool, seal: bool) -> Result<usize, &'static str> {
+    let key = match seal {
+        true => global().map_err(|_| "the secret key is unusable")?,
+        false => None,
+    };
+    legacy_plaintext_with(pool, key).await
+}
+
+/// [`legacy_plaintext`] sealing with `key` (none: count only).
+pub async fn legacy_plaintext_with(
+    pool: &sqlx::PgPool,
+    key: Option<&SecretBox>,
+) -> Result<usize, &'static str> {
+    Ok(crate::admin_users::legacy_totp(pool, key).await?
+        + crate::relay_admin::legacy_passwords(pool, key).await?
+        + crate::jmap::legacy_vapid(pool, key).await?)
 }
 
 /// Open a stored value (sealed or legacy plaintext).

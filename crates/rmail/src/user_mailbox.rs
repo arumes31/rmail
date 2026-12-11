@@ -337,7 +337,12 @@ impl UserMailbox {
         for mut message in messages {
             let (source, folder, _) = self.shared_target(from).ok_or(MailboxError::NotFound)?;
             source.load_body(&folder, &mut message)?;
-            pairs.push((message.uid, self.append(to, &message.raw, &message.flags)?));
+            let uid = self.append(to, &message.raw, &message.flags)?;
+            if let Some(date) = crate::imap::parse_internal_date(&message.internal_date) {
+                // The copy is stored; a date that cannot be set keeps the copy time.
+                let _ = self.set_internal_date(to, uid, date);
+            }
+            pairs.push((message.uid, uid));
             copied.push(message.uid);
         }
         // For COPYUID (Mailbox::copy_mapped).
@@ -1238,8 +1243,16 @@ mod tests {
         );
         // COPY out of the share carries what bob can read into his INBOX.
         let uid = member.snapshot(shared).unwrap().unwrap().messages[0].uid;
+        let received = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        owner.set_internal_date("Archive", uid, received).unwrap();
         member.copy(shared, &[uid], "INBOX", false).unwrap();
         let copied = member.annotations("INBOX", None).unwrap();
         assert_eq!(copied.len(), 2, "{copied:?}");
+        // ... and keeps the received date.
+        let inbox = member.snapshot("INBOX").unwrap().unwrap();
+        assert_eq!(
+            inbox.messages.last().unwrap().internal_date,
+            "14-Nov-2023 22:13:20 +0000"
+        );
     }
 }

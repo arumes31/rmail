@@ -6,11 +6,7 @@
 //! - `ssl`: TLS certificates and keys (`server.crt`, `server.key`, `ca.crt`)
 //! - `queue`: durable mail queue spool directories
 //! - `quarantine`: quarantined messages and virus holds
-//! - `redis`: Redis persistent dumps (`dump.rdb`)
-//! - `webmail`: webmail session files and temporary attachments
-//! - `var/rspamd`: Rspamd custom maps, Bayes filter state, and fuzzy hashes
 //! - `instance-id`: persistent anonymous instance UUID
-//! - `server.ini`: legacy and import configuration file
 
 use std::fmt;
 use std::fs;
@@ -66,12 +62,7 @@ pub struct DataLayout {
     pub ssl: PathBuf,
     pub queue: PathBuf,
     pub quarantine: PathBuf,
-    pub redis: PathBuf,
-    pub webmail: PathBuf,
-    pub rspamd: PathBuf,
-    pub rspamd_maps: PathBuf,
     pub instance_id: PathBuf,
-    pub server_ini: PathBuf,
 }
 
 /// Summary produced after successful initialization.
@@ -93,18 +84,13 @@ impl DataLayout {
             ssl: root.join("ssl"),
             queue: root.join("queue"),
             quarantine: root.join("quarantine"),
-            redis: root.join("redis"),
-            webmail: root.join("webmail"),
-            rspamd: root.join("var").join("rspamd"),
-            rspamd_maps: root.join("var").join("rspamd").join("maps"),
             instance_id: root.join("instance-id"),
-            server_ini: root.join("server.ini"),
             root,
         }
     }
 
     /// List all directories that must exist in the `/data` hierarchy.
-    pub fn required_directories(&self) -> [&Path; 9] {
+    pub fn required_directories(&self) -> [&Path; 7] {
         [
             &self.root,
             &self.mail,
@@ -113,8 +99,6 @@ impl DataLayout {
             &self.ssl,
             &self.queue,
             &self.quarantine,
-            &self.redis,
-            &self.webmail,
         ]
     }
 
@@ -141,20 +125,7 @@ impl DataLayout {
             count += 1;
         }
 
-        // 2. Create Rspamd state and map directories
-        for dir in [&self.rspamd, &self.rspamd_maps] {
-            if !dir.exists() {
-                fs::create_dir_all(dir).map_err(|source| DataLayoutError::Io {
-                    path: dir.to_path_buf(),
-                    source,
-                })?;
-            } else if !dir.is_dir() {
-                return Err(DataLayoutError::NotADirectory(dir.to_path_buf()));
-            }
-            count += 1;
-        }
-
-        // 3. Apply restricted permissions on Unix
+        // 2. Apply restricted permissions on Unix
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -164,7 +135,7 @@ impl DataLayout {
             }
         }
 
-        // 4. Ensure persistent instance-id
+        // 3. Ensure persistent instance-id
         let id = self.ensure_instance_id()?;
 
         Ok(DataLayoutSummary {
@@ -174,40 +145,11 @@ impl DataLayout {
         })
     }
 
-    /// Verify that the layout directories exist and are accessible.
-    pub fn verify(&self) -> Result<(), DataLayoutError> {
-        if !self.root.is_dir() {
-            return Err(DataLayoutError::NotADirectory(self.root.clone()));
-        }
-        for dir in self.required_directories() {
-            if !dir.is_dir() {
-                return Err(DataLayoutError::NotADirectory(dir.to_path_buf()));
-            }
-        }
-        for dir in [&self.rspamd, &self.rspamd_maps] {
-            if !dir.is_dir() {
-                return Err(DataLayoutError::NotADirectory(dir.to_path_buf()));
-            }
-        }
-        if self.instance_id.exists() {
-            let id =
-                fs::read_to_string(&self.instance_id).map_err(|source| DataLayoutError::Io {
-                    path: self.instance_id.clone(),
-                    source,
-                })?;
-            let trimmed = id.trim();
-            if !is_valid_instance_id(trimmed) {
-                return Err(DataLayoutError::InvalidInstanceId(trimmed.to_string()));
-            }
-        }
-        Ok(())
-    }
-
     /// Read the existing instance ID or generate and persist a new one.
     ///
     /// Only a missing or empty file (the artifact of an interrupted legacy
     /// non-atomic write) is (re)generated. Non-empty invalid content is an
-    /// error, as in [`Self::verify`], so an operator-set ID is never replaced.
+    /// error, so an operator-set ID is never replaced.
     pub fn ensure_instance_id(&self) -> Result<String, DataLayoutError> {
         let io = |source| DataLayoutError::Io {
             path: self.instance_id.clone(),
@@ -234,6 +176,7 @@ impl DataLayout {
     }
 
     /// Read current instance ID if present.
+    #[cfg(test)]
     pub fn read_instance_id(&self) -> Option<String> {
         if let Ok(content) = fs::read_to_string(&self.instance_id) {
             let trimmed = content.trim();
@@ -320,7 +263,7 @@ mod tests {
 
         let summary = layout.initialize().expect("initialize data layout");
         assert_eq!(summary.root, temp.path());
-        assert!(summary.directories_created_or_verified >= 11);
+        assert!(summary.directories_created_or_verified >= 7);
         assert!(is_valid_instance_id(&summary.instance_id));
 
         // Verify that all directories exist
@@ -330,14 +273,7 @@ mod tests {
         assert!(layout.ssl.is_dir());
         assert!(layout.queue.is_dir());
         assert!(layout.quarantine.is_dir());
-        assert!(layout.redis.is_dir());
-        assert!(layout.webmail.is_dir());
-        assert!(layout.rspamd.is_dir());
-        assert!(layout.rspamd_maps.is_dir());
         assert!(layout.instance_id.is_file());
-
-        // Verify passes
-        layout.verify().expect("verify data layout");
 
         // Idempotent: running initialize again preserves existing instance ID
         let second = layout.initialize().expect("second initialize");

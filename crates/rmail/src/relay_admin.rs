@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 
+use crate::admin_audit::reply;
 use crate::admin_auth::AdminAuthorizer;
 use crate::smtp_routes::{SmtpAuth, SmtpRoute, SmtpRoutes};
 
@@ -91,6 +92,60 @@ async fn load_stored(pool: &PgPool) -> Result<Stored, sqlx::Error> {
         .unwrap_or_default())
 }
 
+/// How many stored relay passwords are plaintext (written before a secret
+/// key was configured); with `key` they are sealed in place. See
+/// [`crate::secret_box::legacy_plaintext`].
+pub(crate) async fn legacy_passwords(
+    pool: &PgPool,
+    key: Option<&crate::secret_box::SecretBox>,
+) -> Result<usize, &'static str> {
+    let database = |_| "the database is unavailable";
+    let Some((mut value, revision)) = sqlx::query_as::<_, (serde_json::Value, i64)>(
+        "SELECT value, revision FROM rmail.server_settings WHERE key = $1",
+    )
+    .bind(KEY)
+    .fetch_optional(pool)
+    .await
+    .map_err(database)?
+    else {
+        return Ok(0);
+    };
+    let mut found = 0;
+    let routes = value.get_mut("routes").and_then(|r| r.as_array_mut());
+    for route in routes.into_iter().flatten() {
+        let Some(password) = route.get_mut("password") else {
+            continue;
+        };
+        let Some(plain) = password
+            .as_str()
+            .filter(|p| !p.is_empty() && !crate::secret_box::is_sealed(p))
+        else {
+            continue;
+        };
+        found += 1;
+        if let Some(key) = key {
+            let sealed = key
+                .seal(SECRET_CONTEXT, plain)
+                .map_err(|_| "a secret could not be sealed")?;
+            *password = sealed.into();
+        }
+    }
+    if found > 0 && key.is_some() {
+        // Only the revision read above: a save since then sealed its own.
+        sqlx::query(
+            "UPDATE rmail.server_settings SET value = $2, revision = revision + 1,
+                updated_at = CURRENT_TIMESTAMP WHERE key = $1 AND revision = $3",
+        )
+        .bind(KEY)
+        .bind(value)
+        .bind(revision)
+        .execute(pool)
+        .await
+        .map_err(database)?;
+    }
+    Ok(found)
+}
+
 /// Fill `shared` from the database (startup).
 pub async fn load(pool: &PgPool, shared: &SharedRoutes) -> Result<(), &'static str> {
     // Retried while the database starts, like the other startup settings.
@@ -131,10 +186,6 @@ impl RelayAdmin {
             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
             .with_state(self)
     }
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 async fn show(State(state): State<Arc<RelayAdmin>>, headers: HeaderMap) -> Response {

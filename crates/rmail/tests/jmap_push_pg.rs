@@ -631,7 +631,8 @@ async fn jmap_push_postgres_contract() {
     for _ in 0..200 {
         paused = sqlx::query_as::<_, (f64, Option<String>)>(
             "SELECT extract(epoch FROM paused_until - clock_timestamp())::float8, pushed
-             FROM rmail.jmap_push_subscriptions WHERE id = $1 AND paused_until IS NOT NULL",
+             FROM rmail.jmap_push_subscriptions
+             WHERE id = $1 AND paused_until IS NOT NULL AND pushed IS NULL",
         )
         .bind(&bob_sub)
         .fetch_optional(&app)

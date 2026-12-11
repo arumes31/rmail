@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 
+use crate::admin_audit::{Client, client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 
 const KEY: &str = "greylisting";
@@ -360,10 +361,6 @@ impl Greylist {
 
 type AdminState = (Arc<Greylist>, Arc<dyn AdminAuthorizer + Send + Sync>);
 
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
-}
-
 async fn show(State((greylist, authorizer)): State<AdminState>, headers: HeaderMap) -> Response {
     if !authorizer.authorize(&headers) {
         return reply(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -389,6 +386,7 @@ async fn show(State((greylist, authorizer)): State<AdminState>, headers: HeaderM
 
 async fn update(
     State((greylist, authorizer)): State<AdminState>,
+    client: Client,
     headers: HeaderMap,
     Json(settings): Json<GreylistSettings>,
 ) -> Response {
@@ -410,7 +408,7 @@ async fn update(
             revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
     )
     .bind(KEY)
-    .bind(value)
+    .bind(&value)
     .execute(&greylist.pool)
     .await;
     if saved.is_err() {
@@ -419,6 +417,15 @@ async fn update(
     if let Ok(mut current) = greylist.settings.lock() {
         *current = settings;
     }
+    crate::admin_audit::record(
+        &greylist.pool,
+        &headers,
+        client_ip(client),
+        "greylisting.settings",
+        KEY,
+        value,
+    )
+    .await;
     Json(settings).into_response()
 }
 

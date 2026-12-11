@@ -177,8 +177,13 @@ function tdNextDue(due, repeat) {
   if (repeat === "daily") d.setDate(d.getDate() + 1);
   else if (repeat === "weekdays") { do d.setDate(d.getDate() + 1); while (d.getDay() === 0 || d.getDay() === 6); }
   else if (repeat === "weekly") d.setDate(d.getDate() + 7);
-  else if (repeat === "monthly") d.setMonth(d.getMonth() + 1);
-  else d.setFullYear(d.getFullYear() + 1);
+  else {
+    const day = d.getDate();
+    if (repeat === "monthly") d.setMonth(d.getMonth() + 1);
+    else d.setFullYear(d.getFullYear() + 1);
+    // Jan 31 + 1 month lands in March: back to the last day of the month meant.
+    if (d.getDate() !== day) d.setDate(0);
+  }
   return wallTime(d).slice(0, 10);
 }
 

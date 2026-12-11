@@ -161,6 +161,7 @@ async fn serve() -> Result<(), String> {
             config.tls.as_ref().map(|tls| tls.cert_file.clone()),
             rmail::ops_health::Backup::from_lookup(|key| std::env::var(key).ok()),
         ),
+        queue: rmail::queue_spool::QueueSpool::create(&layout.queue).ok(),
     };
     let pool = PgPoolOptions::new()
         .max_connections(5)
@@ -461,6 +462,10 @@ async fn serve() -> Result<(), String> {
                 stop.subscribe(),
             ));
         }
+        // Everything that publishes to the spool uses the queue worker's
+        // policy, or its mail would ignore QUEUE_EXPIRY_SECS.
+        let queue_policy = rmail::queue_service::policy_from_env()
+            .map_err(|error| format!("invalid outbound queue configuration: {error}"))?;
         // Held spam lives in /data/quarantine; releases go back to the queue.
         let quarantine_store = std::sync::Arc::new(
             rmail::quarantine_store::QuarantineStore::open(
@@ -469,7 +474,7 @@ async fn serve() -> Result<(), String> {
                     rmail::alias_forward::QueueForwarder::new(
                         rmail::queue_spool::QueueSpool::create(&layout.queue)
                             .map_err(|_| "cannot open the queue spool for quarantine releases")?,
-                        rmail::queue_spool::QueuePolicy::default(),
+                        queue_policy,
                     )
                     .map_err(|_| "invalid quarantine release policy")?,
                 ),
@@ -480,14 +485,32 @@ async fn serve() -> Result<(), String> {
         // Sealed secrets (relay passwords, admin TOTP) need a readable key file.
         // Without one they sit in the database and its backups as plaintext,
         // so starting without it takes an explicit opt-out (labs and tests).
-        if !rmail::secret_box::configured()
+        if rmail::secret_box::configured()
             .map_err(|error| format!("RMAIL_SECRET_KEY_FILE is unusable: {error}"))?
         {
-            match std::env::var("RMAIL_ALLOW_PLAINTEXT_SECRETS").as_deref() {
-                Ok("true") => eprintln!(
-                    "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds and relay \
-                     passwords are stored in the database (and its backups) as plaintext"
+            // Secrets stored before the key existed: seal them now.
+            match rmail::secret_box::legacy_plaintext(&pool, true).await {
+                Ok(0) => {}
+                Ok(sealed) => {
+                    eprintln!("rmail: sealed {sealed} stored secret(s) that were plaintext")
+                }
+                Err(error) => eprintln!(
+                    "rmail: WARNING: stored plaintext secrets were not sealed ({error}); \
+                     the next start tries again"
                 ),
+            }
+        } else {
+            match std::env::var("RMAIL_ALLOW_PLAINTEXT_SECRETS").as_deref() {
+                Ok("true") => {
+                    eprintln!(
+                        "rmail: WARNING: RMAIL_SECRET_KEY_FILE is not set; admin TOTP seeds, \
+                         relay passwords, the VAPID private key, the alert webhook and push \
+                         subscription URLs are stored in the database (and its backups) as \
+                         plaintext"
+                    );
+                    // Shown as degraded (`secrets_plaintext`) and by the doctor.
+                    http_settings.health.set_plaintext_secrets();
+                }
                 Err(_) | Ok("") | Ok("false") => {
                     return Err("RMAIL_SECRET_KEY_FILE is required (create the key with \
                          `openssl rand -base64 32`); RMAIL_ALLOW_PLAINTEXT_SECRETS=true starts \
@@ -539,7 +562,7 @@ async fn serve() -> Result<(), String> {
                     rmail::alias_forward::QueueForwarder::new(
                         rmail::queue_spool::QueueSpool::create(&layout.queue)
                             .map_err(|_| "cannot open the queue spool for digests")?,
-                        rmail::queue_spool::QueuePolicy::default(),
+                        queue_policy,
                     )
                     .map_err(|_| "invalid digest queue policy")?,
                 ),
@@ -992,7 +1015,7 @@ async fn serve() -> Result<(), String> {
                 spool: spool.clone(),
                 daily,
                 dovecot: dovecot_stats.clone(),
-                policy: rmail::queue_spool::QueuePolicy::default(),
+                policy: queue_policy,
                 redis,
                 connections: Some(connections.clone()),
                 tls,
@@ -1059,32 +1082,38 @@ async fn serve() -> Result<(), String> {
                 )
                 .router(),
             );
-            let admin_router = admin_router.merge(
-                std::sync::Arc::new(
-                    rmail::mailbox_admin::MailboxAdminState::new(
-                        pool.clone(),
-                        dkim_authorizer.clone(),
-                        layout.mail.clone(),
-                        home_delivery
-                            .as_ref()
-                            .map(|home| home.roots.clone())
-                            .unwrap_or_default(),
-                    )
-                    // Deleting a mailbox also removes its calendars, contacts, shares,
-                    // filters and quarantine entries.
-                    .with_cleanup(
-                        Some(layout.root.join("dav")),
-                        std::env::var_os("SIEVE_STORE_DIR").map(std::path::PathBuf::from),
-                        Some(quarantine_store.clone()),
-                    )
-                    // "Sign out everywhere" ends the mailbox's webmail sessions.
-                    .with_sessions(users.clone())
-                    // "Sign in as this user" needs an admin account session.
-                    .with_admin_sessions(admin_sessions.clone())
-                    .with_device_setup(device_setup.clone()),
+            let mailbox_admin = std::sync::Arc::new(
+                rmail::mailbox_admin::MailboxAdminState::new(
+                    pool.clone(),
+                    dkim_authorizer.clone(),
+                    layout.mail.clone(),
+                    home_delivery
+                        .as_ref()
+                        .map(|home| home.roots.clone())
+                        .unwrap_or_default(),
                 )
-                .router(),
+                // Deleting a mailbox also removes its calendars, contacts, shares,
+                // filters, quarantine entries and device partnerships.
+                .with_cleanup(
+                    Some(layout.root.join("dav")),
+                    std::env::var_os("SIEVE_STORE_DIR").map(std::path::PathBuf::from),
+                    Some(quarantine_store.clone()),
+                )
+                .with_activesync_state(layout.root.join("activesync"))
+                // "Sign out everywhere" ends the mailbox's webmail sessions.
+                .with_sessions(users.clone())
+                // "Sign in as this user" needs an admin account session.
+                .with_admin_sessions(admin_sessions.clone())
+                .with_device_setup(device_setup.clone()),
             );
+            // A delete whose cleanup failed keeps its address reserved until
+            // this finishes it.
+            services.spawn(
+                mailbox_admin
+                    .clone()
+                    .retry_cleanups_loop(http_settings.health.clone(), stop.subscribe()),
+            );
+            let admin_router = admin_router.merge(mailbox_admin.router());
             let admin_router = match std::env::var_os("DKIM_KEY_DIR") {
                 Some(dir) => admin_router.merge(
                     std::sync::Arc::new(rmail::dkim_admin::DkimAdminState::new(
@@ -1110,6 +1139,7 @@ async fn serve() -> Result<(), String> {
                 layout.root.join("migration"),
                 layout.mail.clone(),
                 gate_authorizer.clone(),
+                pool.clone(),
             )
             .map_err(|_| "cannot open the migration job store")?;
             services.spawn(migration.clone().run_loop(stop.subscribe()));
@@ -1159,16 +1189,13 @@ async fn serve() -> Result<(), String> {
             let alert_mailer: std::sync::Arc<
                 dyn rmail::alias_forward::AliasForwarder + Send + Sync,
             > = std::sync::Arc::new(
-                rmail::alias_forward::QueueForwarder::new(
-                    spool.clone(),
-                    rmail::queue_spool::QueuePolicy::default(),
-                )
-                .map_err(|_| "invalid alert queue policy".to_string())?,
+                rmail::alias_forward::QueueForwarder::new(spool.clone(), queue_policy)
+                    .map_err(|_| "invalid alert queue policy".to_string())?,
             );
             let alerting = std::sync::Arc::new(rmail::alerting::AlertState::new(
                 rmail::alerting::AlertSources {
                     spool: spool.clone(),
-                    policy: rmail::queue_spool::QueuePolicy::default(),
+                    policy: queue_policy,
                     data_root: Some(http_settings.storage_path.clone()),
                     certificate_file: http_settings.certificate_file.clone(),
                     filter: Some(rmail::mx::ContentFilter::from_lookup(|key| {
@@ -1228,6 +1255,22 @@ async fn serve() -> Result<(), String> {
                     }
                 },
             };
+            // A backup that leaves the mail out would still count as good.
+            if std::env::var_os("BACKUP_DIR").is_some() {
+                if !rmail::backup_web::covers(&layout.root, &layout.mail) {
+                    return Err(format!(
+                        "BACKUP_DIR backs up only folders of the data directory; the mail directory {} is not one of them",
+                        layout.mail.display()
+                    ));
+                }
+                for key in ["SIEVE_STORE_DIR", "DKIM_KEY_DIR"] {
+                    if let Some(dir) = std::env::var_os(key)
+                        && !rmail::backup_web::covers(&layout.root, std::path::Path::new(&dir))
+                    {
+                        eprintln!("rmail: WARNING: {key} is outside the file backup (BACKUP_DIR)");
+                    }
+                }
+            }
             let admin_router = admin_router
                 .merge(api_tokens.clone().router(gate_authorizer.clone()))
                 .merge(rmail::dmarc_report::admin_router(gate_authorizer.clone()))
@@ -1400,11 +1443,8 @@ async fn serve() -> Result<(), String> {
         > = if alias_store.is_some() {
             let spool = rmail::queue_spool::QueueSpool::create(&layout.queue)
                 .map_err(|_| "cannot open the alias forwarding queue spool".to_string())?;
-            let forwarder = rmail::alias_forward::QueueForwarder::new(
-                spool,
-                rmail::queue_spool::QueuePolicy::default(),
-            )
-            .map_err(|_| "invalid alias forwarding policy".to_string())?;
+            let forwarder = rmail::alias_forward::QueueForwarder::new(spool, queue_policy)
+                .map_err(|_| "invalid alias forwarding policy".to_string())?;
             Some(std::sync::Arc::new(forwarder))
         } else {
             None
@@ -1723,7 +1763,7 @@ async fn serve() -> Result<(), String> {
                 let spool = rmail::alias_forward::QueueForwarder::new(
                     rmail::queue_spool::QueueSpool::create(&layout.queue)
                         .map_err(|_| "cannot open the queue spool for security alerts")?,
-                    rmail::queue_spool::QueuePolicy::default(),
+                    queue_policy,
                 )
                 .map_err(|_| "invalid security alert queue policy")?;
                 let spool: std::sync::Arc<dyn rmail::alias_forward::AliasForwarder + Send + Sync> =
@@ -1928,16 +1968,8 @@ async fn healthcheck(target: Option<&str>) -> Result<(), String> {
         "disk" | "free-space" => rmail::ops_checks::healthcheck_disk(),
         "quota" | "user-quota" => rmail::ops_checks::healthcheck_quota(),
         "syslog" => rmail::syslog::healthcheck().await,
-        "cron" => {
-            println!("healthcheck cron: ok");
-            Ok(())
-        }
-        "p0f" => {
-            println!("healthcheck p0f: ok");
-            Ok(())
-        }
         other => Err(format!(
-            "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, sieve, clamav, rspamd, redis, cron, p0f"
+            "unknown healthcheck target '{other}'; supported targets: server, http, database, smtp, submission, smtps, imap, imaps, sieve, clamav, rspamd, redis, dnsbl, disk, quota, syslog"
         )),
     }
 }

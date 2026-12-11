@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 
+use crate::admin_audit::{client_ip, reply};
 use crate::admin_auth::AdminAuthorizer;
 use crate::admin_session::{AdminUserLookup, SessionStore};
 use crate::failure_throttle::FailureThrottle;
@@ -340,15 +341,7 @@ fn parse_networks(networks: &[String]) -> Result<RelayAcl, String> {
         .map(RelayAcl::new)
 }
 
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
-}
-
 type Client = Option<axum::Extension<crate::http_guard::ClientAddr>>;
-
-fn client_ip(client: Client) -> Option<IpAddr> {
-    client.map(|axum::Extension(crate::http_guard::ClientAddr(ip))| ip)
-}
 
 async fn settings(
     State(state): State<Arc<SecurityState>>,

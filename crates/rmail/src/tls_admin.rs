@@ -144,7 +144,7 @@ impl TlsUploader {
             &self.files.policy,
         )
         .map_err(|_| TlsAdminError::InvalidPem)?;
-        let fingerprint = hex(&validated.fingerprint());
+        let fingerprint = crate::util::hex(&validated.fingerprint());
 
         let _guard = self
             .write_lock
@@ -202,16 +202,6 @@ fn io_error(error: std::io::Error) -> TlsAdminError {
         std::io::ErrorKind::InvalidInput => TlsAdminError::Symlink,
         _ => TlsAdminError::Io,
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    out
 }
 
 pub struct TlsAdminState {

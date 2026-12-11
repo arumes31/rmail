@@ -1,6 +1,8 @@
 //! Bounce/DSN generation for terminal queue jobs.
 //!
-//! A failed job yields one RFC 3464 report per undelivered recipient. Reports
+//! A failed job yields one RFC 3464 report per undelivered recipient; a job
+//! still being retried yields one per recipient that already failed for good,
+//! so that bounce does not wait for the slowest recipient. Reports
 //! are addressed to the original envelope sender, use the failed recipient in
 //! `Final-Recipient`, carry only the original headers, and are published as new
 //! `queue_spool` jobs with the configured postmaster as envelope sender.
@@ -179,19 +181,29 @@ impl From<QueueError> for DsnError {
     }
 }
 
-/// Render one DSN per undelivered recipient of a terminal job. Returns an empty
-/// vector for jobs that are not `Failed` or have no undelivered recipients.
+/// Render one DSN per undelivered recipient of a terminal (`Failed`) job, or
+/// per already failed recipient of a job that is still being retried.
 pub fn build_dsns(
     job: &QueueJob,
     now: u64,
     queue_policy: QueuePolicy,
     dsn: &DsnPolicy,
 ) -> Result<Vec<Vec<u8>>, DsnError> {
+    Ok(failure_reports(job, now, queue_policy, dsn)?
+        .into_iter()
+        .map(|(_, report)| report)
+        .collect())
+}
+
+fn failure_reports<'a>(
+    job: &'a QueueJob,
+    now: u64,
+    queue_policy: QueuePolicy,
+    dsn: &DsnPolicy,
+) -> Result<Vec<(&'a str, Vec<u8>)>, DsnError> {
     dsn.validate()?;
-    if job.state(now, queue_policy) != QueueState::Failed {
-        return Ok(Vec::new());
-    }
-    reports(job, now, dsn, BounceAction::Failed)
+    let terminal = job.state(now, queue_policy) == QueueState::Failed;
+    reports(job, now, dsn, BounceAction::Failed, terminal)
 }
 
 /// Render one "delayed" DSN (RFC 3464 `Action: delayed`, not final) per
@@ -201,16 +213,30 @@ pub fn build_delay_dsns(
     now: u64,
     dsn: &DsnPolicy,
 ) -> Result<Vec<Vec<u8>>, DsnError> {
-    dsn.validate()?;
-    reports(job, now, dsn, BounceAction::Delayed)
+    Ok(delay_reports(job, now, dsn)?
+        .into_iter()
+        .map(|(_, report)| report)
+        .collect())
 }
 
-fn reports(
-    job: &QueueJob,
+fn delay_reports<'a>(
+    job: &'a QueueJob,
+    now: u64,
+    dsn: &DsnPolicy,
+) -> Result<Vec<(&'a str, Vec<u8>)>, DsnError> {
+    dsn.validate()?;
+    reports(job, now, dsn, BounceAction::Delayed, false)
+}
+
+/// Each report with the recipient it is about. `terminal`: the job has ended,
+/// so its still-open recipients are reported as expired.
+fn reports<'a>(
+    job: &'a QueueJob,
     now: u64,
     dsn: &DsnPolicy,
     action: BounceAction,
-) -> Result<Vec<Vec<u8>>, DsnError> {
+    terminal: bool,
+) -> Result<Vec<(&'a str, Vec<u8>)>, DsnError> {
     if job.sender == "<>" {
         // A null reverse-path must not receive a bounce (RFC 5321).
         return Ok(Vec::new());
@@ -255,6 +281,9 @@ fn reports(
             ),
             BounceAction::Delayed => continue,
             BounceAction::Failed if recipient.outcome == RecipientOutcome::Delivered => continue,
+            BounceAction::Failed if recipient.outcome != RecipientOutcome::Failed && !terminal => {
+                continue;
+            }
             BounceAction::Failed if recipient.outcome != RecipientOutcome::Failed => {
                 ("4.4.7".to_owned(), "delivery time expired".to_owned())
             }
@@ -297,7 +326,7 @@ fn reports(
                 BounceError::InvalidLimits => DsnError::InvalidPolicy,
                 _ => DsnError::Render,
             })?;
-        reports.push(report);
+        reports.push((recipient.address.as_str(), report));
     }
     Ok(reports)
 }
@@ -311,7 +340,7 @@ pub fn enqueue_dsns(
     queue_policy: QueuePolicy,
     dsn: &DsnPolicy,
 ) -> Result<DsnSummary, DsnError> {
-    let reports = build_dsns(job, now, queue_policy, dsn)?;
+    let reports = failure_reports(job, now, queue_policy, dsn)?;
     publish(spool, job, reports, "dsn", now, queue_policy, dsn)
 }
 
@@ -323,14 +352,14 @@ pub fn enqueue_delay_dsns(
     queue_policy: QueuePolicy,
     dsn: &DsnPolicy,
 ) -> Result<DsnSummary, DsnError> {
-    let reports = build_delay_dsns(job, now, dsn)?;
+    let reports = delay_reports(job, now, dsn)?;
     publish(spool, job, reports, "delay", now, queue_policy, dsn)
 }
 
 fn publish(
     spool: &QueueSpool,
     job: &QueueJob,
-    reports: Vec<Vec<u8>>,
+    reports: Vec<(&str, Vec<u8>)>,
     kind: &str,
     now: u64,
     queue_policy: QueuePolicy,
@@ -341,8 +370,8 @@ fn publish(
         enqueued: 0,
         duplicates: 0,
     };
-    for (index, report) in reports.into_iter().enumerate() {
-        let id = dsn_job_id(kind, &job.id, index);
+    for (about, report) in reports {
+        let id = dsn_job_id(kind, &job.id, about);
         // Our own SRS senders were reversed to the original sender above. A
         // sender the queue cannot take as a recipient has its DSN dropped
         // rather than failing (and blocking) the queue worker.
@@ -367,9 +396,16 @@ fn publish(
     Ok(summary)
 }
 
-fn dsn_job_id(kind: &str, job_id: &str, index: usize) -> String {
+/// Keyed on the reported recipient, not its position: recipients already
+/// reported leave the job, and a later DSN must not take an earlier one's id.
+fn dsn_job_id(kind: &str, job_id: &str, recipient: &str) -> String {
+    use sha2::Digest as _;
     let prefix: String = job_id.chars().take(90).collect();
-    format!("{kind}-{prefix}-{index}")
+    let key: String = sha2::Sha256::digest(recipient.as_bytes())[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{kind}-{prefix}-{key}")
 }
 
 fn original_headers(job: &QueueJob, max_headers: usize) -> Vec<(String, String)> {
@@ -550,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn delivered_or_non_terminal_jobs_produce_no_report() {
+    fn delivered_or_still_open_recipients_produce_no_report() {
         let mut delivered = failed_job();
         delivered
             .record_outcome(1, RecipientOutcome::Delivered, Some("2.0.0 ok"))
@@ -569,6 +605,20 @@ mod tests {
             build_dsns(&pending, 0, policy(), &dsn())
                 .unwrap()
                 .is_empty()
+        );
+
+        // A job still being retried reports the recipient that failed for
+        // good now, and the one still open only when the job ends.
+        let mut mixed = failed_job();
+        mixed.attempts = 1;
+        mixed.recipients[0].outcome = RecipientOutcome::Deferred;
+        let reports = build_dsns(&mixed, 0, policy(), &dsn()).unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = String::from_utf8(reports[0].clone()).unwrap();
+        assert!(report.contains("Final-Recipient: rfc822; bob@example.test\r\n"));
+        assert_ne!(
+            dsn_job_id("dsn", "job-1", "alice@example.test"),
+            dsn_job_id("dsn", "job-1", "bob@example.test")
         );
 
         let mut missing_status = failed_job();

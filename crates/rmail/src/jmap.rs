@@ -43,13 +43,14 @@ use axum::routing::{get, post};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
 
+use crate::admin_audit::client_ip;
 use crate::user_mailbox::UserMailbox;
 use crate::webmail::WebmailState;
 
 mod events;
 mod mail;
 mod push;
-pub(crate) use push::{Vapid, load_vapid, push_url, vapid_authorization, vet_url};
+pub(crate) use push::{Vapid, legacy_vapid, load_vapid, push_url, vapid_authorization, vet_url};
 mod submission;
 #[cfg(test)]
 mod tests;
@@ -170,10 +171,6 @@ impl JmapState {
 }
 
 type ClientAddr = Option<axum::extract::Extension<crate::http_guard::ClientAddr>>;
-
-fn client_ip(client: ClientAddr) -> Option<std::net::IpAddr> {
-    client.map(|axum::extract::Extension(addr)| addr.0)
-}
 
 impl JmapState {
     /// A browser may hold Basic credentials for us: refuse requests another

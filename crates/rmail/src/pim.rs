@@ -45,6 +45,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::admin_audit::reply;
 use crate::dav_server::{Kind, Share};
 use crate::user_quarantine::UserQuarantineState;
 
@@ -163,10 +164,6 @@ impl PimState {
         let _ = std::fs::create_dir_all(&dir);
         dir
     }
-}
-
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
 }
 
 /// Unfolded `NAME;PARAMS:VALUE` lines of an iCalendar / vCard text.
@@ -1501,14 +1498,71 @@ fn edited_event(text: &str, change: &EventChange) -> Result<String, &'static str
         (line.to_owned(), String::new())
     };
     if let Some(minutes) = shift_by {
+        // Days the series start moves on the calendar (a short move can cross midnight).
+        let start = master_lines
+            .iter()
+            .find(|&&i| name_of(&logical[i].0) == "DTSTART")
+            .map(|&i| split_value(&logical[i].0));
+        let days = start
+            .as_ref()
+            .and_then(|(_, value)| {
+                let ((old, _), _) = parse_ics(value)?;
+                let ((new, _), _) = parse_ics(&shifted_values(value, minutes).ok()?)?;
+                Some((new - old).whole_days())
+            })
+            .unwrap_or(0);
+        let zone = start
+            .as_ref()
+            .and_then(|(head, _)| head.split(';').find_map(|p| p.strip_prefix("TZID=")))
+            .and_then(|tzid| crate::ical_tz::file_zone(text, tzid.trim_matches('"')));
         for &(a, b) in &blocks {
             for i in top_level(a, b) {
+                let name = name_of(&logical[i].0);
                 if matches!(
-                    name_of(&logical[i].0).as_str(),
+                    name.as_str(),
                     "DTSTART" | "DTEND" | "RECURRENCE-ID" | "EXDATE"
                 ) {
                     let (head, value) = split_value(&logical[i].0);
                     replaced[i] = Some(format!("{head}:{}", shifted_values(&value, minutes)?));
+                } else if name == "RRULE" {
+                    let (head, value) = split_value(&logical[i].0);
+                    let mut parts = Vec::new();
+                    for part in value.split(';') {
+                        let (key, rest) = part.split_once('=').unwrap_or((part, ""));
+                        // The rule would keep naming the old days. Plain weekdays
+                        // survive a move by whole weeks.
+                        let stale = match key.to_ascii_uppercase().as_str() {
+                            "BYMONTHDAY" | "BYYEARDAY" | "BYWEEKNO" | "BYSETPOS" => true,
+                            "BYDAY" => days % 7 != 0 || rest.contains(|c: char| c.is_ascii_digit()),
+                            _ => false,
+                        };
+                        if stale && days != 0 {
+                            return Err(
+                                "this series repeats on set days: move it in a calendar app",
+                            );
+                        }
+                        if key.eq_ignore_ascii_case("UNTIL") {
+                            let moved = match &zone {
+                                // The start moves in local time: so does a UTC end (DST).
+                                Some(tz) if rest.ends_with(['Z', 'z']) => {
+                                    let at = crate::ical_tz::instant(rest, None)
+                                        .ok_or("not an event")?;
+                                    let local = crate::ical_tz::local_in(at, tz);
+                                    let local = shifted_values(&local, minutes)?;
+                                    crate::ical_tz::instant_in(&local, tz)
+                                        .map(crate::ical_tz::utc_value)
+                                        .ok_or("check the new time")?
+                                }
+                                // A date-only UNTIL follows the start's date, a timed one its time.
+                                _ if rest.contains('T') => shifted_values(rest, minutes)?,
+                                _ => shifted_values(rest, days * 1440)?,
+                            };
+                            parts.push(format!("{key}={moved}"));
+                        } else {
+                            parts.push(part.to_owned());
+                        }
+                    }
+                    replaced[i] = Some(format!("{head}:{}", parts.join(";")));
                 }
             }
         }
@@ -3729,6 +3783,29 @@ SUMMARY:Moved once\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             "the override keeps its own title"
         );
         assert!(moved.contains("TRIGGER:-PT15M\r\n"), "alarms stay");
+        // The series end moves along, or the last occurrence falls after it.
+        let rule = |rule: &str| ics.replace("RRULE:FREQ=WEEKLY", rule);
+        let day_later = change(r#"{"shift_minutes":1410}"#);
+        let timed = rule("RRULE:FREQ=WEEKLY;UNTIL=20261216T130000Z");
+        let timed = edited_event(&timed, &day_later).unwrap();
+        assert!(timed.contains("RRULE:FREQ=WEEKLY;UNTIL=20261217T123000Z\r\n"));
+        let dated = edited_event(&rule("RRULE:FREQ=WEEKLY;UNTIL=20261216"), &day_later).unwrap();
+        assert!(dated.contains("RRULE:FREQ=WEEKLY;UNTIL=20261217\r\n"));
+        // BYDAY would keep the old weekday: only a move within the day or by weeks is taken.
+        let weekdays = rule("RRULE:FREQ=WEEKLY;BYDAY=WE");
+        assert!(edited_event(&weekdays, &day_later).is_err());
+        let hour = edited_event(&weekdays, &change(r#"{"shift_minutes":60}"#)).unwrap();
+        assert!(hour.contains("RRULE:FREQ=WEEKLY;BYDAY=WE\r\n"));
+        let week_later = change(r#"{"shift_minutes":10080}"#);
+        assert!(edited_event(&weekdays, &week_later).is_ok());
+        assert!(edited_event(&rule("RRULE:FREQ=MONTHLY;BYDAY=3WE"), &week_later).is_err());
+        assert!(edited_event(&rule("RRULE:FREQ=MONTHLY;BYMONTHDAY=18"), &day_later).is_err());
+        // Across the end of summer time the UTC end moves by the local day, 25 hours.
+        let autumn = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:c\r\nSUMMARY:Late\r\n\
+DTSTART;TZID=Europe/Vienna:20261017T140000\r\nRRULE:FREQ=WEEKLY;UNTIL=20261024T120000Z\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let autumn = edited_event(autumn, &change(r#"{"shift_minutes":1440}"#)).unwrap();
+        assert!(autumn.contains("RRULE:FREQ=WEEKLY;UNTIL=20261025T130000Z\r\n"));
         // Longer by 45 minutes, place removed, notes added.
         let longer = edited_event(
             &moved,

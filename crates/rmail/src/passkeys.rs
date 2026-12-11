@@ -42,6 +42,7 @@ use webauthn_rs::prelude::{
     RegisterPublicKeyCredential, Url, Uuid, Webauthn, WebauthnBuilder,
 };
 
+use crate::admin_audit::{client_ip, reply};
 use crate::admin_session::{AdminUserLookup, SessionStore};
 use crate::user_quarantine::UserQuarantineState;
 
@@ -410,10 +411,6 @@ impl PasskeyError {
     }
 }
 
-fn reply(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
-}
-
 /// A trimmed display name without control characters.
 fn clean_name(name: &str) -> Result<&str, PasskeyError> {
     let name = name.trim();
@@ -745,10 +742,6 @@ fn changed_reply(result: Result<bool, PasskeyError>) -> Response {
 }
 
 type Client = Option<Extension<crate::http_guard::ClientAddr>>;
-
-fn client_ip(client: Client) -> Option<std::net::IpAddr> {
-    client.map(|Extension(addr)| addr.0)
-}
 
 /// Admin side: owners are admin accounts with a live session.
 pub struct AdminPasskeys {

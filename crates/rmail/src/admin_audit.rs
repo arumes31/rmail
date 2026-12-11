@@ -96,6 +96,19 @@ pub async fn try_record(
     target: &str,
     detail: serde_json::Value,
 ) -> Result<(), sqlx::Error> {
+    record_in(pool, headers, client_ip, action, target, detail).await
+}
+
+/// [`try_record`] on the caller's connection: inside the transaction of the
+/// change, the entry and the change commit together or not at all.
+pub async fn record_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    headers: &HeaderMap,
+    client_ip: Option<IpAddr>,
+    action: &str,
+    target: &str,
+    detail: serde_json::Value,
+) -> Result<(), sqlx::Error> {
     let target = truncate_target(target);
     sqlx::query("SELECT rmail.admin_audit_record($1,$2,$3,$4::inet,$5)")
         .bind(actor(headers))
@@ -103,7 +116,7 @@ pub async fn try_record(
         .bind(target)
         .bind(client_ip.map(|ip| ip.to_string()))
         .bind(detail)
-        .execute(pool)
+        .execute(executor)
         .await
         .map(|_| ())
 }
@@ -237,7 +250,7 @@ impl AuditAdminState {
     }
 }
 
-fn reply(status: StatusCode, message: &str) -> Response {
+pub(crate) fn reply(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 

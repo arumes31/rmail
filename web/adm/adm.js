@@ -3350,7 +3350,7 @@
     const age = number("Queue: oldest message older than (minutes)", current.queue_max_age_minutes, "0 turns the rule off.");
     const disk = number("Free disk space below (%)", current.disk_min_free_percent, "The data volume, 0 to 50. 0 turns the rule off.");
     const cert = number("Certificate expires in fewer than (days)", current.cert_min_days, "0 to 90. 0 turns the rule off.");
-    const sidecars = checkbox(rules, "rspamd or ClamAV does not answer", current.sidecars);
+    const sidecars = checkbox(rules, "rspamd or ClamAV does not answer for 5 minutes", current.sidecars);
     rules.appendChild(node("p", "adm-hint", t("The classifier and LLM sidecar has no health check, so it is not monitored.")));
     const cooldown = number("Cooldown (minutes)", current.cooldown_minutes, "1 to 10080.");
     form.appendChild(rules);
@@ -6309,12 +6309,14 @@
   const CODE_REUSED = "This code was already used. Wait for the next code.";
 
   async function signOut() {
+    let message = "You have signed out.";
     try {
       if (session.token) await api("/session", "DELETE");
-    } catch {
-      /* the session may already be gone; the local token is dropped anyway */
+    } catch (error) {
+      // 401: the session is already gone. Anything else left it valid on the server.
+      if (error.status !== 401) message = "Signed out here, but the server did not confirm it. The session may stay valid until it expires.";
     }
-    showLogin("You have signed out.");
+    showLogin(message);
   }
 
   // Applied in place: a reload would end the session (the token lives only here).

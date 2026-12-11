@@ -3,8 +3,7 @@
 //! Resolves recipient domains through an injected [`DnsResolver`], orders MX
 //! targets by preference, gathers IPv4/IPv6 addresses, falls back to the
 //! implicit MX (the domain itself) when no MX exists, and records per-domain
-//! failures instead of failing the whole job. [`apply_attempts`] turns caller
-//! delivery attempts plus plan failures into per-recipient queue outcomes.
+//! failures instead of failing the whole job.
 //!
 //! No TCP connection, SMTP dialogue or TLS handshake happens here; a real
 //! outbound client consumes the plan and reports attempts.
@@ -128,18 +127,9 @@ pub struct DeliveryPlan {
     pub domains: Vec<DomainPlan>,
 }
 
-impl DeliveryPlan {
-    pub fn domain(&self, domain: &str) -> Option<&DomainPlan> {
-        self.domains
-            .iter()
-            .find(|plan| plan.domain.eq_ignore_ascii_case(domain))
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutboundError {
     InvalidLimits,
-    InvalidAddress,
     TooManyDomains,
 }
 
@@ -147,7 +137,6 @@ impl std::fmt::Display for OutboundError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::InvalidLimits => "invalid outbound limits",
-            Self::InvalidAddress => "invalid outbound recipient address",
             Self::TooManyDomains => "too many outbound recipient domains",
         })
     }
@@ -165,12 +154,16 @@ pub async fn plan_deliveries(
     limits.validate()?;
     let mut domains: Vec<String> = Vec::new();
     for recipient in &job.recipients {
-        let domain = recipient
+        // A recipient without a domain gets no plan; the caller fails it
+        // alone instead of holding back the whole job.
+        let Some(domain) = recipient
             .address
             .rsplit_once('@')
             .map(|(_, domain)| domain.trim_end_matches('.').to_ascii_lowercase())
             .filter(|domain| !domain.is_empty())
-            .ok_or(OutboundError::InvalidAddress)?;
+        else {
+            continue;
+        };
         if !domains.iter().any(|known| known == &domain) {
             if domains.len() >= limits.max_domains {
                 return Err(OutboundError::TooManyDomains);
@@ -431,100 +424,12 @@ fn is_local_address(address: IpAddr) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AttemptOutcome {
-    Delivered,
-    Temporary(String),
-    Permanent(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DomainAttempt {
-    pub domain: String,
-    pub outcome: AttemptOutcome,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecipientStatus {
     pub address: String,
     /// The MX or relay host that answered (`None` before any session).
     pub target: Option<String>,
     pub outcome: RecipientOutcome,
     pub status: Option<String>,
-}
-
-/// Combine delivery attempts with plan failures into one result per recipient.
-/// Attempts are matched case-insensitively by domain; missing attempts fall
-/// back to the domain failure (or a temporary status when none is known).
-pub fn apply_attempts(
-    job: &QueueJob,
-    plan: &DeliveryPlan,
-    attempts: &[DomainAttempt],
-) -> Vec<RecipientStatus> {
-    job.recipients
-        .iter()
-        .map(|recipient| {
-            let domain = recipient
-                .address
-                .rsplit_once('@')
-                .map(|(_, domain)| domain.trim_end_matches('.').to_ascii_lowercase())
-                .unwrap_or_default();
-            let attempt = attempts
-                .iter()
-                .find(|attempt| attempt.domain.eq_ignore_ascii_case(&domain));
-            let (outcome, status) = match attempt {
-                Some(attempt) => match &attempt.outcome {
-                    AttemptOutcome::Delivered => {
-                        (RecipientOutcome::Delivered, Some("2.0.0 ok".to_owned()))
-                    }
-                    AttemptOutcome::Temporary(status) => (
-                        RecipientOutcome::Deferred,
-                        Some(sanitize_status(status, "4.4.1 delivery deferred")),
-                    ),
-                    AttemptOutcome::Permanent(status) => (
-                        RecipientOutcome::Failed,
-                        Some(sanitize_status(status, "5.0.0 delivery failed")),
-                    ),
-                },
-                None => match plan.domain(&domain).and_then(|plan| plan.failure) {
-                    Some(failure) => {
-                        let (outcome, status) = failure.status();
-                        (outcome, Some(status.to_owned()))
-                    }
-                    None => (
-                        RecipientOutcome::Deferred,
-                        Some("4.4.1 delivery not attempted".to_owned()),
-                    ),
-                },
-            };
-            RecipientStatus {
-                address: recipient.address.clone(),
-                target: None,
-                outcome,
-                status,
-            }
-        })
-        .collect()
-}
-
-fn sanitize_status(value: &str, fallback: &str) -> String {
-    let mut out = String::new();
-    for character in value.chars() {
-        if out.len() >= 128 {
-            break;
-        }
-        let character = if character.is_ascii_graphic() || character == ' ' {
-            character
-        } else {
-            ' '
-        };
-        out.push(character);
-    }
-    let out = out.trim();
-    if out.is_empty() {
-        fallback.to_owned()
-    } else {
-        out.to_owned()
-    }
 }
 
 #[cfg(test)]
@@ -741,13 +646,17 @@ mod tests {
         let plan = block_on(plan_deliveries(&job, &resolver, limits(), TlsPolicy::None)).unwrap();
         assert_eq!(plan.domains[0].failure, Some(DomainFailure::NxDomain));
         assert_eq!(plan.domains[1].failure, Some(DomainFailure::Resolver));
-        let results = apply_attempts(&job, &plan, &[]);
-        assert_eq!(results[0].outcome, RecipientOutcome::Failed);
         assert_eq!(
-            results[0].status.as_deref(),
-            Some("5.1.2 recipient domain does not exist")
+            DomainFailure::NxDomain.status(),
+            (
+                RecipientOutcome::Failed,
+                "5.1.2 recipient domain does not exist"
+            )
         );
-        assert_eq!(results[1].outcome, RecipientOutcome::Deferred);
+        assert_eq!(
+            DomainFailure::Resolver.status().0,
+            RecipientOutcome::Deferred
+        );
     }
 
     #[test]
@@ -768,11 +677,9 @@ mod tests {
             plan.domains[2].targets[0].addresses,
             vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]
         );
-        let results = apply_attempts(&job, &plan, &[]);
-        assert_eq!(results[0].outcome, RecipientOutcome::Failed);
         assert_eq!(
-            results[0].status.as_deref(),
-            Some("5.4.6 MX loops back to this host")
+            DomainFailure::LoopsBack.status(),
+            (RecipientOutcome::Failed, "5.4.6 MX loops back to this host")
         );
 
         // Test harnesses with fake servers on loopback opt out explicitly.
@@ -812,11 +719,12 @@ mod tests {
             plan.domains[2].targets[0].addresses,
             vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]
         );
-        let results = apply_attempts(&job, &plan, &[]);
-        assert_eq!(results[0].outcome, RecipientOutcome::Failed);
         assert_eq!(
-            results[0].status.as_deref(),
-            Some("5.4.4 MX resolves only to private network addresses")
+            DomainFailure::PrivateNetwork.status(),
+            (
+                RecipientOutcome::Failed,
+                "5.4.4 MX resolves only to private network addresses"
+            )
         );
 
         // OUTBOUND_ALLOW_PRIVATE_MX keeps them; loopback stays refused.
@@ -877,11 +785,9 @@ mod tests {
                 domain.domain
             );
         }
-        let results = apply_attempts(&job, &plan, &[]);
-        assert!(
-            results
-                .iter()
-                .all(|result| result.outcome == RecipientOutcome::Deferred)
+        assert_eq!(
+            DomainFailure::NoTargets.status().0,
+            RecipientOutcome::Deferred
         );
     }
 
@@ -959,89 +865,17 @@ mod tests {
             )),
             Err(OutboundError::TooManyDomains)
         );
-        let mut invalid = make_job(&["a@example.test"]);
-        invalid.recipients[0].address = "no-at".into();
-        assert_eq!(
-            block_on(plan_deliveries(
-                &invalid,
-                &resolver,
-                limits(),
-                TlsPolicy::None
-            )),
-            Err(OutboundError::InvalidAddress)
-        );
-    }
-
-    #[test]
-    fn attempts_and_plan_failures_map_to_recipient_outcomes() {
-        let resolver = FakeResolver::default().a("mixed.test", &["192.0.2.20"]);
-        let job = make_job(&[
-            "delivered@mixed.test",
-            "temp@mixed.test",
-            "perm@mixed.test",
-            "untried@mixed.test",
-        ]);
-        let plan = block_on(plan_deliveries(&job, &resolver, limits(), TlsPolicy::None)).unwrap();
-        let results = apply_attempts(
-            &job,
-            &plan,
-            &[DomainAttempt {
-                domain: "MIXED.TEST".into(),
-                outcome: AttemptOutcome::Delivered,
-            }],
-        );
-        assert_eq!(results[0].outcome, RecipientOutcome::Delivered);
-        assert_eq!(results[1].outcome, RecipientOutcome::Delivered);
-        assert_eq!(results[2].outcome, RecipientOutcome::Delivered);
-        assert_eq!(results[3].outcome, RecipientOutcome::Delivered);
-
-        let results = apply_attempts(
-            &job,
-            &plan,
-            &[DomainAttempt {
-                domain: "mixed.test".into(),
-                outcome: AttemptOutcome::Temporary("4.4.1 try later".into()),
-            }],
-        );
-        assert!(
-            results
-                .iter()
-                .all(|result| result.outcome == RecipientOutcome::Deferred)
-        );
-        assert_eq!(results[0].status.as_deref(), Some("4.4.1 try later"));
-
-        let results = apply_attempts(
-            &job,
-            &plan,
-            &[DomainAttempt {
-                domain: "mixed.test".into(),
-                outcome: AttemptOutcome::Permanent("550 5.1.1 unknown".into()),
-            }],
-        );
-        assert!(
-            results
-                .iter()
-                .all(|result| result.outcome == RecipientOutcome::Failed)
-        );
-        assert_eq!(results[0].status.as_deref(), Some("550 5.1.1 unknown"));
-
-        let null = FakeResolver::default().mx("null.test", &[(0, ".")]);
-        let null_job = make_job(&["a@null.test"]);
-        let null_plan =
-            block_on(plan_deliveries(&null_job, &null, limits(), TlsPolicy::None)).unwrap();
-        let results = apply_attempts(&null_job, &null_plan, &[]);
-        assert_eq!(results[0].outcome, RecipientOutcome::Failed);
-        assert_eq!(results[0].status.as_deref(), Some("5.1.10 null MX"));
-
-        let dead = FakeResolver::default().fail("dead.test", RecordType::Mx, DnsError::ServFail);
-        let dead_job = make_job(&["a@dead.test"]);
-        let dead_plan =
-            block_on(plan_deliveries(&dead_job, &dead, limits(), TlsPolicy::None)).unwrap();
-        let results = apply_attempts(&dead_job, &dead_plan, &[]);
-        assert_eq!(results[0].outcome, RecipientOutcome::Deferred);
-        assert_eq!(
-            results[0].status.as_deref(),
-            Some("4.4.1 DNS lookup failed")
-        );
+        // A recipient without a domain is left out, not an error for the job.
+        let mut invalid = make_job(&["a@example.test", "b@example.test"]);
+        invalid.recipients[0].address = "bob@.".into();
+        let plan = block_on(plan_deliveries(
+            &invalid,
+            &resolver,
+            limits(),
+            TlsPolicy::None,
+        ))
+        .unwrap();
+        assert_eq!(plan.domains.len(), 1);
+        assert_eq!(plan.domains[0].domain, "example.test");
     }
 }

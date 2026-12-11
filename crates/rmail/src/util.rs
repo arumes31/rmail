@@ -18,6 +18,17 @@ pub fn fill_random(buf: &mut [u8]) -> Option<()> {
     ring::rand::SystemRandom::new().fill(buf).ok()
 }
 
+/// Lowercase hex of `bytes`.
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// `n_bytes` random bytes as lowercase hex; `None` without randomness.
 pub fn random_hex(n_bytes: usize) -> Option<String> {
     let mut raw = vec![0u8; n_bytes];

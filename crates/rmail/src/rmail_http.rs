@@ -72,6 +72,8 @@ pub struct HttpSettings {
     pub mta_sts_policy: String,
     /// Degraded reasons for `/readyz` and the monitoring report.
     pub health: crate::ops_health::Health,
+    /// The outbound queue the monitoring report counts.
+    pub queue: Option<crate::queue_spool::QueueSpool>,
 }
 
 impl Default for HttpSettings {
@@ -100,6 +102,7 @@ impl Default for HttpSettings {
             started_at: Instant::now(),
             mta_sts_policy: crate::mta_sts::own_policy("testing", "localhost"),
             health: Default::default(),
+            queue: None,
         }
     }
 }
@@ -479,7 +482,7 @@ fn monitoring_denied(settings: &MonitoringConfig, headers: &HeaderMap) -> Option
         .unwrap_or("");
     let (scheme, token) = value.split_once(' ').unwrap_or(("", ""));
     if !scheme.eq_ignore_ascii_case("Bearer")
-        || !constant_time_eq(token.as_bytes(), settings.token.as_bytes())
+        || !crate::admin_auth::constant_time_eq(token.as_bytes(), settings.token.as_bytes())
     {
         let mut response = text_response(StatusCode::UNAUTHORIZED, "Unauthorized");
         response.headers_mut().insert(
@@ -489,17 +492,6 @@ fn monitoring_denied(settings: &MonitoringConfig, headers: &HeaderMap) -> Option
         return Some(response);
     }
     None
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (left, right) in left.iter().zip(right) {
-        difference |= left ^ right;
-    }
-    difference == 0
 }
 
 async fn runtime_schema_version(pool: &PgPool) -> Result<i64, ()> {
@@ -551,43 +543,11 @@ async fn collect_report(state: &AppState) -> Value {
         "sieve".into(),
         probe_service(state.settings.sieve_bind, state.settings.sieve_enabled).await,
     );
-    services.insert(
-        "dav".into(),
-        service_json("critical", Some("not implemented")),
-    );
-    services.insert(
-        "webmail".into(),
-        service_json("critical", Some("not implemented")),
-    );
-    if !state.settings.disable_clamav {
-        services.insert(
-            "clamav".into(),
-            service_json("critical", Some("not implemented")),
-        );
-    }
-    if !state.settings.disable_rspamd {
-        services.insert(
-            "rspamd".into(),
-            service_json("critical", Some("not implemented")),
-        );
-    }
-    services.insert(
-        "cron".into(),
-        service_json("critical", Some("not implemented")),
-    );
-    services.insert(
-        "p0f".into(),
-        service_json("critical", Some("not implemented")),
-    );
+    services.extend(local_services(&state.settings));
 
     let overall_status = overall_service_status(&services);
     let summary = service_summary(&services);
-    let queue = json!({
-        "messages": Value::Null,
-        "oldest_age_seconds": Value::Null,
-        "status": "warning",
-        "message": "durable queue is not implemented",
-    });
+    let queue = queue_report(state.settings.queue.clone()).await;
     let storage = storage_report(&state.settings.storage_path);
     let certificate = certificate_report(state.settings.certificate_file.as_deref());
     let inventory = inventory_report(&state.pool).await;
@@ -616,6 +576,77 @@ async fn collect_report(state: &AppState) -> Value {
         "counters": Value::Null,
         "summary": summary,
     })
+}
+
+/// Services this process serves itself or already watches (the alert loop
+/// probes the scanners).
+fn local_services(settings: &HttpSettings) -> Map<String, Value> {
+    let mut services = Map::new();
+    services.insert(
+        "dav".into(),
+        if settings.dav_enabled {
+            service_json("ok", None)
+        } else {
+            service_json("warning", Some("listener disabled"))
+        },
+    );
+    services.insert("webmail".into(), service_json("ok", None));
+    let down = settings.health.sidecars_down();
+    let probed = settings.health.sidecars_probed();
+    for (name, disabled) in [
+        ("clamav", settings.disable_clamav),
+        ("rspamd", settings.disable_rspamd),
+    ] {
+        if !disabled {
+            services.insert(
+                name.into(),
+                match probed {
+                    None => service_json("warning", Some("not checked yet")),
+                    Some(true) if !down.contains(&name) => service_json("ok", None),
+                    // Down, or the probe itself timed out.
+                    Some(_) => service_json("critical", Some("not answering")),
+                },
+            );
+        }
+    }
+    services
+}
+
+async fn queue_report(spool: Option<crate::queue_spool::QueueSpool>) -> Value {
+    let section = match spool {
+        Some(spool) => tokio::task::spawn_blocking(move || {
+            crate::monitoring_snapshot::queue_section(
+                &spool,
+                crate::queue_spool::QueuePolicy::default(),
+                crate::util::unix_now(),
+                crate::monitoring_snapshot::SnapshotLimits::default(),
+            )
+            .ok()
+        })
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
+    match section {
+        Some(queue) if queue.truncated => json!({
+            "messages": queue.active,
+            "oldest_age_seconds": queue.oldest_age_seconds,
+            "status": "warning",
+            "message": "more messages are queued than were counted",
+        }),
+        Some(queue) => json!({
+            "messages": queue.active,
+            "oldest_age_seconds": queue.oldest_age_seconds,
+            "status": "ok",
+        }),
+        None => json!({
+            "messages": Value::Null,
+            "oldest_age_seconds": Value::Null,
+            "status": "warning",
+            "message": "queue unavailable",
+        }),
+    }
 }
 
 async fn probe_service(bind: Option<SocketAddr>, advertised: bool) -> Value {
@@ -1181,6 +1212,37 @@ mod tests {
         let response = readiness(State(state.clone()), HeaderMap::new()).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(*state.ready_at.lock().await, Some((failed_at, false)));
+    }
+
+    #[test]
+    fn served_and_answering_services_report_ok() {
+        let settings = HttpSettings {
+            dav_enabled: true,
+            ..HttpSettings::default()
+        };
+        // No probe yet: unknown, not ok.
+        assert_eq!(local_services(&settings)["clamav"]["status"], "warning");
+        settings.health.set_sidecars_down(Vec::new());
+        let services = local_services(&settings);
+        for name in ["dav", "webmail", "clamav", "rspamd"] {
+            assert_eq!(services[name]["status"], "ok", "{name}");
+        }
+        assert_eq!(overall_service_status(&services), "ok");
+        settings.health.set_sidecars_down(vec!["clamav"]);
+        let services = local_services(&settings);
+        assert_eq!(services["clamav"]["status"], "critical");
+        assert_eq!(services["rspamd"]["status"], "ok");
+        settings.health.sidecar_probe_timed_out();
+        assert_eq!(local_services(&settings)["rspamd"]["status"], "critical");
+    }
+
+    #[tokio::test]
+    async fn the_queue_report_counts_the_spool() {
+        let directory = tempfile::tempdir().unwrap();
+        let spool = crate::queue_spool::QueueSpool::create(directory.path()).unwrap();
+        let report = queue_report(Some(spool)).await;
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["messages"], 0);
     }
 
     #[tokio::test]
