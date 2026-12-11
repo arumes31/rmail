@@ -590,6 +590,7 @@ impl MaildirSink {
     }
 
     /// Add or replace a per-user quota (`user@domain` → bytes).
+    #[cfg(test)]
     pub fn with_quota(mut self, address: &str, limit_bytes: u64) -> Result<Self, MaildirSinkError> {
         if limit_bytes == 0 || self.quotas.len() >= 10_000 {
             return Err(if limit_bytes == 0 {
@@ -611,6 +612,7 @@ impl MaildirSink {
     /// Add or replace a domain quota. Delivery requires a [`DomainUsageView`]
     /// to be installed (for example by [`Self::with_quota_config`]); without
     /// one, delivery for that domain defers instead of guessing usage.
+    #[cfg(test)]
     pub fn with_domain_quota(
         mut self,
         domain: &str,
@@ -630,6 +632,7 @@ impl MaildirSink {
     }
 
     /// Install the bounded domain-usage source used by domain quotas.
+    #[cfg(test)]
     pub fn with_domain_usage(mut self, usage: Arc<dyn DomainUsageView + Send + Sync>) -> Self {
         self.domain_usage = Some(usage);
         self
@@ -667,6 +670,7 @@ impl MaildirSink {
     /// configuration (for example one loaded from
     /// [`crate::quota_store::QuotaStore`]). Domain quotas install a bounded
     /// [`MaildirDomainUsage`] scan unless a view is already present.
+    #[cfg(test)]
     pub fn with_quota_config(
         mut self,
         config: &crate::quota_report::QuotaConfig,
@@ -803,6 +807,7 @@ fn fileinto_folder(maildir_root: &Path, mailbox: &str) -> Option<PathBuf> {
     (!capped).then_some(folder)
 }
 
+#[cfg(test)]
 fn normalize_domain(domain: &str) -> Result<String, MaildirSinkError> {
     let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if domain.is_empty()

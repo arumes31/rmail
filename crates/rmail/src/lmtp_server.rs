@@ -189,6 +189,7 @@ impl LocalDelivery {
 
 /// Accept LMTP connections until `stop` fires.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub async fn serve(
     listener: TcpListener,
     mail_root: PathBuf,
