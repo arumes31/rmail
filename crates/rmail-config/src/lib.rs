@@ -48,8 +48,6 @@ pub struct Config {
     /// Optional bounded log-retention worker. Disabled unless
     /// `CLEANING_ENABLED=true`.
     pub cleaning: Option<CleaningConfig>,
-    /// Optional quarantine maintenance scheduler using a dedicated migrator URL.
-    pub relay_acl: RelayAcl,
     /// Reverse proxies whose `X-Forwarded-For` the admin HTTP guard trusts
     /// (`HTTP_TRUSTED_PROXIES`); separate from SMTP relay permission.
     pub http_trusted_proxies: RelayAcl,
@@ -84,23 +82,10 @@ impl MonitoringConfig {
 /// `[ ! -z "$FLAG" ]` shortcut: unset, empty, `0`, `false`, `no` and `off`
 /// are false, every other nonempty value is true. This is a deliberate,
 /// documented deviation that keeps `DISABLE_*=0` from disabling a feature.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RmailEnvironment {
-    pub https: bool,
-    pub timezone: Option<String>,
     pub disable_clamav: bool,
     pub disable_rspamd: bool,
-}
-
-impl Default for RmailEnvironment {
-    fn default() -> Self {
-        Self {
-            https: true,
-            timezone: None,
-            disable_clamav: false,
-            disable_rspamd: false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,7 +212,6 @@ impl fmt::Debug for Config {
             .field("monitoring_token", &"[REDACTED]")
             .field("heartbeat", &self.heartbeat)
             .field("cleaning", &self.cleaning)
-            .field("rmail_https", &self.rmail.https)
             .field(
                 "rmail_flags",
                 &(self.rmail.disable_clamav, self.rmail.disable_rspamd),
@@ -289,15 +273,6 @@ impl Config {
         let heartbeat = heartbeat_config(&lookup)?;
         let cleaning = cleaning_config(&lookup)?;
         let rmail = rmail_environment(&lookup)?;
-        let relay_acl = match lookup("RELAY_NETWORKS").or_else(|| lookup("RELAY_ACL")) {
-            Some(networks) => RelayAcl::parse(&networks).map_err(|_| {
-                error(
-                    "RELAY_NETWORKS",
-                    "must be a valid list of CIDR subnets or IP addresses",
-                )
-            })?,
-            None => RelayAcl::loopback_only(),
-        };
         let http_trusted_proxies = match lookup("HTTP_TRUSTED_PROXIES") {
             Some(networks) => RelayAcl::parse(&networks).map_err(|_| {
                 error(
@@ -547,7 +522,6 @@ impl Config {
             monitoring,
             heartbeat,
             cleaning,
-            relay_acl,
             http_trusted_proxies,
             rmail,
             acme,
@@ -748,13 +722,7 @@ fn monitoring_config(
 fn rmail_environment(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<RmailEnvironment, ConfigError> {
-    let https = match lookup("HTTPS").as_deref() {
-        None => true,
-        Some(value) => !rmail_false_word(value),
-    };
     Ok(RmailEnvironment {
-        https,
-        timezone: optional_text(lookup, "TZ", 64)?,
         disable_clamav: rmail_flag(lookup, "DISABLE_CLAMAV"),
         disable_rspamd: rmail_flag(lookup, "DISABLE_RSPAMD"),
     })
@@ -772,23 +740,6 @@ fn rmail_false_word(value: &str) -> bool {
         value.to_ascii_lowercase().as_str(),
         "0" | "false" | "no" | "off"
     )
-}
-
-fn optional_text(
-    lookup: &impl Fn(&str) -> Option<String>,
-    field: &'static str,
-    max: usize,
-) -> Result<Option<String>, ConfigError> {
-    match lookup(field) {
-        None => Ok(None),
-        Some(value) if value.is_empty() => Ok(None),
-        Some(value) => {
-            if value.len() > max || value.chars().any(char::is_control) {
-                return Err(error(field, "is too long or contains control characters"));
-            }
-            Ok(Some(value))
-        }
-    }
 }
 
 fn error(field: &'static str, reason: &'static str) -> ConfigError {

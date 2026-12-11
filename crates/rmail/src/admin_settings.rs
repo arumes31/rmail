@@ -90,11 +90,6 @@ pub fn summary(
                 row("ManageSieve", bind(config.sieve_bind), "SIEVE_BIND"),
                 row("LMTP", bind(config.lmtp_bind), "LMTP_BIND"),
                 row(
-                    "Relay networks",
-                    env("RELAY_NETWORKS", "loopback only"),
-                    "RELAY_NETWORKS",
-                ),
-                row(
                     "Trusted HTTP proxies",
                     env("HTTP_TRUSTED_PROXIES", "none"),
                     "HTTP_TRUSTED_PROXIES",
