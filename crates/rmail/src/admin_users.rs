@@ -120,7 +120,7 @@ pub fn hash_password(password: &[u8]) -> Result<String, &'static str> {
 
 pub(crate) fn hash_with_rounds(password: &[u8], rounds: u32) -> Result<String, &'static str> {
     let mut salt = [0u8; SALT_BYTES];
-    rustls::crypto::ring::default_provider()
+    rmail_tls::crypto_provider()
         .secure_random
         .fill(&mut salt)
         .map_err(|_| HASH_FAILED)?;

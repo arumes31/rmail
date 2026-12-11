@@ -51,7 +51,7 @@ fn test_tls() -> std::sync::Arc<rustls::ServerConfig> {
     let cert = params.self_signed(&key).unwrap();
     std::sync::Arc::new(
         rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rmail_tls::crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

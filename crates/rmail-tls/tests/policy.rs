@@ -14,7 +14,7 @@ use rustls::{
 };
 
 fn provider_with(suite: Option<rustls::CipherSuite>) -> rustls::crypto::CryptoProvider {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = rmail_tls::crypto_provider();
     if let Some(suite) = suite {
         provider
             .cipher_suites

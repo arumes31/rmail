@@ -66,7 +66,7 @@ impl SoftKey {
         let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
             .unwrap();
         let mut credential_id = vec![0u8; 32];
-        rustls::crypto::ring::default_provider()
+        rmail_tls::crypto_provider()
             .secure_random
             .fill(&mut credential_id)
             .unwrap();

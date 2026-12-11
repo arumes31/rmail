@@ -388,10 +388,9 @@ impl SmtpClient {
     pub fn webpki_tls() -> Result<Arc<ClientConfig>, ClientError> {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|_| ClientError::Tls)?;
+        let config = ClientConfig::builder_with_provider(Arc::new(rmail_tls::crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ClientError::Tls)?;
         Ok(Arc::new(
             config.with_root_certificates(roots).with_no_client_auth(),
         ))
@@ -402,10 +401,9 @@ impl SmtpClient {
 /// checked): no protection from an active attacker, but encryption against
 /// eavesdroppers for the many MX hosts with certificates that do not verify.
 fn unverified_tls() -> Result<Arc<ClientConfig>, ClientError> {
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| ClientError::Tls)?;
+    let config = ClientConfig::builder_with_provider(Arc::new(rmail_tls::crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| ClientError::Tls)?;
     Ok(Arc::new(
         config
             .dangerous()
@@ -2324,7 +2322,7 @@ max_age: 600
         let params = rcgen::CertificateParams::new(vec!["mx.test".into()]).unwrap();
         let cert = params.self_signed(&key).unwrap();
         let server = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rmail_tls::crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -2337,7 +2335,7 @@ max_age: 600
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
         let client = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rmail_tls::crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

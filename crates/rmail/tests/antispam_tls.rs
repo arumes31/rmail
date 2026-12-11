@@ -76,7 +76,7 @@ fn generate_pki() -> Pki {
 }
 
 fn server_config(pki: &Pki, require_client: bool) -> Arc<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rmail_tls::crypto_provider());
     let builder = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap();

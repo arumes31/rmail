@@ -87,7 +87,7 @@ impl FailureThrottle {
         // Unit tests use a fixed key: a random one lets two test keys share a
         // slot now and then, and the shared counter fails the test.
         #[cfg(not(test))]
-        rustls::crypto::ring::default_provider()
+        rmail_tls::crypto_provider()
             .secure_random
             .fill(&mut key)
             .map_err(|_| ThrottleError::Unavailable)?;

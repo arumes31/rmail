@@ -135,7 +135,7 @@ fn tls_material() -> (String, Vec<CertificateDer<'static>>, PrivateKeyDer<'stati
 #[tokio::test]
 async fn https_probe_verifies_the_supplied_roots() {
     let (ca_pem, chain, key) = tls_material();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rmail_tls::crypto_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

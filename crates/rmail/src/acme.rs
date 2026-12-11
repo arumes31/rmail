@@ -77,13 +77,12 @@ pub fn https_client(ca_bundle: Option<&Path>) -> Result<HttpsClient, String> {
                 .map_err(|_| "ACME_CA_BUNDLE contains an unusable certificate".to_owned())?;
         }
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| "TLS client configuration failed".to_owned())?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(rmail_tls::crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| "TLS client configuration failed".to_owned())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(config)
         .https_or_http()

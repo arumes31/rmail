@@ -50,7 +50,7 @@ impl SidecarTls {
     ) -> Result<Self, AntispamError> {
         // The process default provider may already be installed; either state
         // is acceptable. `builder()` then uses the installed ring provider.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rmail_tls::crypto_provider().install_default();
 
         let mut roots = RootCertStore::empty();
         let root_blocks = pem_blocks(root_ca_pem)?;

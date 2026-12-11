@@ -200,7 +200,7 @@ pub async fn probe(
             exchange(&mut stream, &request, deadline).await
         }
         HeartbeatScheme::Https => {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rmail_tls::crypto_provider());
             let config = ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .map_err(|_| HeartbeatError::Tls)?
