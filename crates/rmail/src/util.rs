@@ -199,7 +199,8 @@ fn stage(path: &Path, bytes: &[u8], mode: u32) -> io::Result<std::path::PathBuf>
 #[cfg(unix)]
 pub fn sync_dir(path: &Path) {
     if let Err(error) = File::open(path).and_then(|directory| directory.sync_all()) {
-        eprintln!("rmail: could not fsync {}: {error}", path.display());
+        // The path names a mailbox (an address): keep it out of the log.
+        eprintln!("rmail: could not fsync a directory: {error}");
     }
 }
 
