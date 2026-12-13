@@ -54,10 +54,10 @@ docker compose --project-directory . -f lab/compose.device.yaml -f lab/compose.u
 
 VIDEO=$(find "$OUT/results" -name '*.webm' | head -1)
 [ -n "$VIDEO" ] || { echo "no video recorded" >&2; exit 1; }
-FF="docker run --rm -v $OUT:/out -v $ROOT/assets/readme:/readme linuxserver/ffmpeg:7.1.1"
+ff() { docker run --rm -v "$OUT:/out" -v "$ROOT/assets/readme:/readme" linuxserver/ffmpeg:7.1.1 "$@"; }
 REL="/out/${VIDEO#"$OUT"/}"
 # 1080p MP4 (H.264) and a GIF: 1280 px, 8 fps at 1.6x speed, one shared palette.
-$FF -y -i "$REL" -c:v libx264 -pix_fmt yuv420p -crf 26 -preset slow -movflags +faststart -an /readme/demo.mp4
-$FF -y -i "$REL" -vf "setpts=PTS/1.6,fps=8,scale=1280:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle" /readme/demo.gif
+ff -y -i "$REL" -c:v libx264 -pix_fmt yuv420p -crf 26 -preset slow -movflags +faststart -an /readme/demo.mp4
+ff -y -i "$REL" -vf "setpts=PTS/1.6,fps=8,scale=1280:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle" /readme/demo.gif
 [ -f "$OUT/calendar.png" ] && cp "$OUT/calendar.png" assets/readme/calendar.png
 ls -la assets/readme/demo.mp4 assets/readme/demo.gif

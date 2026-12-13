@@ -104,8 +104,10 @@ COMPOSE_FILE=compose.yaml:compose.ghcr.yaml docker compose --env-file rmail.comp
 ```
 
 Prepare the data directories, secret key and certificates first, as shown
-under [Installation](#installation). Then create the first admin and sign in
-at `https://mail.example.com/adm/`.
+under [Installation](#installation). The web listener is published on
+`127.0.0.1:8443`, so put a [reverse proxy](doc/operations.md) in front of it
+for port 443. Then create the first admin and sign in at
+`https://mail.example.com/adm/`.
 
 ## Installation
 
