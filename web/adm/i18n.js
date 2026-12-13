@@ -65,6 +65,7 @@
     OK: "OK",
     Delete: "Löschen",
     Remove: "Entfernen",
+    Rename: "Umbenennen",
     Add: "Hinzufügen",
     New: "Neu",
     Edit: "Bearbeiten",
@@ -1099,6 +1100,8 @@
     "Remove quota?": "Kontingent entfernen?",
     "Remove share?": "Freigabe entfernen?",
     "Rename passkey": "Passkey umbenennen",
+    "New name for this passkey": "Neuer Name für diesen Passkey",
+    'Remove the passkey "{name}"?': 'Den Passkey „{name}“ entfernen?',
     "Renew now": "Jetzt erneuern",
     "Renew the certificate now?": "Zertifikat jetzt erneuern?",
     "Renewal started. Reload this page in a minute to see the result.":

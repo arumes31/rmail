@@ -224,3 +224,48 @@ export const shared = {
 
 // Functions of later modules this one calls back into (set by their boot()).
 export const hooks = {};
+
+// Every aria-modal dialog: Tab stays inside the topmost one, and focus goes
+// back to the control that opened it when it closes (WCAG 2.4.3).
+const modalOpeners = new WeakMap();
+// Observer callbacks run after the dialog may have taken focus: remember the
+// last focus outside any dialog instead of reading activeElement late.
+let focusOutsideModal = null;
+document.addEventListener("focusin", (event) => {
+  if (!event.target.closest?.("[aria-modal='true']")) focusOutsideModal = event.target;
+});
+const openModals = () => [...document.querySelectorAll("[aria-modal='true']")].filter((modal) => modal.isConnected && modal.getClientRects().length);
+new MutationObserver((records) => {
+  for (const record of records) {
+    for (const added of record.addedNodes) {
+      if (!(added instanceof Element)) continue;
+      const modal = added.matches("[aria-modal='true']") ? added : added.querySelector("[aria-modal='true']");
+      if (modal && !modalOpeners.has(modal)) modalOpeners.set(modal, focusOutsideModal);
+    }
+    for (const removed of record.removedNodes) {
+      if (!(removed instanceof Element)) continue;
+      const modal = removed.matches("[aria-modal='true']") ? removed : removed.querySelector("[aria-modal='true']");
+      const opener = modal && modalOpeners.get(modal);
+      if (opener?.isConnected && !openModals().length) opener.focus();
+    }
+  }
+}).observe(document.body, { childList: true, subtree: true });
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Tab") return;
+  const modal = openModals().pop();
+  if (!modal) return;
+  const items = [...modal.querySelectorAll("button, input, select, textarea, a[href], [tabindex]:not([tabindex='-1'])")].filter((item) => !item.disabled && item.getClientRects().length);
+  if (!items.length) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (!modal.contains(document.activeElement)) {
+    event.preventDefault();
+    first.focus();
+  } else if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+});

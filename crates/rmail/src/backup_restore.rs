@@ -50,7 +50,13 @@ pub fn message(entry: &Entry) -> Option<Message<'_>> {
         (rest, "")
     } else {
         let (mailbox, folder) = rest.rsplit_once('/')?;
-        if !folder.starts_with('.') || !mailbox.ends_with("/Maildir") {
+        // One safe path component: a dot folder, never "." or ".." (the
+        // backup may hold names outside the IMAP naming policy).
+        if !folder.starts_with('.')
+            || folder.trim_start_matches('.').is_empty()
+            || folder.contains(['/', '\\', '\0'])
+            || !mailbox.ends_with("/Maildir")
+        {
             return None;
         }
         (mailbox, folder)
@@ -359,6 +365,31 @@ mod tests {
         backup::create(&data, &backup, &["mail"], BackupLimits::default()).unwrap();
         let manifest = Manifest::read(&backup, BackupLimits::default()).unwrap();
         (root, data, manifest)
+    }
+
+    #[test]
+    fn message_rejects_folders_that_escape_the_maildir() {
+        let (_root, _data, manifest) = setup();
+        let mut entry = manifest
+            .entries
+            .iter()
+            .find(|e| !e.directory)
+            .unwrap()
+            .clone();
+        for path in [
+            "mail/example.test/alice/Maildir/../cur/x",
+            "mail/example.test/alice/Maildir/./cur/x",
+            "mail/example.test/alice/Maildir/.../cur/x",
+        ] {
+            entry.path = path.to_owned();
+            assert!(message(&entry).is_none(), "{path}");
+        }
+        entry.path = "mail/example.test/alice/Maildir/.Sent/cur/x".to_owned();
+        assert!(message(&entry).is_some());
+        // A safe name outside the IMAP policy (over 128 bytes) still restores.
+        let long = format!(".{}", "a".repeat(129));
+        entry.path = format!("mail/example.test/alice/Maildir/{long}/cur/x");
+        assert_eq!(message(&entry).map(|m| m.folder), Some(long.as_str()));
     }
 
     #[test]

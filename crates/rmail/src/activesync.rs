@@ -3570,8 +3570,10 @@ fn provision(request: Option<&Element>, state_root: &Path, device_dir: &Path) ->
         .and_then(|r| r.child("Provision:RemoteWipe"))
         .and_then(|w| w.child_text("Provision:Status"))
     {
-        if status == "1" {
-            let _ = std::fs::rename(&wipe, device_dir.join("blocked"));
+        if status == "1"
+            && let Err(error) = std::fs::rename(&wipe, device_dir.join("blocked"))
+        {
+            eprintln!("rmail: activesync could not mark a wiped device blocked: {error}");
         }
         return wbxml_reply(
             &Element::new("Provision:Provision")
@@ -3606,7 +3608,9 @@ fn provision(request: Option<&Element>, state_root: &Path, device_dir: &Path) ->
     match acknowledged {
         // The device applied the policy it was sent.
         Some(acked) if acked == key => {
-            let _ = std::fs::write(device_dir.join("policy_key"), &key);
+            if let Err(error) = std::fs::write(device_dir.join("policy_key"), &key) {
+                eprintln!("rmail: activesync could not store the policy key: {error}");
+            }
         }
         Some(_) => {}
         None => {

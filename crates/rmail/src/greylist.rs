@@ -222,11 +222,7 @@ impl Greylist {
         let Ok(bytes) = bytes else {
             return;
         };
-        let temp = path.with_extension("tmp");
-        if std::fs::write(&temp, bytes)
-            .and_then(|()| std::fs::rename(&temp, path))
-            .is_err()
-        {
+        if crate::util::write_atomic(path, &bytes, 0o600).is_err() {
             eprintln!("rmail: could not save the greylist");
         }
     }

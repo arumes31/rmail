@@ -981,9 +981,11 @@ impl Authenticator for InMemoryAuthenticator {
         password: &[u8],
     ) -> Result<Option<AuthIdentity>, AuthError> {
         match self.users.get(username) {
-            Some(expected) if expected.as_slice() == password => Ok(Some(AuthIdentity {
-                username: username.to_owned(),
-            })),
+            Some(expected) if crate::admin_auth::constant_time_eq(expected, password) => {
+                Ok(Some(AuthIdentity {
+                    username: username.to_owned(),
+                }))
+            }
             _ => Ok(None),
         }
     }
