@@ -50,7 +50,11 @@ pub fn message(entry: &Entry) -> Option<Message<'_>> {
         (rest, "")
     } else {
         let (mailbox, folder) = rest.rsplit_once('/')?;
-        if crate::maildir_mailbox::folder_name_from_dir(folder).is_none()
+        // One safe path component: a dot folder, never "." or ".." (the
+        // backup may hold names outside the IMAP naming policy).
+        if !folder.starts_with('.')
+            || folder.trim_start_matches('.').is_empty()
+            || folder.contains(['/', '\\', '\0'])
             || !mailbox.ends_with("/Maildir")
         {
             return None;
@@ -382,6 +386,10 @@ mod tests {
         }
         entry.path = "mail/example.test/alice/Maildir/.Sent/cur/x".to_owned();
         assert!(message(&entry).is_some());
+        // A safe name outside the IMAP policy (over 128 bytes) still restores.
+        let long = format!(".{}", "a".repeat(129));
+        entry.path = format!("mail/example.test/alice/Maildir/{long}/cur/x");
+        assert_eq!(message(&entry).map(|m| m.folder), Some(long.as_str()));
     }
 
     #[test]

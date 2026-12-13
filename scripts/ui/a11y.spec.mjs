@@ -16,6 +16,7 @@ test("webmail launcher state, dialog focus trap and focus return", async ({ page
   await expect(page.locator("#web-launcher a").first()).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(launcher).toHaveAttribute("aria-expanded", "false");
+  await expect(launcher).toBeFocused();
 
   const opener = page.locator('[data-action="settings"]').first();
   await opener.focus();

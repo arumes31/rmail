@@ -209,8 +209,12 @@ export async function setFlag(flag, on, target = { folder: state.folder, uids: s
 }
 
 export function closeMenus() {
-  el("web-launcher").hidden = true;
-  document.querySelector("[data-action='app-launcher']")?.setAttribute("aria-expanded", "false");
+  const launcher = el("web-launcher");
+  const toggle = document.querySelector("[data-action='app-launcher']");
+  // Focus inside the closing launcher would be lost: hand it back to the toggle.
+  if (launcher.contains(document.activeElement)) toggle?.focus();
+  launcher.hidden = true;
+  toggle?.setAttribute("aria-expanded", "false");
   const menu = el("web-more-menu");
   if (menu) menu.remove();
 }

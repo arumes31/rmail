@@ -5948,6 +5948,7 @@
   const dialogCloseHooks = [];
 
   // `stack` opens on top of the current dialog (password step-up) instead of replacing it.
+  let dialogSerial = 0;
   function showDialog({ title, body, confirmLabel, danger, onConfirm, onClose, stack }) {
     const host = el("adm-dialog-host");
     if (!stack) {
@@ -5973,7 +5974,7 @@
     dialog.setAttribute("aria-modal", "true");
     const head = node("header", "mt-dialog__head");
     const heading = node("h2", "mt-dialog__title", t(title));
-    heading.id = "adm-dialog-title";
+    heading.id = `adm-dialog-title-${++dialogSerial}`;
     dialog.setAttribute("aria-labelledby", heading.id);
     head.appendChild(heading);
     const close = button("", "mt-icon-btn", closeDialog);
