@@ -1,0 +1,40 @@
+name: Bug report
+description: Something in rmail does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Security problems go to a [private advisory](https://github.com/arumes31/rmail/security/advisories/new), not here. Remove addresses, host names and secrets from logs.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Image tag or the output of `rmail --version`.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [SMTP / delivery, IMAP, ActiveSync, CalDAV / CardDAV, Webmail, Admin center, Spam / virus filtering, Backups / updates, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. …\n2. …"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual result
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "`docker compose logs rmail`, redacted."
+      render: text

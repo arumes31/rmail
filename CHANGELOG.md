@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Images are published
+from `main` and tagged with the short commit SHA, so entries are grouped by
+date until versioned releases start.
+
+## [Unreleased]
+
+### Added
+
+- README demo of the webmail (recorded by `scripts/record-demo.sh`), animated
+  banner and feature graphics, contributing guide, security policy, code of
+  conduct, issue and pull request templates.
+- Playwright accessibility test for the app launcher and dialog focus handling.
+
+### Fixed
+
+- Backup restore rejects folder entries such as `..` that would escape the
+  Maildir.
+- Webmail dialogs keep keyboard focus inside and return it to the opener; the
+  app launcher reports its state; the message list shows a focus outline.
+- Admin passkey rename and removal use the app's own dialogs and translations.
+- Directory fsync and ActiveSync state write failures are logged instead of
+  dropped; the greylist is saved atomically; panics log only their location.
+
+## 2026-12-12
+
+### Changed
+
+- rustls 0.23.48 through one provider helper; dependency updates for
+  PostgreSQL 18, Playwright 1.65.2, Rust 1.100.1 and Alpine 3.25.
+
+### Fixed
+
+- Audit fixes across mailbox lifecycle, mail flow, IMAP sync, webmail, admin,
+  operations, updates and backups (#171–#177).
+
+[Unreleased]: https://github.com/arumes31/rmail/compare/5dd9272...HEAD
