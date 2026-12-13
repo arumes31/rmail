@@ -17,7 +17,7 @@
 
     <div class="web-app">
       <header class="web-topbar" role="banner">
-        <button class="web-topbar__waffle" type="button" aria-label="App launcher" title="App launcher" data-action="app-launcher">
+        <button class="web-topbar__waffle" type="button" aria-label="App launcher" title="App launcher" data-action="app-launcher" aria-expanded="false" aria-controls="web-launcher" aria-haspopup="true">
           <span class="icon icon--GlobalNavButton" aria-hidden="true"></span>
         </button>
 
@@ -189,7 +189,7 @@
     </div>
 
     <!-- Large side panel used by the app launcher and account menu -->
-    <div class="web-launcher" id="web-launcher" hidden>
+    <div class="web-launcher" id="web-launcher" role="region" aria-label="Apps" hidden>
       <div class="web-launcher__grid">
         <a class="web-launcher__app" href="/web/"><span class="web-launcher__tile web-launcher__tile--mail"><span class="icon icon--Mail" aria-hidden="true"></span></span><span>Mail</span></a>
         <a class="web-launcher__app" href="#" data-action="calendar"><span class="web-launcher__tile web-launcher__tile--calendar"><span class="icon icon--Calendar" aria-hidden="true"></span></span><span>Calendar</span></a>

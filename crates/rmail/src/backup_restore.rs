@@ -50,7 +50,9 @@ pub fn message(entry: &Entry) -> Option<Message<'_>> {
         (rest, "")
     } else {
         let (mailbox, folder) = rest.rsplit_once('/')?;
-        if !folder.starts_with('.') || !mailbox.ends_with("/Maildir") {
+        if crate::maildir_mailbox::folder_name_from_dir(folder).is_none()
+            || !mailbox.ends_with("/Maildir")
+        {
             return None;
         }
         (mailbox, folder)
@@ -359,6 +361,27 @@ mod tests {
         backup::create(&data, &backup, &["mail"], BackupLimits::default()).unwrap();
         let manifest = Manifest::read(&backup, BackupLimits::default()).unwrap();
         (root, data, manifest)
+    }
+
+    #[test]
+    fn message_rejects_folders_that_escape_the_maildir() {
+        let (_root, _data, manifest) = setup();
+        let mut entry = manifest
+            .entries
+            .iter()
+            .find(|e| !e.directory)
+            .unwrap()
+            .clone();
+        for path in [
+            "mail/example.test/alice/Maildir/../cur/x",
+            "mail/example.test/alice/Maildir/./cur/x",
+            "mail/example.test/alice/Maildir/.../cur/x",
+        ] {
+            entry.path = path.to_owned();
+            assert!(message(&entry).is_none(), "{path}");
+        }
+        entry.path = "mail/example.test/alice/Maildir/.Sent/cur/x".to_owned();
+        assert!(message(&entry).is_some());
     }
 
     #[test]

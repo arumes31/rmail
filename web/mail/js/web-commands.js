@@ -210,6 +210,7 @@ export async function setFlag(flag, on, target = { folder: state.folder, uids: s
 
 export function closeMenus() {
   el("web-launcher").hidden = true;
+  document.querySelector("[data-action='app-launcher']")?.setAttribute("aria-expanded", "false");
   const menu = el("web-more-menu");
   if (menu) menu.remove();
 }
@@ -686,7 +687,10 @@ export function boot() {
     }
     const action = target.dataset.action;
     if (action === "app-launcher") {
-      el("web-launcher").hidden = !el("web-launcher").hidden;
+      const launcher = el("web-launcher");
+      launcher.hidden = !launcher.hidden;
+      target.setAttribute("aria-expanded", String(!launcher.hidden));
+      if (!launcher.hidden) launcher.querySelector("a")?.focus();
       return;
     }
     event.preventDefault();

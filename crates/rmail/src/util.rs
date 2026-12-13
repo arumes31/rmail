@@ -195,10 +195,11 @@ fn stage(path: &Path, bytes: &[u8], mode: u32) -> io::Result<std::path::PathBuf>
 }
 
 /// Best-effort fsync of a directory, so a rename or create in it is durable.
+/// A failure is logged: the data is written, only its durability is in doubt.
 #[cfg(unix)]
 pub fn sync_dir(path: &Path) {
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
+    if let Err(error) = File::open(path).and_then(|directory| directory.sync_all()) {
+        eprintln!("rmail: could not fsync {}: {error}", path.display());
     }
 }
 

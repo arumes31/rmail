@@ -6226,28 +6226,46 @@
       const used = passkey.last_used_at ? `last used ${fmtTime(passkey.last_used_at)}` : "never used";
       row.appendChild(node("span", "", `${passkey.name} (added ${fmtTime(passkey.created_at)}, ${used})`));
       const actions = node("span", "adm-statusrow__value");
-      const rename = button("", "mt-icon-btn", async () => {
-        const name = window.prompt("New name for this passkey", passkey.name);
-        if (name === null) return;
-        try {
-          await api(`/session/passkeys/${passkey.id}`, "PUT", { name: name.trim() });
-          passkeysDialog();
-        } catch (error) {
-          toast(error.message, "error");
-        }
+      const rename = button("", "mt-icon-btn", () => {
+        const form = node("div", "adm-form");
+        const name = field(form, "New name for this passkey", input("text", passkey.name));
+        showDialog({
+          title: "Rename passkey",
+          body: form,
+          confirmLabel: "Rename",
+          stack: true,
+          onConfirm: async () => {
+            try {
+              await api(`/session/passkeys/${passkey.id}`, "PUT", { name: name.value.trim() });
+              passkeysDialog();
+            } catch (error) {
+              toast(error.message, "error");
+              return false;
+            }
+          },
+        });
       });
       rename.title = t("Rename passkey");
       rename.setAttribute("aria-label", t("Rename passkey"));
       rename.appendChild(icon("Edit"));
-      const remove = button("", "mt-icon-btn", async () => {
-        if (!window.confirm(`Remove the passkey "${passkey.name}"?`)) return;
-        try {
-          await api(`/session/passkeys/${passkey.id}`, "DELETE");
-          toast("Passkey removed.");
-          passkeysDialog();
-        } catch (error) {
-          toast(error.message, "error");
-        }
+      const remove = button("", "mt-icon-btn", () => {
+        showDialog({
+          title: "Remove passkey",
+          body: node("p", "adm-dialog__text", t("Remove the passkey \"{name}\"?", { name: passkey.name })),
+          confirmLabel: "Remove",
+          danger: true,
+          stack: true,
+          onConfirm: async () => {
+            try {
+              await api(`/session/passkeys/${passkey.id}`, "DELETE");
+              toast("Passkey removed.");
+              passkeysDialog();
+            } catch (error) {
+              toast(error.message, "error");
+              return false;
+            }
+          },
+        });
       });
       remove.title = t("Remove passkey");
       remove.setAttribute("aria-label", t("Remove passkey"));

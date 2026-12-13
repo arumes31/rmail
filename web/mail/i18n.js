@@ -508,6 +508,7 @@
     "Subscribed.": "Abonniert.",
     "Rename folder": "Ordner umbenennen",
     Rename: "Umbenennen",
+    Apps: "Apps",
     "Folder renamed.": "Ordner umbenannt.",
     "Delete folder": "Ordner löschen",
     "Type {folder} to delete the folder and its messages": "Geben Sie {folder} ein, um den Ordner und seine Nachrichten zu löschen",

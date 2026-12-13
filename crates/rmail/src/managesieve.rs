@@ -454,7 +454,10 @@ impl Authenticator for InMemoryAuthenticator {
     fn authenticate(&self, authcid: &str, password: &[u8]) -> Option<String> {
         self.users
             .iter()
-            .find(|(user, expected)| user == authcid && expected.as_bytes() == password)
+            .find(|(user, expected)| {
+                user == authcid
+                    && crate::admin_auth::constant_time_eq(expected.as_bytes(), password)
+            })
             .map(|_| authcid.to_owned())
     }
 }

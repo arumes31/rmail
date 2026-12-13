@@ -90,11 +90,11 @@ impl AdminAuthorizer for AnyAuthorizer {
 }
 
 pub(crate) fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
-    if expected.len() != provided.len() {
-        return false;
-    }
+    use sha2::{Digest, Sha256};
+    // Compare digests so the timing does not leak the expected length either.
+    let (expected, provided) = (Sha256::digest(expected), Sha256::digest(provided));
     let mut difference = 0u8;
-    for (left, right) in expected.iter().zip(provided) {
+    for (left, right) in expected.iter().zip(provided.iter()) {
         difference |= left ^ right;
     }
     difference == 0

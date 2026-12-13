@@ -7,6 +7,13 @@ fn main() -> ExitCode {
     // New mail, state and key files are private unless a site sets a wider mode explicitly.
     #[cfg(target_os = "linux")]
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    // Panic text may carry session data (addresses, commands): log the location only.
+    std::panic::set_hook(Box::new(|info| {
+        let at = info
+            .location()
+            .map_or_else(String::new, |l| format!(" at {}:{}", l.file(), l.line()));
+        eprintln!("rmail: a task panicked{at}");
+    }));
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
