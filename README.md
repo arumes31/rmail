@@ -1,102 +1,144 @@
-<p align="center">
-  <img src="assets/readme/hero.svg?v=2" width="100%" alt="rmail, a self-hosted mail server written in Rust: mail, webmail, calendars, contacts and phone sync from one process">
-</p>
-
-<p align="center">
-  <a href="https://github.com/arumes31/rmail/actions/workflows/ci.yml"><img src="https://github.com/arumes31/rmail/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <a href="https://github.com/arumes31/rmail/actions/workflows/publish.yml"><img src="https://github.com/arumes31/rmail/actions/workflows/publish.yml/badge.svg" alt="Image publish status"></a>
-</p>
-
-<p align="center">
-  <a href="#getting-started">Getting started</a> ·
-  <a href="#key-features">Features</a> ·
-  <a href="#project-architecture">Architecture</a> ·
-  <a href="doc/operations.md">Operations guide</a> ·
-  <a href="doc/development.md">Development</a>
-</p>
-
-# rmail
-
-rmail runs the mail for your domains in one Rust process. It receives and
-sends mail over SMTP, serves IMAP to mail apps, syncs phones over ActiveSync,
-CalDAV and CardDAV, and brings its own webmail and admin center. Accounts and
-settings live in PostgreSQL, mail in plain Maildir on disk, and rspamd and
-ClamAV filter spam and viruses. It ships as a Docker image for amd64 and arm64
-and runs as an unprivileged user on a read-only root file system.
+<div align="center"><a name="readme-top"></a>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/webmail-dark.png">
-  <img src="assets/readme/webmail-light.png" width="100%" alt="The rmail webmail: folder list, inbox with eight messages and an open message in the reading pane">
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
+  <img alt="rmail: your own mail server. One Rust process, every client." src=".github/assets/banner-light.svg" width="100%">
 </picture>
 
-<sub>The webmail with synthetic demo data from the device lab.</sub>
+**Mail, webmail, calendars, contacts and phone sync for your domains, from one Rust process.**
 
-## Technology stack
+[Quick start](#quick-start) · [Features](#features) · [Docs](doc/operations.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
-| Area | Choice |
-| --- | --- |
-| Language | Rust, edition 2024, toolchain 1.100.0, MSRV 1.94, `unsafe` forbidden |
-| Async and HTTP | tokio 1.53, axum 0.8, axum-server 0.9 |
-| Database | PostgreSQL 18 through sqlx 0.9 |
-| TLS and certificates | rustls 0.23 (ring), instant-acme 0.8 for ACME HTTP-01 and DNS-01 |
-| Mail storage | Maildir on disk; a per-account SQLite FTS5 index for webmail search |
-| Spam and virus | rspamd 4.2 with Redis 8, ClamAV 1.4 |
-| Web UIs | plain JavaScript and CSS, embedded in the binary, no CDN |
-| Container | multi-stage `Dockerfile`, `debian:bookworm-slim` runtime, UID 10001, images pinned by digest |
+[![CI][ci-badge]][ci] [![Image][publish-badge]][publish] [![GHCR][ghcr-badge]][ghcr] [![Rust][rust-badge]][rust] [![License][license-badge]][license] [![Stars][stars-badge]][stars]
 
-The full table is in [doc/development.md](doc/development.md#technology-stack).
+<img src="assets/readme/demo.gif" width="100%" alt="Webmail demo: sign in, read messages, send a message and open it, search, flag, create a calendar event, add a contact and tasks, open settings, then the inbox in dark mode">
 
-## Project architecture
+<sub>Recorded at 1920×1080 against the device lab with synthetic data. [Full-resolution MP4](assets/readme/demo.mp4) · regenerate with `scripts/record-demo.sh`.</sub>
 
-<p align="center">
-  <img src="assets/readme/architecture.svg" width="100%" alt="Clients connect to one rmail process. Incoming mail passes SMTP, SPF, DKIM and DMARC, rspamd and ClamAV and the durable queue, then Sieve and Maildir or outbound SMTP. The same process serves IMAP, ManageSieve, JMAP, CalDAV, CardDAV, ActiveSync, webmail, the admin API and autoconfig, backed by PostgreSQL, Maildir under /data, rspamd with Redis, and ClamAV.">
-</p>
+</div>
 
-- Each listener is switched on by an environment variable (`SMTP_BIND`,
-  `IMAPS_BIND`, `HTTP_BIND`, ...); a reverse proxy sits in front of the web
-  listener.
-- Incoming mail passes SPF, DKIM and DMARC, mail flow rules, greylisting,
-  rspamd and ClamAV, then a durable queue on disk. A worker delivers it to the
-  Maildir (through Sieve) or to other servers, with retries and bounces.
-- PostgreSQL holds accounts, aliases, quarantine, settings and the audit log,
-  with separate roles for migrations, serving and backups.
-- Mail stays in Maildir under `/data/domains/<domain>/<user>/Maildir`, so it
-  is readable without rmail.
+<details>
+<summary><b>Table of contents</b></summary>
+
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Quick start](#quick-start)
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [Documentation](#documentation)
+- [Development](#development)
+- [Contributing](#contributing)
+- [Community and support](#community-and-support)
+- [Star history](#star-history)
+- [License](#license)
+
+</details>
+
+## Features
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/features-dark.svg">
+  <img alt="Mail in and out; spam and virus filtering; every client; webmail; admin center; runs unattended" src=".github/assets/features-light.svg" width="100%">
+</picture>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/readme/webmail-dark.png">
+        <img src="assets/readme/webmail-light.png" alt="The webmail inbox with an open message">
+      </picture>
+      <b>Webmail</b><br>Conversations, rich-text compose, send later, search, passkeys, English and German.
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/readme/calendar.png" alt="The webmail calendar in month view">
+      <b>Calendar, contacts and tasks</b><br>The same data your phone syncs over CalDAV, CardDAV and ActiveSync.
+    </td>
+  </tr>
+</table>
+
+- **Mail in and out**: MX on 25, submission on 587 and 465, SPF, DKIM, DMARC
+  with reports, MTA-STS, and a durable queue with retries and bounces.
+- **Spam and virus filtering**: rspamd and ClamAV, greylisting, DNSBLs, mail
+  flow rules, and a quarantine that users and admins can release from.
+- **Every client**: IMAP with IDLE, CONDSTORE and QRESYNC, ManageSieve,
+  ActiveSync, CalDAV and CardDAV, autodiscover and autoconfig, optional JMAP.
+- **Admin center**: domains, mailboxes, aliases, shared mailboxes, quotas,
+  DKIM keys, a DNS check, the queue, message trace and an audit log, with
+  roles, TOTP and passkeys for admins.
+- **Built to run unattended**: TLS reload without restarts, ACME, verified
+  incremental backups with per-message restore, health checks, alerting, and
+  updates that roll back on failure.
+
+The full list, protocol by protocol, is in [doc/features.md](doc/features.md).
+
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/how-it-works-dark.svg">
+  <img alt="Clients connect to one rmail process, which filters mail and stores it in PostgreSQL and Maildir" src=".github/assets/how-it-works-light.svg" width="100%">
+</picture>
+
+Every protocol is served by one rmail process; each listener is switched on by
+an environment variable. Incoming mail passes SPF, DKIM, DMARC, rspamd and
+ClamAV, then a durable queue on disk. Accounts and settings live in
+PostgreSQL, and mail stays in plain Maildir, readable without rmail.
+
+<details>
+<summary>Architecture diagram</summary>
+
+<img src="assets/readme/architecture.svg" width="100%" alt="Clients connect to one rmail process. Incoming mail passes SMTP, SPF, DKIM and DMARC, rspamd and ClamAV and the durable queue, then Sieve and Maildir or outbound SMTP. The same process serves IMAP, ManageSieve, JMAP, CalDAV, CardDAV, ActiveSync, webmail, the admin API and autoconfig, backed by PostgreSQL, Maildir under /data, rspamd with Redis, and ClamAV.">
 
 Details are in [doc/development.md](doc/development.md#project-architecture).
+</details>
 
-## Getting started
+## Quick start
 
 You need Docker with Compose v2, a host name with MX and A records (for example
-`mail.example.com`) and a TLS certificate, or ACME (see the `ACME_*` settings).
+`mail.example.com`) and a TLS certificate, or ACME (`ACME_*` settings).
 
 ```sh
 git clone https://github.com/arumes31/rmail && cd rmail
-cp rmail.compose.env.example rmail.compose.env   # fill in secrets, chmod 600
+cp rmail.compose.env.example rmail.compose.env    # fill in passwords and MAIL_HOSTNAME
+COMPOSE_FILE=compose.yaml:compose.ghcr.yaml docker compose --env-file rmail.compose.env up -d
+```
+
+Prepare the data directories, secret key and certificates first, as shown
+under [Installation](#installation). The web listener is published on
+`127.0.0.1:8443`, so put a [reverse proxy](doc/operations.md) in front of it
+for port 443. Then create the first admin and sign in at
+`https://mail.example.com/adm/`.
+
+## Installation
+
+<details open>
+<summary><b>Docker (GHCR), recommended</b></summary>
+
+Images: `ghcr.io/arumes31/rmail` and `ghcr.io/arumes31/rmail-import`, for
+`linux/amd64` and `linux/arm64`.
+
+| Tag | Meaning |
+| --- | --- |
+| `latest` | The newest build from `main` that passed CI |
+| `<short-sha>` | One commit, for pinning in production (`RMAIL_VERSION`) |
+
+```sh
+cp rmail.compose.env.example rmail.compose.env   # secrets, then chmod 600
 mkdir -p data backups/files backups/db certs postgres
 sudo chown 10001:10001 data backups/files         # = RMAIL_UID:RMAIL_GID
 sudo chown 999:999 backups/db                     # pg-backup runs as uid 999
 openssl rand -base64 32 > secret.key              # RMAIL_SECRET_KEY
 sudo chown 10001:10001 secret.key && chmod 400 secret.key
 cp /path/to/fullchain.pem /path/to/privkey.pem certs/
-```
 
-Choose where the image comes from, once per shell, and start the stack:
-
-```sh
-export COMPOSE_FILE=compose.yaml:compose.ghcr.yaml   # published images from GitHub Container Registry
-# export COMPOSE_FILE=compose.yaml                   # or build from this checkout (add --build below)
+export COMPOSE_FILE=compose.yaml:compose.ghcr.yaml   # published images
 docker compose --env-file rmail.compose.env up -d
 ```
 
 `compose.yaml` starts PostgreSQL, a one-shot `migrate` job, rmail, rspamd,
-Redis, ClamAV and a daily `pg_dump`. Database and Redis sit on an internal
-network. The web listener is published on `127.0.0.1:8443` for a reverse proxy
-(`RMAIL_HTTP_PUBLISH`). Every variable is documented in
-`rmail.compose.env.example`. All services drop capabilities and set
-`no-new-privileges`; rmail, rspamd, Redis and pg-backup also run with a
-read-only root filesystem. `compose.ghcr.yaml` only swaps the images
-(`RMAIL_VERSION` picks a tag: `latest` or a commit's short SHA).
+Redis, ClamAV and a daily `pg_dump`, each with a health check. There is no
+single `docker run` line: rmail needs PostgreSQL, rspamd and ClamAV beside it.
+The web listener is published on `127.0.0.1:8443` for a reverse proxy.
 
 Create the first admin; the password (12+ characters) is read from stdin:
 
@@ -106,123 +148,112 @@ docker compose --env-file rmail.compose.env run --rm -T \
   rmail admin add admin < password.txt
 ```
 
-Then sign in at `https://mail.example.com/adm/`, add your domain and
-mailboxes, and run the DNS check. Update later with
-`scripts/update.sh "$COMPOSE_FILE" rmail.compose.env`: it pulls or builds the
-new image, migrates, and rolls back if rmail does not come up healthy.
+**Update** with `scripts/update.sh "$COMPOSE_FILE" rmail.compose.env`. It
+pulls the new image, migrates, and rolls back if rmail does not come up
+healthy. Backups run daily; see the [operations guide](doc/operations.md).
 
-More in the [operations guide](doc/operations.md): production settings,
-reverse proxy, MTA-STS, backups and monitoring, updates, import from an
-existing server, CLI commands and a
-[troubleshooting runbook](doc/operations.md#troubleshooting).
+<details>
+<summary>Troubleshooting</summary>
 
-## Project structure
+- `permission denied` under `/data`: the directories must belong to
+  `RMAIL_UID:RMAIL_GID` (10001 by default).
+- Not healthy: `docker compose logs -f rmail`, then `rmail doctor` in the
+  container, or the DNS check in the admin center.
+- Everything else: the [troubleshooting runbook](doc/operations.md#troubleshooting).
+</details>
+</details>
 
-```text
-crates/rmail/          Server binary and library: protocols, queue, admin, webmail, DAV, ActiveSync
-  src/main.rs          CLI entry point and listener wiring
-  migrations/          PostgreSQL schema migrations (sqlx)
-  tests/               Integration tests and PostgreSQL contract tests
-crates/rmail-config/   Environment configuration parsing and validation
-crates/rmail-tls/      Certificate loading, TLS policy, live reload
-crates/rmail-import/   One-shot import from an existing server
-web/                   Embedded browser UIs: mail/ (webmail), adm/ (admin), quarantine/
-lab/                   PostgreSQL role init, rspamd config, device and browser test lab
-scripts/               Update, test and benchmark scripts; Playwright tests in scripts/ui/
-doc/                   Operations guide, feature reference, development guide
-compose.yaml           Production stack, built from this checkout
-compose.ghcr.yaml      Overlay: the same stack with the published images
+<details>
+<summary><b>Build from source</b></summary>
+
+```sh
+export COMPOSE_FILE=compose.yaml
+docker compose --env-file rmail.compose.env up -d --build
 ```
 
-## Key features
+Or build the binaries with Rust 1.100 (`rust-toolchain.toml`):
+`cargo build --release --locked`.
+</details>
 
-- **Mail in and out**: MX on 25, submission on 587 and 465, SPF, DKIM,
-  DMARC with reports, MTA-STS, and a durable queue with retries and bounces.
-- **Spam and virus filtering**: rspamd and ClamAV, greylisting, DNSBLs, mail
-  flow rules, and a quarantine that users and admins can release from.
-- **Every client**: IMAP with IDLE, CONDSTORE and QRESYNC, ManageSieve,
-  ActiveSync for phones, CalDAV and CardDAV, autodiscover and autoconfig, and
-  JMAP if you switch it on.
-- **Webmail**: conversations, rich-text compose, send later, calendar,
-  contacts and tasks, passkey sign-in, English and German.
-- **Admin center**: domains, mailboxes, aliases, shared mailboxes, quotas,
-  DKIM keys, a DNS check, the queue, quarantine, message trace and an audit
-  log, with roles, TOTP and passkeys for admins.
-- **Built to run unattended**: TLS reload without restarts, ACME, incremental
-  verified file backups (restore a mailbox or a message from the admin
-  center), database backups, health checks, alerting, and staged updates that
-  roll back on failure.
+## Configuration
 
-The full list, protocol by protocol, is in [doc/features.md](doc/features.md).
+Every variable is documented in
+[`rmail.compose.env.example`](rmail.compose.env.example). The ones you set first:
 
-## Development workflow
+| Variable | Default | Required | Description |
+| --- | --- | --- | --- |
+| `MAIL_HOSTNAME` | `mail.example.com` | yes | Public host name (MX, HELO, TLS) |
+| `RMAIL_DB_PASSWORD`, `RMAIL_MIGRATOR_PASSWORD`, `RMAIL_APP_PASSWORD` | — | yes | PostgreSQL roles: owner, migrations, server |
+| `RMAIL_SECRET_KEY` | `./secret.key` | yes | Key file that encrypts stored secrets |
+| `RSPAMD_PASSWORD`, `REDIS_PASSWORD` | — | yes | Filter sidecar credentials |
+| `WEBAUTHN_ORIGIN` | — | for passkeys | `https://mail.example.com` |
+| `HTTP_TRUSTED_PROXIES` | — | behind a proxy | Proxies whose `X-Forwarded-For` is trusted |
+| `MTA_STS_MODE` | `testing` | no | `testing` or `enforce` |
+| `ADMIN_REQUIRE_MFA` | `true` | no | Admins must use TOTP or a passkey |
+| `BACKUP_INTERVAL_HOURS` / `BACKUP_KEEP` | `24` / `7` | no | File backup schedule and retention |
+| `RMAIL_HTTP_PUBLISH` | `127.0.0.1:8443` | no | Where the web listener is published |
 
-Work on a branch and open a pull request; nothing is committed to `main`
-directly. Before pushing:
+## Documentation
+
+- [Operations guide](doc/operations.md): production settings, reverse proxy,
+  MTA-STS, backups, monitoring, updates, import, CLI and runbook
+- [Feature reference](doc/features.md): every protocol and option
+- [Development guide](doc/development.md): stack, architecture, coding
+  standards and tests
+
+## Development
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+sh scripts/test-ui.sh          # Playwright browser tests in the device lab
 ```
 
-CI runs the same on x64 and arm64, plus `cargo deny` (advisories and
-licences), line coverage with a floor, PostgreSQL contract tests, browser
-smoke tests, CodeQL and a vulnerability scan of the image. After CI passes on
-`main`, the images `ghcr.io/arumes31/rmail` and `ghcr.io/arumes31/rmail-import`
-are published for amd64 and arm64, tagged `latest` and with the short commit
-SHA. See [doc/development.md](doc/development.md#development-workflow).
-
-## Coding standards
-
-- `rustfmt` and `clippy -D warnings` on all targets; `unsafe_code = "forbid"`.
-- Every network input is bounded: line lengths, message sizes, header and MIME
-  budgets, connection counts and timeouts.
-- Secrets are never logged or echoed; password buffers are zeroized.
-- Logins are checked in constant time and failed attempts are throttled with
-  one budget across SMTP AUTH, IMAP, ManageSieve, DAV and webmail.
-- Database roles get only the privileges they need; migrations run under their
-  own role.
-- Dependencies are locked in `Cargo.lock`; container images are pinned by
-  digest. JavaScript, CSS and fonts are served by rmail itself.
-
-The full list is in [doc/development.md](doc/development.md#coding-standards).
-
-## Testing
-
-| Kind | Where | Run |
-| --- | --- | --- |
-| Unit tests | next to the code in `crates/*/src` | `cargo test --workspace --locked` |
-| Integration tests | `crates/*/tests` | same command |
-| PostgreSQL contract tests | `crates/rmail/tests/*_pg.rs` (`#[ignore]`) | `sh scripts/test-pg-contracts.sh` against a disposable database |
-| Browser smoke tests | `scripts/ui/` (Playwright, Chromium) | `sh scripts/test-ui.sh` |
-| Update and rollback | a throwaway compose stack | `sh scripts/test-update.sh` |
-| Device lab | `lab/compose.device.yaml` | `sh scripts/device-lab.sh up` |
-
-Never point the test variables at a database or scanner that holds real data.
-See [doc/development.md](doc/development.md#testing).
+CI runs these on x64 and arm64, plus `cargo deny`, a coverage floor,
+PostgreSQL contract tests, ACME against Pebble, CodeQL and a Trivy scan of the
+image. Rust 2024, `unsafe` forbidden, every network input bounded.
 
 ## Contributing
 
-1. Create a branch from `main`.
-2. Keep the change focused and add a test for new behaviour; the tests next to
-   the code you touch show the style.
-3. Run fmt, clippy and the tests (see above), and update `doc/` when a command,
-   setting, listener or migration changes.
-4. Open a pull request and wait for CI to pass.
+Read [CONTRIBUTING.md](CONTRIBUTING.md), then pick a
+[good first issue](https://github.com/arumes31/rmail/labels/good%20first%20issue).
+
+<a href="https://github.com/arumes31/rmail/graphs/contributors"><img src="https://contrib.rocks/image?repo=arumes31/rmail" alt="Contributors"></a>
+
+## Community and support
+
+- Questions and bugs: [issues](https://github.com/arumes31/rmail/issues/new/choose)
+- Vulnerabilities: privately, as described in [SECURITY.md](SECURITY.md)
+- Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+
+## Star history
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=arumes31/rmail&type=Date&theme=dark">
+  <img alt="Star history" src="https://api.star-history.com/svg?repos=arumes31/rmail&type=Date" width="600">
+</picture>
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Copyright © 2026 arumes31.
+MIT, see [LICENSE](LICENSE). Copyright © 2026 arumes31.
 
-Third-party notices are in `LICENSES/` and are copied into the image under
-`/usr/share/doc/rmail/licenses/`:
+Third-party notices are in `LICENSES/` and in the image under
+`/usr/share/doc/rmail/licenses/`: Unicode CLDR data (Unicode License v3), the
+Selawik font (SIL OFL 1.1), Lucide icons (ISC), and `THIRD-PARTY-CRATES.txt`
+generated by [cargo-about](https://github.com/EmbarkStudios/cargo-about).
 
-- Unicode data (CLDR Windows time-zone names) — Unicode License v3
-- Selawik font — SIL Open Font License 1.1
-- Lucide icons — ISC
+<p align="right"><a href="#readme-top">Back to top</a></p>
 
-The image build also writes `THIRD-PARTY-CRATES.txt` there: the licence
-texts of every Rust crate linked into the binaries, generated by
-[cargo-about](https://github.com/EmbarkStudios/cargo-about) from `about.toml`
-and `Cargo.lock`.
+[ci]: https://github.com/arumes31/rmail/actions/workflows/ci.yml
+[ci-badge]: https://img.shields.io/github/actions/workflow/status/arumes31/rmail/ci.yml?branch=main&style=flat-square&labelColor=black&logo=githubactions&logoColor=white&label=CI
+[publish]: https://github.com/arumes31/rmail/actions/workflows/publish.yml
+[publish-badge]: https://img.shields.io/github/actions/workflow/status/arumes31/rmail/publish.yml?branch=main&style=flat-square&labelColor=black&logo=docker&logoColor=white&label=image
+[ghcr]: https://github.com/arumes31/rmail/pkgs/container/rmail
+[ghcr-badge]: https://img.shields.io/badge/ghcr.io-arumes31%2Frmail-f07a45?style=flat-square&labelColor=black&logo=github
+[rust]: rust-toolchain.toml
+[rust-badge]: https://img.shields.io/badge/rust-1.100-f07a45?style=flat-square&labelColor=black&logo=rust
+[license]: LICENSE
+[license-badge]: https://img.shields.io/github/license/arumes31/rmail?style=flat-square&labelColor=black
+[stars]: https://github.com/arumes31/rmail/stargazers
+[stars-badge]: https://img.shields.io/github/stars/arumes31/rmail?style=flat-square&labelColor=black&logo=github
