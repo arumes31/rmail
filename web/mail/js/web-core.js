@@ -228,25 +228,43 @@ export const hooks = {};
 // Every aria-modal dialog: Tab stays inside the topmost one, and focus goes
 // back to the control that opened it when it closes (WCAG 2.4.3).
 const modalOpeners = new WeakMap();
+// Open dialogs, oldest first: the last one is on top, whatever the document order.
+let modalStack = [];
 // Observer callbacks run after the dialog may have taken focus: remember the
-// last focus outside any dialog instead of reading activeElement late.
+// last focus outside any dialog and inside each one instead of reading activeElement late.
 let focusOutsideModal = null;
+const focusInModal = new WeakMap();
 document.addEventListener("focusin", (event) => {
-  if (!event.target.closest?.("[aria-modal='true']")) focusOutsideModal = event.target;
+  const modal = event.target.closest?.("[aria-modal='true']");
+  if (modal) focusInModal.set(modal, event.target);
+  else focusOutsideModal = event.target;
 });
-const openModals = () => [...document.querySelectorAll("[aria-modal='true']")].filter((modal) => modal.isConnected && modal.getClientRects().length);
+const openModals = () => modalStack.filter((modal) => modal.isConnected && modal.getClientRects().length);
 new MutationObserver((records) => {
   for (const record of records) {
     for (const added of record.addedNodes) {
       if (!(added instanceof Element)) continue;
       const modal = added.matches("[aria-modal='true']") ? added : added.querySelector("[aria-modal='true']");
-      if (modal && !modalOpeners.has(modal)) modalOpeners.set(modal, focusOutsideModal);
+      if (!modal || modalStack.includes(modal)) continue;
+      // Opened from inside another dialog: its opener is the control last focused there.
+      const parent = openModals().pop();
+      modalOpeners.set(modal, parent ? focusInModal.get(parent) : focusOutsideModal);
+      modalStack.push(modal);
     }
+  }
+  // Additions first: a dialog that replaces another in one step is already on
+  // the stack when the old one goes, so focus is not pulled out from under it.
+  for (const record of records) {
     for (const removed of record.removedNodes) {
       if (!(removed instanceof Element)) continue;
       const modal = removed.matches("[aria-modal='true']") ? removed : removed.querySelector("[aria-modal='true']");
-      const opener = modal && modalOpeners.get(modal);
-      if (opener?.isConnected && !openModals().length) opener.focus();
+      if (!modal || modal.isConnected) continue;
+      modalStack = modalStack.filter((open) => open !== modal);
+      let opener = modalOpeners.get(modal);
+      // Its opener's dialog closed meanwhile: go back to what opened that one.
+      while (opener && !opener.isConnected) opener = modalOpeners.get(opener.closest("[aria-modal='true']"));
+      const top = openModals().pop();
+      if (opener?.isConnected && (!top || top.contains(opener))) opener.focus();
     }
   }
 }).observe(document.body, { childList: true, subtree: true });
