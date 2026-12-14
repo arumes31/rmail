@@ -3,11 +3,9 @@
 import { test, expect } from "@playwright/test";
 
 test("contact favorite star keeps 3:1 contrast in both themes", async ({ page }) => {
+  // The stylesheet is enough: no sign-in, so no extra load on the lab's rate limit.
   await page.goto("/web/");
-  await page.getByLabel("Mailbox address").fill(process.env.RMAIL_UI_USER);
-  await page.getByLabel("Password").fill(process.env.RMAIL_UI_PASSWORD);
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.locator("#web-nav")).toContainText("Inbox");
+  await expect(page.getByLabel("Mailbox address")).toBeVisible();
 
   const ratios = await page.evaluate(() => {
     const luminance = (color) => {
