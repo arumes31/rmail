@@ -18,7 +18,8 @@ date until versioned releases start.
 
 - Backup restore rejects folder entries such as `..` that would escape the
   Maildir.
-- Webmail dialogs keep keyboard focus inside and return it to the opener; the
+- Webmail dialogs keep keyboard focus inside and return it to the opener, also
+  when one dialog opens from another; the
   app launcher reports its state; the message list shows a focus outline.
 - Admin passkey rename and removal use the app's own dialogs and translations.
 - Directory fsync and ActiveSync state write failures are logged instead of
