@@ -14,6 +14,10 @@ date until versioned releases start.
   conduct, issue and pull request templates.
 - Playwright accessibility test for the app launcher and dialog focus handling.
 
+### Changed
+
+- Playwright 1.66.0 for the UI lab image and both test clients.
+
 ### Fixed
 
 - Backup restore rejects folder entries such as `..` that would escape the
