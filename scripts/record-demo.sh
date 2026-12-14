@@ -49,7 +49,7 @@ sleep 5   # let the queue deliver
 docker compose --project-directory . -f lab/compose.device.yaml -f lab/compose.ui.yaml --env-file .device.env \
   run --rm -v "$ROOT/scripts/demo:/demo:ro" -v "$OUT:/out" ui sh -c '
     mkdir -p /tmp/ui && cp /ui/playwright.config.mjs /demo/demo.spec.mjs /tmp/ui/ && cd /tmp/ui &&
-    npm init -y >/dev/null && npm i -s --no-audit --no-fund @playwright/test@1.65.1 &&
+    npm init -y >/dev/null && npm i -s --no-audit --no-fund @playwright/test@1.66.0 &&
     npx playwright test --config playwright.config.mjs --retries 0 --output /out/results'
 
 VIDEO=$(find "$OUT/results" -name '*.webm' | head -1)
