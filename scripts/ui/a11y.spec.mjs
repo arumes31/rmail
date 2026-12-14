@@ -28,6 +28,25 @@ test("webmail launcher state, dialog focus trap and focus return", async ({ page
     await page.keyboard.press("Tab");
     expect(await dialog.evaluate((node) => node.contains(document.activeElement))).toBe(true);
   }
+
+  // A dialog opened from Settings: it comes before Settings in the document but
+  // is on top, keeps Tab inside, and its close returns focus into Settings.
+  await dialog.getByRole("button", { name: "Inbox rules", exact: true }).click();
+  await dialog.getByRole("button", { name: "Add rule", exact: true }).click();
+  const run = dialog.getByRole("button", { name: "Run on Inbox now", exact: true });
+  await run.focus();
+  await page.keyboard.press("Enter");
+  const confirm = page.locator("#web-dialog-host [aria-modal='true']");
+  await expect(confirm).toBeVisible();
+  for (let i = 0; i < 6; i += 1) {
+    await page.keyboard.press(i % 3 ? "Tab" : "Shift+Tab");
+    expect(await confirm.evaluate((node) => node.contains(document.activeElement))).toBe(true);
+  }
+  await page.keyboard.press("Escape");
+  await expect(confirm).toBeHidden();
+  await expect(dialog).toBeVisible();
+  await expect(run).toBeFocused();
+
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
   await expect(opener).toBeFocused();
