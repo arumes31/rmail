@@ -251,12 +251,18 @@ new MutationObserver((records) => {
       modalOpeners.set(modal, parent ? focusInModal.get(parent) : focusOutsideModal);
       modalStack.push(modal);
     }
+  }
+  // Additions first: a dialog that replaces another in one step is already on
+  // the stack when the old one goes, so focus is not pulled out from under it.
+  for (const record of records) {
     for (const removed of record.removedNodes) {
       if (!(removed instanceof Element)) continue;
       const modal = removed.matches("[aria-modal='true']") ? removed : removed.querySelector("[aria-modal='true']");
-      if (!modal) continue;
+      if (!modal || modal.isConnected) continue;
       modalStack = modalStack.filter((open) => open !== modal);
-      const opener = modalOpeners.get(modal);
+      let opener = modalOpeners.get(modal);
+      // Its opener's dialog closed meanwhile: go back to what opened that one.
+      while (opener && !opener.isConnected) opener = modalOpeners.get(opener.closest("[aria-modal='true']"));
       const top = openModals().pop();
       if (opener?.isConnected && (!top || top.contains(opener))) opener.focus();
     }
