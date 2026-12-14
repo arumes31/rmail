@@ -23,6 +23,7 @@ date until versioned releases start.
 - Admin passkey rename and removal use the app's own dialogs and translations.
 - Directory fsync and ActiveSync state write failures are logged instead of
   dropped; the greylist is saved atomically; panics log only their location.
+- The contact favorite star keeps 3:1 contrast on dark rows.
 
 ## 2026-12-12
 

@@ -3689,6 +3689,11 @@ body.web.is-dark .web-view.web-cal {
   color: #b45309;
 }
 
+/* Dark rows: the light theme's amber is below 3:1 there (WCAG 1.4.11). */
+body.web.is-dark .web-ct__star.is-on {
+  color: #f59e0b;
+}
+
 .web-ct__rail {
   position: absolute;
   top: 36px;
