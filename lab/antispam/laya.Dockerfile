@@ -31,7 +31,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: fetch the checkpoint into a Hugging Face hub cache.
 # ---------------------------------------------------------------------------
-FROM python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c AS model-fetch
+FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc AS model-fetch
 
 ARG LAYA_REPO=convaiinnovations/laya
 # Deliberately no default: a moving `main` would make every build a different model.
@@ -128,7 +128,7 @@ RUN --mount=type=secret,id=hf_token,required=false \
 # ---------------------------------------------------------------------------
 # Stage 2: CPU runtime.
 # ---------------------------------------------------------------------------
-FROM python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c AS runtime
+FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc AS runtime
 
 ARG LAYA_REVISION
 
