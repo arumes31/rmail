@@ -233,7 +233,9 @@ function renderMessage(data) {
       if (known !== false) return;
       // Earlier mail from them anywhere also makes them known; a failed search shows nothing.
       const found = await api(`/mail/search?all=true&q=${encodeURIComponent(`from:${address}`)}`).catch(() => null);
-      if (!found || (found.messages || []).filter((m) => addressesOf(m.from).some((a) => a.toLowerCase() === address)).length > 1) return;
+      const at = Date.parse(data.date);
+      const earlier = (found?.messages || []).some((m) => addressesOf(m.from).some((a) => a.toLowerCase() === address) && Date.parse(m.date) < at);
+      if (!found || earlier || Number.isNaN(at)) return;
       const notice = node("div", "web-security");
       notice.append(icon("Info"), document.createTextNode(` ${t("First message from this sender.")}`));
       header.after(notice);
