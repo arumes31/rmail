@@ -314,10 +314,9 @@ fn versions_for(policy: &TlsPolicy) -> &'static [&'static rustls::SupportedProto
 }
 
 /// The crypto provider every TLS client and server of rmail uses.
-// shortcut: ring has no post-quantum key exchange (rustls 0.23.48 deprecates it); switch to aws-lc-rs here when that matters.
-#[allow(deprecated)]
+/// aws-lc-rs offers the hybrid post-quantum key exchange X25519MLKEM768 first.
 pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// Build the exact provider requested by the policy. An empty allowlist keeps
@@ -605,6 +604,15 @@ fn validate_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_prefers_post_quantum_key_exchange() {
+        let provider = crypto_provider();
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 
     fn snapshot(key: u8) -> Snapshot {
         Snapshot {

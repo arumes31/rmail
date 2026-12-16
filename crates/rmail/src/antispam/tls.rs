@@ -49,7 +49,7 @@ impl SidecarTls {
         client_key_pem: Option<&[u8]>,
     ) -> Result<Self, AntispamError> {
         // The process default provider may already be installed; either state
-        // is acceptable. `builder()` then uses the installed ring provider.
+        // is acceptable. `builder()` then uses the installed aws-lc-rs provider.
         let _ = rmail_tls::crypto_provider().install_default();
 
         let mut roots = RootCertStore::empty();
