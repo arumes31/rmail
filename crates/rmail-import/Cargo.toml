@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 rmail = { path = "../rmail" }
+rmail-tls = { path = "../rmail-tls" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1.0"
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring"] }
