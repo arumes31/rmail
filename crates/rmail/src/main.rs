@@ -4,6 +4,8 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{process::ExitCode, sync::Arc, time::Duration};
 
 fn main() -> ExitCode {
+    // Two rustls providers are compiled in, so libraries that call builder() need this default.
+    let _ = rmail_tls::crypto_provider().install_default();
     // New mail, state and key files are private unless a site sets a wider mode explicitly.
     #[cfg(target_os = "linux")]
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
