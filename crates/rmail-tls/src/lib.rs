@@ -320,7 +320,7 @@ pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
 }
 
 /// Build the exact provider requested by the policy. An empty allowlist keeps
-/// the ring provider's safe defaults; a non-empty allowlist must resolve to at
+/// the aws-lc-rs provider's safe defaults; a non-empty allowlist must resolve to at
 /// least one enabled suite, and every requested suite must be present. Unknown
 /// or duplicated names and suites disabled by the minimum version fail closed.
 fn provider_for(policy: &TlsPolicy) -> Result<rustls::crypto::CryptoProvider, TlsError> {
@@ -357,7 +357,7 @@ fn provider_for(policy: &TlsPolicy) -> Result<rustls::crypto::CryptoProvider, Tl
     Ok(provider)
 }
 
-/// Stable IANA names for the AEAD suites shipped by the ring provider.
+/// Stable IANA names for the AEAD suites shipped by the aws-lc-rs provider.
 fn cipher_suite(name: &str) -> Option<rustls::CipherSuite> {
     Some(match name {
         "TLS_AES_128_GCM_SHA256" => rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
