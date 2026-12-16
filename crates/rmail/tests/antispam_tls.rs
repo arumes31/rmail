@@ -77,13 +77,13 @@ fn generate_pki() -> Pki {
 
 fn server_config(pki: &Pki, require_client: bool) -> Arc<ServerConfig> {
     let provider = Arc::new(rmail_tls::crypto_provider());
-    let builder = ServerConfig::builder_with_provider(provider)
+    let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap();
     let builder = if require_client {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(pki.ca_der.clone())).unwrap();
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .unwrap();
         builder.with_client_cert_verifier(verifier)
