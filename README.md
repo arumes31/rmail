@@ -11,9 +11,9 @@
 
 [![CI][ci-badge]][ci] [![Image][publish-badge]][publish] [![GHCR][ghcr-badge]][ghcr] [![Rust][rust-badge]][rust] [![License][license-badge]][license] [![Stars][stars-badge]][stars]
 
-<img src="assets/readme/demo.gif" width="100%" alt="Webmail demo: sign in, read messages, send a message and open it, search, flag, create a calendar event, add a contact and tasks, open settings, then the inbox in dark mode">
+<img src=".github/assets/readme-demo-short.webp" width="100%" alt="Short walkthrough of the rmail webmail interface using synthetic demo data">
 
-<sub>Recorded at 1920×1080 against the device lab with synthetic data. [Full-resolution MP4](assets/readme/demo.mp4) · regenerate with `scripts/record-demo.sh`.</sub>
+<sub>An excerpt of the device-lab capture. [Full walkthrough (MP4)](assets/readme/demo.mp4) · [regenerate the WebP](.github/assets/scripts/README.md).</sub>
 
 </div>
 
@@ -26,7 +26,6 @@
 - [Installation](#installation)
 - [Configuration](#configuration)
 - [Documentation](#documentation)
-- [Development](#development)
 - [Contributing](#contributing)
 - [Community and support](#community-and-support)
 - [Star history](#star-history)
@@ -201,18 +200,7 @@ Every variable is documented in
 - [Development guide](doc/development.md): stack, architecture, coding
   standards and tests
 
-## Development
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-sh scripts/test-ui.sh          # Playwright browser tests in the device lab
-```
-
-CI runs these on x64 and arm64, plus `cargo deny`, a coverage floor,
-PostgreSQL contract tests, ACME against Pebble, CodeQL and a Trivy scan of the
-image. Rust 2024, `unsafe` forbidden, every network input bounded.
+[Development setup and test suites](doc/readme-development.md).
 
 ## Contributing
 
