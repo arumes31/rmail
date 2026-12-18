@@ -1115,9 +1115,9 @@ python-dotenv==1.2.4 \
     #   ai-microcore
     #   fastmcp-slim
     #   pydantic-settings
-python-multipart==0.0.35 \
-    --hash=sha256:1c111bf3bc0581c29af572ebc35a280f61b655d973c25e17711b2b220714c7fa \
-    --hash=sha256:86f89438d8d34a063fb1cc39473cbfdc10795ac9abdfc6be5f45f7c9374f8730
+python-multipart==0.0.36 \
+    --hash=sha256:e6d7a974551954caacf5ac128d33f7908a36c75e703eeb532a2a65184ed17e80 \
+    --hash=sha256:3468d7e9f2d72ccd7d649b99318df3253de0b4c67f2a6db83fd5f40a01d63dcd
     # via
     #   fastmcp-slim
     #   mcp
