@@ -509,6 +509,27 @@ impl ContentFilter {
         claim: SenderClaim,
         allowed: Allow,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
+        self.check_reviewed(
+            message, sender, recipients, helo, client_ip, hostname, claim, allowed, &mut None,
+        )
+        .await
+    }
+
+    /// [`Self::check`], also returning (observe mode) the background LLM
+    /// review to queue once the message is delivered.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_reviewed(
+        &self,
+        message: &[u8],
+        sender: Option<&str>,
+        recipients: &[&str],
+        helo: Option<&str>,
+        client_ip: Option<std::net::IpAddr>,
+        hostname: Option<&str>,
+        claim: SenderClaim,
+        allowed: Allow,
+        review: &mut Option<crate::antispam::review::Pending>,
+    ) -> Result<crate::spam_policy::Verdict, Failure> {
         if let Some(clamav) = &self.clamav {
             match clamav.scan_message(message).await {
                 crate::clamav::ScanResult::Clean => {}
@@ -544,10 +565,18 @@ impl ContentFilter {
             // Our own SPF/DKIM/DMARC results (from rspamd) are trustworthy.
             parts.auth_results = own_auth_results(verdict.headers.as_bytes(), &self.authserv_id);
             parts.auth_results_trusted = !parts.auth_results.is_empty();
+            let review_parts = config.observe().then(|| parts.clone());
             // No verdict: the sink holds the message and the scan is retried.
             match crate::antispam::evaluate_parts(config, parts).await {
                 Ok(outcome) if config.observe() => {
                     observe_classifier(&mut verdict, &outcome);
+                    *review = review_parts.and_then(|parts| {
+                        crate::antispam::review::prepare(
+                            config,
+                            parts,
+                            review_meta(&outcome, sender, recipients, message),
+                        )
+                    });
                     crate::spam_admin::record_observed(
                         classifier_label(outcome.verdict),
                         &outcome,
@@ -1604,12 +1633,13 @@ impl MxSink {
         let mut spam_quarantine = false;
         let mut scan_pending = false;
         let mut verdict_headers = String::new();
+        let mut review = None;
         if let (true, Some(runtime)) = (self.filter.is_enabled(), self.runtime.as_ref()) {
             let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
             let claim = SenderClaim::of(message, self.sender.as_deref(), |domain| {
                 matches!(self.directory.is_local_domain(domain), Ok(true))
             });
-            let verdict = runtime.block_on(self.filter.check(
+            let verdict = runtime.block_on(self.filter.check_reviewed(
                 message,
                 self.sender.as_deref(),
                 &rcpts,
@@ -1618,6 +1648,7 @@ impl MxSink {
                 self.client_hostname.as_deref(),
                 claim,
                 self.allowed,
+                &mut review,
             ));
             match verdict {
                 Ok(verdict) => {
@@ -1741,7 +1772,21 @@ impl MxSink {
                 }
             };
         }
-        self.publish_targets(targets, message)
+        // Only mail that was really delivered is reviewed: not a discard-only
+        // message (no targets), nor one only held in quarantine (returned above).
+        let review = review.filter(|_| !targets.is_empty());
+        let result = self.publish_targets(targets, message);
+        if let (DeliveryResult::Delivered, Some(pending), Some(config), Some(runtime)) = (
+            &result,
+            review,
+            self.filter.antispam.as_ref(),
+            self.runtime.as_ref(),
+        ) {
+            // The first review starts the worker task on the server's runtime.
+            let _runtime = runtime.enter();
+            crate::antispam::review::enqueue(config, pending);
+        }
+        result
     }
 }
 
@@ -2171,6 +2216,45 @@ fn authentication_results(authserv_id: &str, symbols: &[crate::rspamd::RspamdSym
             "Authentication-Results: {authserv_id};\r\n\t{}\r\n",
             results.join(";\r\n\t")
         )
+    }
+}
+
+/// Log fields for a background LLM review of a delivered message.
+fn review_meta(
+    outcome: &crate::antispam::AntispamOutcome,
+    sender: Option<&str>,
+    recipients: &[&str],
+    message: &[u8],
+) -> crate::antispam::review::ReviewMeta {
+    let fields = crate::mime::header_fields(crate::mime::split(message).0);
+    let header = |name| {
+        crate::mime::header(&fields, name)
+            .map(|v| crate::mime::decode_words(v).chars().take(200).collect())
+            .unwrap_or_default()
+    };
+    let classifier = outcome.evidence.classifier.as_ref();
+    let subjects = crate::message_trace::subjects_setting(
+        std::env::var("MESSAGE_TRACE_SUBJECTS").ok().as_deref(),
+    )
+    .unwrap_or(true);
+    crate::antispam::review::ReviewMeta {
+        message_id: header("message-id"),
+        sender: sender.unwrap_or("").chars().take(320).collect(),
+        recipient: recipients
+            .first()
+            .copied()
+            .unwrap_or("")
+            .chars()
+            .take(320)
+            .collect(),
+        // Same privacy switch as the message trace and the observed list.
+        subject: if subjects {
+            header("subject")
+        } else {
+            String::new()
+        },
+        classifier_spam: classifier.map(|c| c.spam),
+        classifier_phishing: classifier.map(|c| c.phishing),
     }
 }
 
