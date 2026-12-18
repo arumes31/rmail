@@ -1772,8 +1772,10 @@ impl MxSink {
                 }
             };
         }
+        // Only mail that was really delivered is reviewed: not a discard-only
+        // message (no targets), nor one only held in quarantine (returned above).
+        let review = review.filter(|_| !targets.is_empty());
         let result = self.publish_targets(targets, message);
-        // Only mail that was really delivered is reviewed.
         if let (DeliveryResult::Delivered, Some(pending), Some(config), Some(runtime)) = (
             &result,
             review,
