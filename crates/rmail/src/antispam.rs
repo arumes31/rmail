@@ -16,6 +16,7 @@ pub mod llm;
 pub mod mime;
 pub mod policy;
 pub mod protocol;
+pub mod review;
 pub mod snapshot;
 pub mod tls;
 
@@ -836,11 +837,10 @@ pub async fn evaluate(
     let mut llm_evidence = None;
     let mut tier2_invoked = false;
     let mut degraded = false;
-    // Asked only because observe mode measures every message: a failure keeps
-    // the classifier verdict and is only recorded as missing LLM evidence.
-    let measuring_only = !policy::needs_llm(&config.thresholds, spam, phishing);
-    let mut llm_missed = false;
-    if asks_llm(config.observe, &config.thresholds, spam, phishing)
+    // Observe mode never makes the sender wait for the LLM: `review` asks it
+    // about every delivered message in the background instead.
+    if !config.observe
+        && policy::needs_llm(&config.thresholds, spam, phishing)
         && let Some(endpoint) = config.llm.as_ref()
     {
         tier2_invoked = true;
@@ -911,8 +911,7 @@ pub async fn evaluate(
                 | UnavailableReason::Protocol
                 | UnavailableReason::TooLarge
                 | UnavailableReason::Status(400..=499),
-            ) if !measuring_only => degraded = true,
-            Err(_) if measuring_only => llm_missed = true,
+            ) => degraded = true,
             // An outage: held and retried like one of tier 1.
             Err(reason) => {
                 return Ok(AntispamOutcome {
@@ -957,7 +956,7 @@ pub async fn evaluate(
             classifier: Some(classifier_evidence),
             llm: llm_evidence,
             tier2_invoked,
-            degraded: degraded || llm_missed,
+            degraded,
             elapsed_ms: elapsed_millis(started),
         },
     })
@@ -1068,13 +1067,6 @@ fn unavailable(
             elapsed_ms,
         },
     }
-}
-
-/// Whether tier 2 runs. Observe mode asks the LLM about every message, so its
-/// verdicts can be measured against what users do before it may decide anything;
-/// a busy slot then only costs that message its LLM header.
-fn asks_llm(observe: bool, thresholds: &Thresholds, spam: f32, phishing: f32) -> bool {
-    observe || policy::needs_llm(thresholds, spam, phishing)
 }
 
 #[cfg(test)]
@@ -1204,60 +1196,6 @@ mod tests {
             )
             .is_ok()
         );
-    }
-
-    #[test]
-    fn observe_mode_always_asks_the_llm() {
-        let thresholds = Thresholds::default();
-        // A confident tier-1 answer skips tier 2 when enforcing, never when observing.
-        assert!(!asks_llm(false, &thresholds, 1.0, 1.0));
-        assert!(asks_llm(true, &thresholds, 1.0, 1.0));
-        assert!(asks_llm(true, &thresholds, 0.0, 0.0));
-        assert!(asks_llm(false, &thresholds, 0.5, 0.0));
-    }
-
-    #[tokio::test]
-    async fn observe_keeps_the_classifier_verdict_when_the_llm_is_down() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        const CLEAN: &str = r#"{"model":"laya","answers":{"is_spam":{"type":"noul","noul":0.0},"is_phishing":{"type":"noul","noul":0.0},"is_bulk":{"type":"noul","noul":0.0},"is_auto_reply":{"type":"noul","noul":0.0},"risk":{"type":"score","score":0.0,"probabilities":{"0":0.97,"1":0.01,"2":0.01,"3":0.01},"confidence":0.9}}}"#;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let classifier = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 256 * 1024];
-            let _ = socket.read(&mut buf).await;
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CLEAN}",
-                CLEAN.len()
-            );
-            socket.write_all(reply.as_bytes()).await.unwrap();
-        });
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let llm = format!("http://{}/completion", closed.local_addr().unwrap());
-        drop(closed);
-        let config = config_from_lookup(|key| match key {
-            "ANTISPAM_CLASSIFIER_URL" => Some(classifier.clone()),
-            "ANTISPAM_LLM_URL" => Some(llm.clone()),
-            "ANTISPAM_MODE" => Some("observe".to_owned()),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
-        let parts = mime::parts_from_message(
-            b"From: a@example.test\r\nSubject: hi\r\n\r\nhello\r\n",
-            &mime::Envelope {
-                helo: None,
-                peer_ip: None,
-                mail_from: None,
-                rcpt_count: 1,
-            },
-        );
-        let outcome = evaluate_parts(&config, parts).await.unwrap();
-        server.await.unwrap();
-        // A confident classifier answer still asks the LLM; its outage is no verdict change.
-        assert!(outcome.evidence.tier2_invoked);
-        assert!(outcome.evidence.degraded);
-        assert_eq!(outcome.verdict, Verdict::Clean);
     }
 
     #[test]

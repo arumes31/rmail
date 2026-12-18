@@ -544,10 +544,18 @@ impl ContentFilter {
             // Our own SPF/DKIM/DMARC results (from rspamd) are trustworthy.
             parts.auth_results = own_auth_results(verdict.headers.as_bytes(), &self.authserv_id);
             parts.auth_results_trusted = !parts.auth_results.is_empty();
+            let review_parts = config.observe().then(|| parts.clone());
             // No verdict: the sink holds the message and the scan is retried.
             match crate::antispam::evaluate_parts(config, parts).await {
                 Ok(outcome) if config.observe() => {
                     observe_classifier(&mut verdict, &outcome);
+                    if let Some(parts) = review_parts {
+                        crate::antispam::review::enqueue(
+                            config,
+                            parts,
+                            review_meta(&outcome, sender, recipients, message),
+                        );
+                    }
                     crate::spam_admin::record_observed(
                         classifier_label(outcome.verdict),
                         &outcome,
@@ -2171,6 +2179,45 @@ fn authentication_results(authserv_id: &str, symbols: &[crate::rspamd::RspamdSym
             "Authentication-Results: {authserv_id};\r\n\t{}\r\n",
             results.join(";\r\n\t")
         )
+    }
+}
+
+/// Log fields for a background LLM review of a delivered message.
+fn review_meta(
+    outcome: &crate::antispam::AntispamOutcome,
+    sender: Option<&str>,
+    recipients: &[&str],
+    message: &[u8],
+) -> crate::antispam::review::ReviewMeta {
+    let fields = crate::mime::header_fields(crate::mime::split(message).0);
+    let header = |name| {
+        crate::mime::header(&fields, name)
+            .map(|v| crate::mime::decode_words(v).chars().take(200).collect())
+            .unwrap_or_default()
+    };
+    let classifier = outcome.evidence.classifier.as_ref();
+    let subjects = crate::message_trace::subjects_setting(
+        std::env::var("MESSAGE_TRACE_SUBJECTS").ok().as_deref(),
+    )
+    .unwrap_or(true);
+    crate::antispam::review::ReviewMeta {
+        message_id: header("message-id"),
+        sender: sender.unwrap_or("").chars().take(320).collect(),
+        recipient: recipients
+            .first()
+            .copied()
+            .unwrap_or("")
+            .chars()
+            .take(320)
+            .collect(),
+        // Same privacy switch as the message trace and the observed list.
+        subject: if subjects {
+            header("subject")
+        } else {
+            String::new()
+        },
+        classifier_spam: classifier.map(|c| c.spam),
+        classifier_phishing: classifier.map(|c| c.phishing),
     }
 }
 
