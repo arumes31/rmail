@@ -10,13 +10,13 @@
 # by the COPY below) while excluding `secrets/`, keys and `__pycache__/`.
 #
 # ---------------------------------------------------------------------------
-# Digest-pinned base image: build b12182, commit
-# fd27b2034905f8dadd8bd6d2cc44595f4929d391, created 2026-11-07. This is a
+# Digest-pinned base image: build 13409, commit
+# e2dd959de, created 2026-12-17 (Qwen3.5 needs a build from 2026-12 or later). This is a
 # rolling upstream `:server` build, not a tagged release such as v0.9.0. The
 # digest decides which llama-server flags and /health semantics exist, so
 # re-verify the flags in entrypoint-llama.sh after any digest change.
 # ---------------------------------------------------------------------------
-ARG LLAMA_CPP_IMAGE=ghcr.io/ggml-org/llama.cpp:server@sha256:6d581c788abba2dfa23ff78dba37ea0abfc7d838c49bcc98f4be2103df9772b3
+ARG LLAMA_CPP_IMAGE=ghcr.io/ggml-org/llama.cpp:server@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1
 
 FROM ${LLAMA_CPP_IMAGE}
 
@@ -28,19 +28,19 @@ FROM ${LLAMA_CPP_IMAGE}
 # LAB ONLY: this server has no API key and no TLS by default. Publish no port
 # beyond an isolated lab network; add --api-key and a TLS proxy for anything
 # else. A missing GGUF fails the COPY below; there is no download fallback.
-ARG MODEL_FILE=qwen2.5-0.5b-instruct-q4_k_m.gguf
+ARG MODEL_FILE=Qwen3.5-9B-Q4_K_M.gguf
 # SHA-256 of the exact upstream LFS object for MODEL_FILE (see NOTICE-llama.md).
 # The COPY only proves a file exists; the RUN below proves it is the reviewed
 # bytes. Update this value and the NOTICE together when MODEL_FILE changes.
-ARG MODEL_SHA256=74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db
+ARG MODEL_SHA256=03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8
 
 LABEL org.opencontainers.image.title="Rmail antispam lab llama.cpp server" \
-      org.opencontainers.image.description="CPU-only llama.cpp server with Qwen2.5-0.5B-Instruct for the synthetic Rmail antispam lab" \
+      org.opencontainers.image.description="CPU-only llama.cpp server with Qwen3.5-9B for the synthetic Rmail antispam lab" \
       org.opencontainers.image.version="0.0.0-lab" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.base.name="ghcr.io/ggml-org/llama.cpp:server" \
-      org.opencontainers.image.base.digest="sha256:6d581c788abba2dfa23ff78dba37ea0abfc7d838c49bcc98f4be2103df9772b3" \
-      io.rmail.lab.component="llama.cpp server + Qwen2.5-0.5B-Instruct GGUF" \
+      org.opencontainers.image.base.digest="sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1" \
+      io.rmail.lab.component="llama.cpp server + Qwen3.5-9B GGUF" \
       io.rmail.lab.model-license="Apache-2.0" \
       io.rmail.lab.license-note="llama.cpp itself is MIT; the copied GGUF model has its own Apache-2.0 license, see NOTICE-llama.md"
 
@@ -90,7 +90,7 @@ EXPOSE 8080
 # compatible base image without curl keeps working. python3 is only the last
 # resort and may be absent from a minimal or derived base image. The endpoint
 # returns 503 until the model is loaded; that counts as unhealthy on purpose.
-# --start-period is generous enough for a cold CPU load of a 0.5B Q4_K_M GGUF.
+# --start-period is generous enough for a cold CPU load of a 9B Q4_K_M GGUF.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
     CMD if command -v curl >/dev/null 2>&1; then exec curl -fsS --max-time 5 http://127.0.0.1:8080/health >/dev/null; fi; \
         if command -v wget >/dev/null 2>&1; then exec wget -q -T 5 -O /dev/null http://127.0.0.1:8080/health; fi; \

@@ -9,7 +9,7 @@ production-ready. The Dockerfile copies this file to
 
 - Upstream: <https://github.com/ggml-org/llama.cpp>
 - Image used as base:
-  `ghcr.io/ggml-org/llama.cpp:server@sha256:6d581c788abba2dfa23ff78dba37ea0abfc7d838c49bcc98f4be2103df9772b3`
+  `ghcr.io/ggml-org/llama.cpp:server@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1`
   (CPU build, upstream `.devops/cpu.Dockerfile`, stage `server`; build identity below)
 - License: MIT
 - Copyright (c) 2023-2026 The ggml authors
@@ -50,12 +50,12 @@ distributed.
 ## Base image pin
 
 The Dockerfile default is pinned to
-`ghcr.io/ggml-org/llama.cpp:server@sha256:6d581c788abba2dfa23ff78dba37ea0abfc7d838c49bcc98f4be2103df9772b3`.
+`ghcr.io/ggml-org/llama.cpp:server@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1`.
 Identity of that upstream build:
 
-- Build: b12182
-- Commit: `fd27b2034905f8dadd8bd6d2cc44595f4929d391`
-- Created: 2026-11-07
+- Build: 13409
+- Commit: `e2dd959de`
+- Created: 2026-12-17
 - Kind: rolling `:server` build of llama.cpp, not a tagged release such as v0.9.0
 
 The digest, not the `:server` tag, is the reproducible input. Any digest change can change
@@ -63,20 +63,18 @@ the available `llama-server` flags and `/health` semantics, so the entrypoint fl
 re-verified against the new build before use. This document records the pin; it does not
 claim that the image was built or run locally.
 
-## Qwen2.5-0.5B-Instruct GGUF
+## Qwen3.5-9B GGUF
 
-- Base model: <https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct>
-- GGUF repository: <https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF>
-- License: Apache-2.0 for both the base model and the GGUF repository,
-  <https://www.apache.org/licenses/LICENSE-2.0>; upstream license file:
-  <https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/main/LICENSE>
-- Upstream repository revision referenced by this document:
-  `9217f5db79a29953eb74d5343926648285ec7e67` (2024-09-20)
-- Exact model file: `qwen2.5-0.5b-instruct-q4_k_m.gguf`
-- Quantization: Q4_K_M, GGUF architecture `qwen2`, native context length 8192
-- File size: 491400032 bytes
+- Base model: <https://huggingface.co/Qwen/Qwen3.5-9B>
+- GGUF repository: <https://huggingface.co/unsloth/Qwen3.5-9B-GGUF>
+- License: Apache-2.0, <https://www.apache.org/licenses/LICENSE-2.0>
+- Exact model file: `Qwen3.5-9B-Q4_K_M.gguf`
+- Quantization: Q4_K_M
+- File size: 5680522464 bytes
 - Expected SHA-256:
-  `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`
+  `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8`
+- Chosen on 2026-12-18 after a comparison on real mail (Qwen2.5 0.5B/3B/7B, Qwen3.5 4B/9B,
+  Gemma 4 E4B, Phi-4-mini): no false fraud calls on 49 genuine messages.
 
 Apache-2.0 notice for the weights:
 
@@ -106,12 +104,12 @@ The GGUF is never downloaded by the Dockerfile. The operator must place the exac
 `lab/antispam/models/` and verify its SHA-256 **before every build**:
 
 ```sh
-sha256sum lab/antispam/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
-# expected: 74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db
+sha256sum lab/antispam/models/Qwen3.5-9B-Q4_K_M.gguf
+# expected: 03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8
 ```
 
 ```powershell
-Get-FileHash -Algorithm SHA256 lab\antispam\models\qwen2.5-0.5b-instruct-q4_k_m.gguf
+Get-FileHash -Algorithm SHA256 lab\antispam\models\Qwen3.5-9B-Q4_K_M.gguf
 ```
 
 - A missing file fails `COPY models/${MODEL_FILE} /models/model.gguf`; a present but wrong

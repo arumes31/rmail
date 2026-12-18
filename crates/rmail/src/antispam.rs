@@ -836,7 +836,7 @@ pub async fn evaluate(
     let mut llm_evidence = None;
     let mut tier2_invoked = false;
     let mut degraded = false;
-    if policy::needs_llm(&config.thresholds, spam, phishing)
+    if asks_llm(config.observe, &config.thresholds, spam, phishing)
         && let Some(endpoint) = config.llm.as_ref()
     {
         tier2_invoked = true;
@@ -1065,6 +1065,13 @@ fn unavailable(
     }
 }
 
+/// Whether tier 2 runs. Observe mode asks the LLM about every message, so its
+/// verdicts can be measured against what users do before it may decide anything;
+/// a busy slot then only costs that message its LLM header.
+fn asks_llm(observe: bool, thresholds: &Thresholds, spam: f32, phishing: f32) -> bool {
+    observe || policy::needs_llm(thresholds, spam, phishing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1192,6 +1199,16 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn observe_mode_always_asks_the_llm() {
+        let thresholds = Thresholds::default();
+        // A confident tier-1 answer skips tier 2 when enforcing, never when observing.
+        assert!(!asks_llm(false, &thresholds, 1.0, 1.0));
+        assert!(asks_llm(true, &thresholds, 1.0, 1.0));
+        assert!(asks_llm(true, &thresholds, 0.0, 0.0));
+        assert!(asks_llm(false, &thresholds, 0.5, 0.0));
     }
 
     #[test]
