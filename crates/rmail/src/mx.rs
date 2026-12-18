@@ -509,6 +509,27 @@ impl ContentFilter {
         claim: SenderClaim,
         allowed: Allow,
     ) -> Result<crate::spam_policy::Verdict, Failure> {
+        self.check_reviewed(
+            message, sender, recipients, helo, client_ip, hostname, claim, allowed, &mut None,
+        )
+        .await
+    }
+
+    /// [`Self::check`], also returning (observe mode) the background LLM
+    /// review to queue once the message is delivered.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_reviewed(
+        &self,
+        message: &[u8],
+        sender: Option<&str>,
+        recipients: &[&str],
+        helo: Option<&str>,
+        client_ip: Option<std::net::IpAddr>,
+        hostname: Option<&str>,
+        claim: SenderClaim,
+        allowed: Allow,
+        review: &mut Option<crate::antispam::review::Pending>,
+    ) -> Result<crate::spam_policy::Verdict, Failure> {
         if let Some(clamav) = &self.clamav {
             match clamav.scan_message(message).await {
                 crate::clamav::ScanResult::Clean => {}
@@ -549,13 +570,13 @@ impl ContentFilter {
             match crate::antispam::evaluate_parts(config, parts).await {
                 Ok(outcome) if config.observe() => {
                     observe_classifier(&mut verdict, &outcome);
-                    if let Some(parts) = review_parts {
-                        crate::antispam::review::enqueue(
+                    *review = review_parts.and_then(|parts| {
+                        crate::antispam::review::prepare(
                             config,
                             parts,
                             review_meta(&outcome, sender, recipients, message),
-                        );
-                    }
+                        )
+                    });
                     crate::spam_admin::record_observed(
                         classifier_label(outcome.verdict),
                         &outcome,
@@ -1612,12 +1633,13 @@ impl MxSink {
         let mut spam_quarantine = false;
         let mut scan_pending = false;
         let mut verdict_headers = String::new();
+        let mut review = None;
         if let (true, Some(runtime)) = (self.filter.is_enabled(), self.runtime.as_ref()) {
             let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
             let claim = SenderClaim::of(message, self.sender.as_deref(), |domain| {
                 matches!(self.directory.is_local_domain(domain), Ok(true))
             });
-            let verdict = runtime.block_on(self.filter.check(
+            let verdict = runtime.block_on(self.filter.check_reviewed(
                 message,
                 self.sender.as_deref(),
                 &rcpts,
@@ -1626,6 +1648,7 @@ impl MxSink {
                 self.client_hostname.as_deref(),
                 claim,
                 self.allowed,
+                &mut review,
             ));
             match verdict {
                 Ok(verdict) => {
@@ -1749,7 +1772,19 @@ impl MxSink {
                 }
             };
         }
-        self.publish_targets(targets, message)
+        let result = self.publish_targets(targets, message);
+        // Only mail that was really delivered is reviewed.
+        if let (DeliveryResult::Delivered, Some(pending), Some(config), Some(runtime)) = (
+            &result,
+            review,
+            self.filter.antispam.as_ref(),
+            self.runtime.as_ref(),
+        ) {
+            // The first review starts the worker task on the server's runtime.
+            let _runtime = runtime.enter();
+            crate::antispam::review::enqueue(config, pending);
+        }
+        result
     }
 }
 
