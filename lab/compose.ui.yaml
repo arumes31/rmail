@@ -9,7 +9,7 @@ services:
         aliases: [mail.lab.test]
 
   ui:
-    image: mcr.microsoft.com/playwright:v1.66.0-noble
+    image: mcr.microsoft.com/playwright:v1.66.1-noble
     profiles: [test]
     init: true
     ipc: host
@@ -24,7 +24,7 @@ services:
       - -c
       - >
         mkdir -p /tmp/ui && cp /ui/*.mjs /tmp/ui/ && cd /tmp/ui &&
-        npm init -y >/dev/null && npm i -s --no-audit --no-fund @playwright/test@1.66.0 &&
+        npm init -y >/dev/null && npm i -s --no-audit --no-fund @playwright/test@1.66.1 &&
         npx playwright test --config playwright.config.mjs
     networks: [device]
     volumes:
