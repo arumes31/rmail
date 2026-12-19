@@ -16,6 +16,7 @@ pub mod llm;
 pub mod mime;
 pub mod policy;
 pub mod protocol;
+pub mod review;
 pub mod snapshot;
 pub mod tls;
 
@@ -836,7 +837,10 @@ pub async fn evaluate(
     let mut llm_evidence = None;
     let mut tier2_invoked = false;
     let mut degraded = false;
-    if policy::needs_llm(&config.thresholds, spam, phishing)
+    // Observe mode never makes the sender wait for the LLM: `review` asks it
+    // about every delivered message in the background instead.
+    if !config.observe
+        && policy::needs_llm(&config.thresholds, spam, phishing)
         && let Some(endpoint) = config.llm.as_ref()
     {
         tier2_invoked = true;
