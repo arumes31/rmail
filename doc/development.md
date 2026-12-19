@@ -127,8 +127,11 @@ Constraints for the index (step 3), decided now so the steps fit:
   cap per account, left out of backups and quota (it is a rebuildable cache),
   deleted with the mailbox.
 - **Never wrong, only slower.** Mail the index does not cover (not yet built,
-  past the cap, shared folders) is scanned as today. Any SQLite error means
-  scan, delete, rebuild. No WAL: instances may share `/data`.
+  past the cap, shared folders) is scanned as today. If SQLite cannot use
+  the cache, rmail scans without deleting it. For an incompatible or damaged
+  cache, stop every instance that uses that Maildir before rebuilding it;
+  the next search recreates the absent cache from mail. No WAL: instances may
+  share `/data`.
 
 Rejected: PostgreSQL full-text search (one shared table: a `WHERE` clause
 would be the only wall between accounts, and it grows every database backup),
