@@ -167,12 +167,14 @@ fn normalized_recipients(job: &QueueJob) -> Vec<String> {
 pub fn generate_job_id(now: SystemTime) -> String {
     let duration = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let counter = JOB_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nonce = crate::util::random_hex(4).unwrap_or_default();
     format!(
-        "{}.{}.{}.{}",
+        "{}.{}.{}.{}.{}",
         duration.as_secs(),
         duration.subsec_nanos(),
         std::process::id(),
-        counter
+        counter,
+        nonce
     )
 }
 

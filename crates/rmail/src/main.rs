@@ -703,9 +703,13 @@ async fn serve() -> Result<(), String> {
             layout.root.join("dav"),
             layout.mail.clone(),
             config.mail_hostname.clone(),
+            stop.subscribe(),
         ));
         // Snoozed webmail messages come back to the Inbox when due.
-        tokio::spawn(rmail::webmail::snooze_loop(layout.mail.clone()));
+        tokio::spawn(rmail::webmail::snooze_loop(
+            layout.mail.clone(),
+            stop.subscribe(),
+        ));
         // Passkey sign-in for admins and mailboxes; RP id MAIL_HOSTNAME, origin
         // WEBAUTHN_ORIGIN. A mismatching origin turns passkeys off, not the server.
         let passkeys = match rmail::passkeys::PasskeyService::from_env(

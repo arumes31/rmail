@@ -2355,11 +2355,19 @@ pub fn send_due_reminders(
 }
 
 /// Checks for due task reminders once a minute.
-pub async fn reminder_loop(dav_root: PathBuf, mail_root: PathBuf, hostname: String) {
+pub async fn reminder_loop(
+    dav_root: PathBuf,
+    mail_root: PathBuf,
+    hostname: String,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
+        tokio::select! {
+            () = async { let _ = stop.wait_for(|stop| *stop).await; } => return,
+            _ = tick.tick() => {}
+        }
         let (dav, mail, host) = (dav_root.clone(), mail_root.clone(), hostname.clone());
         let _ = tokio::task::spawn_blocking(move || {
             send_due_reminders(&dav, &mail, &host, time::OffsetDateTime::now_utc())

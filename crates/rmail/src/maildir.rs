@@ -480,13 +480,15 @@ fn unique_name() -> String {
         })
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "localhost".to_owned());
+    let nonce = crate::util::random_hex(4).unwrap_or_default();
     // Zero-padded nanoseconds keep name order equal to delivery order.
     format!(
-        "{}.{:09}.{}.{}.{}",
+        "{}.{:09}.{}.{}.{}.{}",
         now.as_secs(),
         now.subsec_nanos(),
         std::process::id(),
         counter,
+        nonce,
         host
     )
 }

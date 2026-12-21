@@ -125,10 +125,16 @@ impl MigrationState {
     ) -> std::io::Result<Arc<Self>> {
         std::fs::create_dir_all(&dir)?;
         let file = dir.join("jobs.json");
-        let mut jobs: Vec<Job> = std::fs::read(&file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let mut jobs: Vec<Job> = match std::fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "migration jobs.json is corrupt",
+                )
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
         for job in &mut jobs {
             if job.state == "running" {
                 job.state = if job.password.is_some() {
@@ -164,11 +170,7 @@ impl MigrationState {
         else {
             return;
         };
-        let temp = self.file.with_extension("tmp");
-        if write_private(&temp, &bytes)
-            .and_then(|()| std::fs::rename(&temp, &self.file))
-            .is_err()
-        {
+        if crate::util::write_atomic(&self.file, &bytes, 0o600).is_err() {
             eprintln!("migration: cannot save {}", self.file.display());
         }
     }
@@ -252,24 +254,6 @@ impl MigrationState {
             }
         }
     }
-}
-
-#[cfg(unix)]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)
 }
 
 // ---- remote IMAP client ----------------------------------------------------
@@ -700,6 +684,9 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
             Some((v, last)) if *v == validity => *last,
             _ => 0,
         };
+        if last == u32::MAX {
+            return Ok(());
+        }
         let mut uids: Vec<u32> = client
             .command(&format!("UID SEARCH UID {}:*", last + 1))
             .await?

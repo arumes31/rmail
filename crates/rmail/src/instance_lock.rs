@@ -23,12 +23,20 @@ pub fn spool_key(key: i64, data_root: &std::path::Path) -> i64 {
     };
     let id = read().or_else(|| {
         let fresh = crate::util::random_hex(8)?;
-        // Two instances starting at once: the first file written wins.
-        let _ = std::fs::OpenOptions::new()
+        let temp = data_root.join(format!(".instance-lock-id.{fresh}.tmp"));
+        // Stage and hard-link atomically so concurrent startups never read an empty file.
+        let staged = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, fresh.as_bytes()));
+            .open(&temp)
+            .and_then(|mut file| {
+                std::io::Write::write_all(&mut file, fresh.as_bytes())?;
+                file.sync_all()
+            });
+        if staged.is_ok() {
+            let _ = std::fs::hard_link(&temp, &path);
+        }
+        let _ = std::fs::remove_file(&temp);
         read()
     });
     match id {

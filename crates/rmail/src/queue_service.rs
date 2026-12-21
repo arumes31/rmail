@@ -189,7 +189,7 @@ impl LocalRoute {
                             } else {
                                 RecipientOutcome::Failed
                             },
-                            status: Some(format!("{} {}", failure.status, failure.text)),
+                            status: Some(sanitize_status(&failure.status, &failure.text)),
                         },
                     }),
                 },
@@ -240,6 +240,16 @@ pub struct QueueService {
     /// Instances sharing the spool deliver one at a time; `None` always runs.
     instance_lock: Option<crate::instance_lock::InstanceLock>,
     config: QueueServiceConfig,
+}
+
+fn sanitize_status(status: &str, text: &str) -> String {
+    let raw = format!("{status} {text}");
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(256)
+        .collect();
+    clean.trim().to_owned()
 }
 
 impl QueueService {

@@ -812,8 +812,14 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     if let [_, command, backup] = args
         && command == "verify"
     {
-        let summary =
-            backup::verify(Path::new(backup), false).map_err(|error| error.to_string())?;
+        let backup = Path::new(backup);
+        let _lock = backup::store_for(backup)
+            .ok()
+            .filter(|store| store.is_dir())
+            .map(|store| backup::lock_store(&store))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let summary = backup::verify(backup, false).map_err(|error| error.to_string())?;
         println!(
             "{} objects, {} bytes verified, {} failed",
             summary.objects, summary.bytes, summary.failed
@@ -840,7 +846,15 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<(), String> {
             .and_then(|_lock| {
                 backup::create(from, to, &existing_includes(from), BackupLimits::default())
             }),
-        Some("restore") => backup::restore(from, to, INCLUDES, BackupLimits::default()),
+        Some("restore") => {
+            let _lock = backup::store_for(from)
+                .ok()
+                .filter(|store| store.is_dir())
+                .map(|store| backup::lock_store(&store))
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            backup::restore(from, to, INCLUDES, BackupLimits::default())
+        }
         _ => return Err(usage.into()),
     }
     .map_err(|error| error.to_string())?;

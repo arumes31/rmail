@@ -300,13 +300,17 @@ pub async fn relay_plan(
     limits: OutboundLimits,
 ) -> DomainPlan {
     let host = relay_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let allow_local = limits.allow_local_targets;
     let limits = OutboundLimits {
         allow_private_targets: true,
         ..limits
     };
-    let addresses = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        Ok(ip) => vec![ip],
-        Err(_) => resolve_addresses(resolver, &host, limits).await.0,
+    let (addresses, failure) = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) if !allow_local && is_local_address(ip) => {
+            (Vec::new(), Some(DomainFailure::LoopsBack))
+        }
+        Ok(ip) => (vec![ip], None),
+        Err(_) => (resolve_addresses(resolver, &host, limits).await.0, None),
     };
     DomainPlan {
         domain: domain.to_owned(),
@@ -320,7 +324,7 @@ pub async fn relay_plan(
                 addresses,
             }]
         },
-        failure: None,
+        failure,
     }
 }
 
@@ -377,23 +381,20 @@ async fn resolve_addresses(
     (addresses, refused)
 }
 
-/// Addresses no public MX has: private (RFC 1918), shared (RFC 6598), IETF
-/// protocol assignments, benchmarking, reserved (240/4, broadcast included),
-/// unique-local and multicast. A domain's DNS naming one would make this
-/// server open SMTP sessions into its own internal network.
+/// Addresses no public MX has: reuses [`crate::util::forbidden_ip`] (plus
+/// RFC 6890 `192.0.0.0/24`), excluding loopback/unspecified/link-local which
+/// [`is_local_address`] reports separately.
 fn is_private_address(address: IpAddr) -> bool {
-    match canonical(address) {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            v4.is_private()
-                || v4.is_multicast()
-                || (a == 100 && b & 0xc0 == 64)
-                || (a, b, c) == (192, 0, 0)
-                || (a == 198 && b & 0xfe == 18)
-                || a >= 240
-        }
-        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_multicast(),
+    if is_local_address(address) {
+        return false;
     }
+    if let IpAddr::V4(v4) = canonical(address) {
+        let [a, b, c, _] = v4.octets();
+        if (a, b, c) == (192, 0, 0) {
+            return true;
+        }
+    }
+    crate::util::forbidden_ip(address)
 }
 
 /// The IPv4 address behind an IPv4-mapped, IPv4-compatible (`::a.b.c.d`) or
@@ -877,5 +878,25 @@ mod tests {
         .unwrap();
         assert_eq!(plan.domains.len(), 1);
         assert_eq!(plan.domains[0].domain, "example.test");
+    }
+
+    #[test]
+    fn relay_plan_blocks_loopback_ip_literals_unless_allowed() {
+        let resolver = FakeResolver::default();
+        let blocked = block_on(relay_plan("example.test", "127.0.0.1", &resolver, limits()));
+        assert!(blocked.targets.is_empty());
+        assert_eq!(blocked.failure, Some(DomainFailure::LoopsBack));
+        let mut allowed_limits = limits();
+        allowed_limits.allow_local_targets = true;
+        let allowed = block_on(relay_plan(
+            "example.test",
+            "127.0.0.1",
+            &resolver,
+            allowed_limits,
+        ));
+        assert_eq!(allowed.targets.len(), 1);
+        assert!(is_private_address(
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap()
+        ));
     }
 }
