@@ -476,14 +476,15 @@ fn monitoring_denied(settings: &MonitoringConfig, headers: &HeaderMap) -> Option
     if !settings.enabled || settings.token.is_empty() {
         return Some(text_response(StatusCode::NOT_FOUND, "Not Found"));
     }
-    let value = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let (scheme, token) = value.split_once(' ').unwrap_or(("", ""));
-    if !scheme.eq_ignore_ascii_case("Bearer")
-        || !crate::admin_auth::constant_time_eq(token.as_bytes(), settings.token.as_bytes())
-    {
+    let Some(token) = crate::util::bearer_token(headers) else {
+        let mut response = text_response(StatusCode::UNAUTHORIZED, "Unauthorized");
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"rmail monitoring\""),
+        );
+        return Some(response);
+    };
+    if !crate::admin_auth::constant_time_eq(token.as_bytes(), settings.token.as_bytes()) {
         let mut response = text_response(StatusCode::UNAUTHORIZED, "Unauthorized");
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,

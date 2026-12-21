@@ -113,15 +113,13 @@ impl Spray {
         self.failures.push_back((now, client, account.to_owned()));
         let mut own = std::collections::HashSet::new();
         let mut accounts = std::collections::HashSet::new();
-        let mut clients = Vec::new();
+        let mut clients = std::collections::HashSet::new();
         for (_, ip, account) in &self.failures {
             if *ip == client {
                 own.insert(account.as_str());
             }
             accounts.insert(account.as_str());
-            if !clients.contains(ip) {
-                clients.push(*ip);
-            }
+            clients.insert(*ip);
         }
         let minutes = SPRAY_WINDOW_SECS / 60;
         let hit = if own.len() >= SPRAY_ACCOUNTS_PER_CLIENT {
@@ -139,12 +137,13 @@ impl Spray {
                     accounts.len(),
                     clients.len()
                 ),
-                clients,
+                clients: clients.into_iter().collect(),
             }
         } else {
             return None;
         };
-        self.failures.retain(|(_, ip, _)| !hit.clients.contains(ip));
+        let hit_set: std::collections::HashSet<IpAddr> = hit.clients.iter().copied().collect();
+        self.failures.retain(|(_, ip, _)| !hit_set.contains(ip));
         Some(hit)
     }
 }
@@ -330,11 +329,9 @@ impl LoginAuditor {
         let alert = |alerts: &Mutex<Vec<String>>, clients: &[IpAddr], reason: &str| {
             if let (false, Ok(mut alerts)) = (clients.is_empty(), alerts.lock()) {
                 let list: Vec<String> = clients.iter().map(IpAddr::to_string).collect();
-                if alerts.len() < 100 {
-                    alerts.push(format!(
-                        "{reason}; blocked for 24 hours: {}",
-                        list.join(", ")
-                    ));
+                let entry = format!("{reason}; blocked for 24 hours: {}", list.join(", "));
+                if alerts.len() < 100 && !alerts.contains(&entry) {
+                    alerts.push(entry);
                 }
             }
         };
@@ -476,7 +473,14 @@ impl LoginAuditor {
                 if failures.len() >= MAX_TRACKED {
                     failures.retain(|_, (_, start)| now.saturating_sub(*start) < window);
                     if failures.len() >= MAX_TRACKED {
-                        failures.clear();
+                        let mut oldest: Vec<(u64, IpAddr)> = failures
+                            .iter()
+                            .map(|(ip, (_, start))| (*start, *ip))
+                            .collect();
+                        oldest.sort_unstable();
+                        for (_, ip) in oldest.into_iter().take(MAX_TRACKED / 4) {
+                            failures.remove(&ip);
+                        }
                     }
                 }
                 let entry = failures.entry(peer).or_insert((0, now));
@@ -584,19 +588,19 @@ impl LoginAuditor {
     /// bans cannot be reached (the ban would come back with the next pull).
     pub(crate) async fn unblock_everywhere(&self, peer: IpAddr) -> Result<bool, ()> {
         let peer = canonical(peer);
-        let local = self.unblock(peer);
-        let Some((pool, _)) = self.shared.get() else {
-            return Ok(local);
+        let shared = match self.shared.get() {
+            Some((pool, _)) => tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                sqlx::query_scalar::<_, bool>("SELECT rmail.login_ban_lift($1::inet)")
+                    .bind(peer.to_string())
+                    .fetch_one(pool),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?,
+            None => false,
         };
-        let shared = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            sqlx::query_scalar::<_, bool>("SELECT rmail.login_ban_lift($1::inet)")
-                .bind(peer.to_string())
-                .fetch_one(pool),
-        )
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
+        let local = self.unblock(peer);
         Ok(local || shared)
     }
 

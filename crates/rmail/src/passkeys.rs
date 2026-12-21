@@ -871,14 +871,13 @@ async fn admin_register_finish(
         .await;
     if result.is_ok() {
         let detail = json!({ "name": body.name.trim() });
-        crate::admin_audit::record_global(
+        crate::admin_audit::spawn_record_global(
             &headers,
             client_ip(client),
             "passkey.add",
             &owner,
             detail,
-        )
-        .await;
+        );
     }
     changed_reply(result.map(|()| true))
 }
@@ -897,14 +896,13 @@ async fn admin_rename(
         .await;
     if result == Ok(true) {
         let detail = json!({ "id": id, "name": body.name.trim() });
-        crate::admin_audit::record_global(
+        crate::admin_audit::spawn_record_global(
             &headers,
             client_ip(client),
             "passkey.rename",
             &owner,
             detail,
-        )
-        .await;
+        );
     }
     changed_reply(result)
 }
@@ -918,14 +916,13 @@ async fn admin_delete(
     let owner = owner_or_return!(state, headers);
     let result = state.service.delete(Kind::Admin, &owner, id).await;
     if result == Ok(true) {
-        crate::admin_audit::record_global(
+        crate::admin_audit::spawn_record_global(
             &headers,
             client_ip(client),
             "passkey.delete",
             &owner,
             json!({ "id": id }),
-        )
-        .await;
+        );
     }
     changed_reply(result)
 }
@@ -945,12 +942,15 @@ async fn admin_login_finish(
 ) -> Response {
     let client = client_ip(client);
     let now = crate::failure_throttle::now_ms();
-    if state.sessions.passkey_reserve(client, now).is_err() {
-        return reply(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many failed admin logins",
-        );
-    }
+    let recorded = match state.sessions.passkey_reserve(client, now).await {
+        Ok(recorded) => recorded,
+        Err(_) => {
+            return reply(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed admin logins",
+            );
+        }
+    };
     let username = match state
         .service
         .login_finish(Kind::Admin, &body.request, &body.credential, now)
@@ -960,7 +960,7 @@ async fn admin_login_finish(
         Err(
             error @ (PasskeyError::Expired | PasskeyError::Unknown | PasskeyError::Unavailable),
         ) => {
-            state.sessions.passkey_release(client, false);
+            state.sessions.passkey_release(client, false, recorded);
             return error.response();
         }
         Err(error) => return error.response(),
@@ -971,20 +971,19 @@ async fn admin_login_finish(
         .await
     {
         Ok((token, role, expires_at)) => {
-            state.sessions.passkey_release(client, true);
+            state.sessions.passkey_release(client, true, recorded);
             // The audit actor is the new session's account.
             let mut session = HeaderMap::new();
             if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
                 session.insert(header::AUTHORIZATION, value);
             }
-            crate::admin_audit::record_global(
+            crate::admin_audit::spawn_record_global(
                 &session,
                 client,
                 "session.passkey",
                 &username,
                 json!({}),
-            )
-            .await;
+            );
             Json(json!({
                 "domains": state.sessions.domain_scope(&session, now).unwrap_or_default(),
                 "token": token,
@@ -999,7 +998,7 @@ async fn admin_login_finish(
             PasskeyError::Rejected.response()
         }
         Err(_) => {
-            state.sessions.passkey_release(client, false);
+            state.sessions.passkey_release(client, false, recorded);
             PasskeyError::Unavailable.response()
         }
     }
@@ -1191,12 +1190,21 @@ async fn mail_login_finish(
             .unwrap_or("-")
     );
     let throttle = state.users.throttle();
-    if throttle.reserve(&key, now).is_err() {
+    if throttle.is_peer_blocked(client_ip(client)) {
         return reply(
             StatusCode::TOO_MANY_REQUESTS,
             "too many attempts, try again later",
         );
     }
+    let recorded = match throttle.reserve_shared(&key, now).await {
+        Ok(recorded) => recorded,
+        Err(_) => {
+            return reply(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many attempts, try again later",
+            );
+        }
+    };
     let address = match state
         .service
         .login_finish(Kind::Mailbox, &body.request, &body.credential, now)
@@ -1206,20 +1214,20 @@ async fn mail_login_finish(
         Err(
             error @ (PasskeyError::Expired | PasskeyError::Unknown | PasskeyError::Unavailable),
         ) => {
-            throttle.release(&key);
+            throttle.release_shared(&key, recorded);
             return error.response();
         }
         Err(error) => return error.response(),
     };
     match state.users.passkey_session(&address).await {
         Ok(Some((token, address))) => {
-            throttle.clear(&key);
+            throttle.clear_shared(&key);
             Json(json!({ "token": token, "address": address })).into_response()
         }
         // Disabled or deleted mailbox: same answer as an unknown passkey.
         Ok(None) => PasskeyError::Rejected.response(),
         Err(_) => {
-            throttle.release(&key);
+            throttle.release_shared(&key, recorded);
             PasskeyError::Unavailable.response()
         }
     }

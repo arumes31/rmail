@@ -806,14 +806,22 @@ async fn save_admin(
         Ok(created) => {
             state.reload_tokens().await;
             // Audit first: the actor comes from the session dropped below.
-            crate::admin_audit::record_global(
+            let audit_domains = if domains.iter().map(String::len).sum::<usize>() > 2048 {
+                serde_json::json!({ "count": domains.len(), "sample": &domains[..domains.len().min(10)] })
+            } else {
+                serde_json::json!(domains)
+            };
+            crate::admin_audit::spawn_record_global(
                 &headers,
                 client_addr(client),
-                if created { "admin.create" } else { "admin.update" },
+                if created {
+                    "admin.create"
+                } else {
+                    "admin.update"
+                },
                 &username,
-                serde_json::json!({ "disabled": request.disabled, "password_changed": password_changed, "role": request.role, "domains": domains, "notify_email": notify_email }),
-            )
-            .await;
+                serde_json::json!({ "disabled": request.disabled, "password_changed": password_changed, "role": request.role, "domains": audit_domains, "notify_email": notify_email }),
+            );
             // Not at the next sweep: a removed or re-keyed admin stops now. Only
             // a password change keeps the caller's own session, on the new hash.
             let cut = request.disabled == Some(true) || request.role.is_some();
@@ -894,6 +902,10 @@ pub struct ApiTokens {
     /// Hashes used since the last `last_used_at` write (flushed by the
     /// refresh loop, so a request never waits on the database).
     used: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Serializes reloads so an older snapshot never overwrites a newer one.
+    reload_lock: tokio::sync::Mutex<()>,
+    /// Bumped by `forget` so an in-flight reload discards stale rows.
+    revoked_gen: std::sync::atomic::AtomicU64,
 }
 
 pub const TOKEN_DEFAULT_DAYS: i32 = 90;
@@ -920,6 +932,8 @@ impl ApiTokens {
             sessions,
             hashes: Default::default(),
             used: Default::default(),
+            reload_lock: tokio::sync::Mutex::new(()),
+            revoked_gen: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -944,20 +958,28 @@ impl ApiTokens {
     }
 
     pub async fn reload(&self) {
-        let rows = match sqlx::query_as::<_, (String, i64, String)>(
-            "SELECT token_hash, expires_unix, scope FROM rmail.admin_api_tokens_valid()",
+        let _guard = self.reload_lock.lock().await;
+        let before = self.revoked_gen.load(std::sync::atomic::Ordering::Acquire);
+        let rows = match tokio::time::timeout(
+            DB_TIMEOUT,
+            sqlx::query_as::<_, (String, i64, String)>(
+                "SELECT token_hash, expires_unix, scope FROM rmail.admin_api_tokens_valid()",
+            )
+            .fetch_all(&self.pool),
         )
-        .fetch_all(&self.pool)
         .await
         {
-            Ok(rows) => rows,
-            Err(_) => {
+            Ok(Ok(rows)) => rows,
+            _ => {
                 eprintln!(
                     "rmail: WARNING: admin API token reload failed; keeping the previous set"
                 );
                 return;
             }
         };
+        if self.revoked_gen.load(std::sync::atomic::Ordering::Acquire) != before {
+            return;
+        }
         if let Ok(mut set) = self.hashes.write() {
             *set = rows
                 .into_iter()
@@ -968,16 +990,15 @@ impl ApiTokens {
 
     /// Forget one token at once (the database row is already gone).
     fn forget(&self, hash: &str) {
+        self.revoked_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         if let Ok(mut set) = self.hashes.write() {
             set.remove(hash);
         }
     }
 
     fn authorize_at(&self, headers: &axum::http::HeaderMap, now_unix: i64) -> bool {
-        let Some(token) = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
+        let Some(token) = crate::util::bearer_token(headers)
             .filter(|t| t.starts_with(TOKEN_PREFIX) && t.len() <= 100)
         else {
             return false;
@@ -1072,7 +1093,7 @@ async fn list_tokens(
         "SELECT id, name, to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
             owner, to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
             scope, to_char(last_used_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
-         FROM rmail.admin_api_tokens ORDER BY id",
+         FROM rmail.admin_api_tokens ORDER BY id LIMIT 1000",
     )
     .fetch_all(&tokens.pool)
     .await;

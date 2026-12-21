@@ -523,16 +523,17 @@ async fn list_mailboxes(
         })
         .map(|row| {
             let mut mailbox = mailbox_row(row);
-            if let Some((at, via)) = seen.get(&mailbox.address) {
+            let key = mailbox.address.to_ascii_lowercase();
+            if let Some((at, via)) = seen.get(&key) {
                 mailbox.last_seen = Some(*at);
                 mailbox.last_seen_via = Some(via.clone());
             }
-            if let Some((at, expired)) = expiry.get(&mailbox.address) {
+            if let Some((at, expired)) = expiry.get(&key) {
                 mailbox.expires_at = Some(*at);
                 mailbox.expired = *expired;
             }
-            mailbox.shared = shared.contains(&mailbox.address);
-            if let Some((kind, capacity)) = resources.get(&mailbox.address.to_ascii_lowercase()) {
+            mailbox.shared = shared.contains(&key);
+            if let Some((kind, capacity)) = resources.get(&key) {
                 mailbox.resource = Some(kind.clone());
                 mailbox.capacity = *capacity;
             }
@@ -709,9 +710,62 @@ async fn upsert_mailbox(
     }
 }
 
+/// Parse one RFC 4180 CSV line (handles quoted fields containing commas and `""`).
+fn parse_csv_line(line: &str) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut chars = line.chars().peekable();
+    loop {
+        while matches!(chars.peek(), Some(' ' | '\t')) {
+            chars.next();
+        }
+        let mut field = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        field.push('"');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    field.push(ch);
+                }
+            }
+            if !closed {
+                return None;
+            }
+            while matches!(chars.peek(), Some(' ' | '\t')) {
+                chars.next();
+            }
+            if matches!(chars.peek(), Some(c) if *c != ',') {
+                return None;
+            }
+            fields.push(field);
+        } else {
+            while let Some(&ch) = chars.peek() {
+                if ch == ',' {
+                    break;
+                }
+                field.push(ch);
+                chars.next();
+            }
+            fields.push(field.trim().to_owned());
+        }
+        match chars.next() {
+            Some(',') => continue,
+            None => return Some(fields),
+            Some(_) => return None,
+        }
+    }
+}
+
 /// One CSV row: `address,name,password[,forward]` (forward: `;`-separated).
 fn import_row(line: &str) -> Option<(String, String, String, Option<String>)> {
-    let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+    let fields = parse_csv_line(line)?;
     if fields.len() < 3 || fields[0].is_empty() {
         return None;
     }
@@ -721,11 +775,14 @@ fn import_row(line: &str) -> Option<(String, String, String, Option<String>)> {
         .map(|f| f.replace(';', ","));
     Some((
         fields[0].to_ascii_lowercase(),
-        fields[1].to_owned(),
-        fields[2].to_owned(),
+        fields[1].clone(),
+        fields[2].clone(),
         forward,
     ))
 }
+
+/// Maximum password hashes per CSV import (each runs 100k SHA512-CRYPT rounds).
+const MAX_IMPORT_HASHES: usize = 100;
 
 /// Create or update many mailboxes from CSV; returns per-line results.
 async fn import_mailboxes(
@@ -737,6 +794,7 @@ async fn import_mailboxes(
     authorize!(state, headers);
     let ip = client_ip(client);
     let mut results = Vec::new();
+    let mut hashed = 0usize;
     for (number, line) in body.lines().enumerate().take(1000) {
         let line = line.trim();
         if line.is_empty()
@@ -752,10 +810,14 @@ async fn import_mailboxes(
         let password = Zeroizing::new(password.into_bytes());
         let hash = if password.is_empty() {
             None
+        } else if hashed >= MAX_IMPORT_HASHES {
+            results.push(json!({ "line": number + 1, "address": address, "ok": false, "error": "too many password hashes in one import (max 100)" }));
+            continue;
         } else if crate::admin_users::check_new_password(&password).is_err() {
             results.push(json!({ "line": number + 1, "address": address, "ok": false, "error": "password must be 12 to 1024 bytes" }));
             continue;
         } else {
+            hashed += 1;
             let password = password.clone();
             match tokio::task::spawn_blocking(move || crate::admin_users::hash_password(&password))
                 .await
@@ -807,8 +869,14 @@ async fn import_mailboxes(
             }
             Err(error) => {
                 let message = match &error {
-                    sqlx::Error::Database(db) => db.message().to_owned(),
-                    _ => "database unavailable".to_owned(),
+                    sqlx::Error::Database(db) => match db.code().as_deref() {
+                        Some("22023") => "invalid input",
+                        Some("23503") => "unknown domain",
+                        Some("23505") => "already exists",
+                        Some("55006") => "mailbox cleanup pending",
+                        _ => "database error",
+                    },
+                    _ => "database unavailable",
                 };
                 json!({ "line": number + 1, "address": address, "ok": false, "error": message })
             }
@@ -1094,7 +1162,7 @@ async fn find_mailbox(
     Ok(rows
         .iter()
         .map(mailbox_row)
-        .find(|mailbox| mailbox.address == address))
+        .find(|mailbox| mailbox.address.eq_ignore_ascii_case(address)))
 }
 
 /// Everything the detail page needs beyond the list: aliases and groups
@@ -1120,13 +1188,17 @@ async fn mailbox_detail(
         Err(error) => return db_error(error),
     };
     let all: Vec<MailboxRow> = rows.iter().map(mailbox_row).collect();
-    let Some(mut mailbox) = all.iter().find(|m| m.address == address).cloned() else {
+    let Some(mut mailbox) = all
+        .iter()
+        .find(|m| m.address.eq_ignore_ascii_case(&address))
+        .cloned()
+    else {
         return reply(StatusCode::NOT_FOUND, "no such mailbox");
     };
     let scope = domain_scope(&headers);
     let aliases: Vec<_> = all
         .iter()
-        .filter(|alias| alias.address != address)
+        .filter(|alias| !alias.address.eq_ignore_ascii_case(&address))
         .filter(|alias| {
             scope
                 .as_ref()
@@ -1275,7 +1347,11 @@ async fn sign_out(
         client_ip(client),
         "mailbox.signout",
         &address,
-        json!({ "sessions": sessions, "session_passwords": imported.as_ref().ok() }),
+        json!({
+            "sessions": sessions,
+            "session_passwords": imported.as_ref().ok(),
+            "partial": imported.is_err(),
+        }),
     )
     .await;
     match imported {
@@ -1672,10 +1748,16 @@ async fn device_setup(
     let Some(mailbox) = rows
         .iter()
         .map(mailbox_row)
-        .find(|mailbox| mailbox.address == address)
+        .find(|mailbox| mailbox.address.eq_ignore_ascii_case(&address))
     else {
         return reply(StatusCode::NOT_FOUND, "no such mailbox");
     };
+    if mailbox.disabled {
+        return reply(
+            StatusCode::CONFLICT,
+            "disabled mailboxes cannot create device setup links",
+        );
+    }
     if mailbox.redirect_only {
         return reply(
             StatusCode::CONFLICT,
@@ -1963,7 +2045,7 @@ async fn empty_mailbox(
         return reply(StatusCode::BAD_REQUEST, "invalid address");
     };
     let exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM rmail.admin_mailbox_list($1) WHERE address = $2)",
+        "SELECT EXISTS (SELECT 1 FROM rmail.admin_mailbox_list($1) WHERE lower(address) = $2)",
     )
     .bind(domain)
     .bind(&address)
@@ -2033,12 +2115,13 @@ fn empty_maildir(root: &std::path::Path, address: &str, now: u64) -> std::io::Re
             folders.push((name, entry.path()));
         }
     }
+    let suffix = crate::util::random_hex(4).unwrap_or_default();
     let archive = root
         .parent()
         .ok_or(std::io::ErrorKind::InvalidInput)?
         .join("deleted-mail")
         .join(domain)
-        .join(format!("{user}-{now}-emptied"));
+        .join(format!("{user}-{now}-{suffix}-emptied"));
     let mut moved = 0;
     for (name, folder) in folders {
         for part in ["cur", "new"] {
@@ -2263,7 +2346,13 @@ fn archived_at(name: &str) -> Option<u64> {
         .strip_suffix("-home")
         .or_else(|| name.strip_suffix("-emptied"))
         .unwrap_or(name);
-    name.rsplit_once('-')?.1.parse().ok()
+    let (rest, tail) = name.rsplit_once('-')?;
+    tail.parse().ok().or_else(|| {
+        // New emptied archives carry an 8-hex-char suffix before `-emptied`.
+        (tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| rest.rsplit_once('-')?.1.parse().ok())
+            .flatten()
+    })
 }
 
 /// Daily sweep of `deleted-mail/` beside `mail_root` (see [`purge_deleted_mail`]).
@@ -2865,12 +2954,18 @@ mod tests {
                 "{folder}"
             );
         }
-        let archive = dir
-            .path()
-            .join("deleted-mail/example.test/bob-1000-emptied");
+        let archived: Vec<_> = std::fs::read_dir(dir.path().join("deleted-mail/example.test"))
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        assert_eq!(archived.len(), 1);
+        let archive_name = archived[0].file_name().to_string_lossy().into_owned();
+        assert!(archive_name.starts_with("bob-1000-") && archive_name.ends_with("-emptied"));
+        let archive = archived[0].path();
         assert_eq!(std::fs::read(archive.join("INBOX/new/2")).unwrap(), b"b");
         assert_eq!(std::fs::read(archive.join(".Sent/cur/4")).unwrap(), b"c");
-        // The archive is swept like a deleted mailbox.
+        // Both legacy and random-suffix emptied archives are swept like deleted mailboxes.
+        assert_eq!(super::archived_at(&archive_name), Some(1000));
         assert_eq!(super::archived_at("bob-1000-emptied"), Some(1000));
         // Missing mailbox: nothing to do; path tricks are refused.
         assert_eq!(
@@ -2944,5 +3039,16 @@ mod tests {
             address,
             start + super::APP_PASSWORD_WINDOW
         ));
+    }
+
+    #[test]
+    fn import_row_handles_rfc4180_quoted_commas() {
+        let (addr, name, pass, fwd) =
+            super::import_row("Alice@Example.test,\"Doe, Alice\",\"p,a\"\"ss\",a@b;c@d").unwrap();
+        assert_eq!(addr, "alice@example.test");
+        assert_eq!(name, "Doe, Alice");
+        assert_eq!(pass, "p,a\"ss");
+        assert_eq!(fwd.as_deref(), Some("a@b,c@d"));
+        assert!(super::import_row("alice@example.test,Alice,\"unterminated").is_none());
     }
 }

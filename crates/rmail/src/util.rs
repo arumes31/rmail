@@ -30,10 +30,68 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// `n_bytes` random bytes as lowercase hex; `None` without randomness.
+/// Bearer token from `Authorization` with a case-insensitive `Bearer` scheme.
+pub(crate) fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let raw = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let (scheme, rest) = raw.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then_some(rest.trim())
+        .filter(|token| !token.is_empty())
+}
+
 pub fn random_hex(n_bytes: usize) -> Option<String> {
     let mut raw = vec![0u8; n_bytes];
     fill_random(&mut raw)?;
-    Some(raw.iter().map(|b| format!("{b:02x}")).collect())
+    Some(hex(&raw))
+}
+
+/// Addresses outbound HTTP/IMAP/SMTP fetches may not reach unless private
+/// targets are allowed: loopback, RFC 1918, link-local, CGNAT, ULA,
+/// unspecified, multicast, broadcast, `0.0.0.0/8`, benchmarking
+/// `198.18.0.0/15` and reserved `240.0.0.0/4`. IPv6 forms carrying IPv4
+/// (mapped, compatible, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) are judged by
+/// that address; local-use NAT64 `64:ff9b:1::/48` and Teredo `2001:0000::/32`
+/// are refused whole.
+pub(crate) fn forbidden_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    let v4 = |v4: Ipv4Addr| {
+        let [a, b, ..] = v4.octets();
+        v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_multicast()
+            || a == 0
+            || a >= 240
+            || (a == 100 && (b & 0xc0) == 64)
+            || (a == 198 && (b & 0xfe) == 18)
+    };
+    match ip {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            let embedded =
+                |high: u16, low: u16| v4(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)));
+            if ip.is_loopback() || ip.is_unspecified() {
+                true
+            } else if let Some(mapped) = ip.to_ipv4() {
+                v4(mapped)
+            } else if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                embedded(s[6], s[7])
+            } else if (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) || (s[0] == 0x2001 && s[1] == 0)
+            {
+                true
+            } else if s[0] == 0x2002 {
+                embedded(s[1], s[2])
+            } else {
+                ip.is_multicast() || ip.is_unique_local() || ip.is_unicast_link_local()
+            }
+        }
+    }
 }
 
 /// Howard Hinnant's civil-from-days: days since 1970-01-01 to (year, month, day).
@@ -144,7 +202,7 @@ fn write_atomic_all_before_rename(
     Ok(())
 }
 
-/// A unique hidden name beside `path`: `.<name>.<pid>.<n>.<suffix>`.
+/// A unique hidden name beside `path`: `.<name>.<pid>.<n>.<rand>.<suffix>`.
 fn temp_path(path: &Path, suffix: &str) -> io::Result<std::path::PathBuf> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -153,7 +211,11 @@ fn temp_path(path: &Path, suffix: &str) -> io::Result<std::path::PathBuf> {
         .and_then(|name| name.to_str())
         .ok_or(io::ErrorKind::InvalidInput)?;
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    Ok(parent.join(format!(".{name}.{}.{counter}.{suffix}", std::process::id())))
+    let nonce = random_hex(8).ok_or_else(|| io::Error::other("randomness unavailable"))?;
+    Ok(parent.join(format!(
+        ".{name}.{}.{counter}.{nonce}.{suffix}",
+        std::process::id()
+    )))
 }
 
 /// A synced same-directory temp file holding `bytes`, to be renamed to `path`.
@@ -286,5 +348,28 @@ mod tests {
         }
         let error = write_atomic(&dir.path().join("missing/f"), b"x", 0o600).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn forbidden_ip_blocks_embedded_and_tunnel_ranges() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        ] {
+            assert!(forbidden_ip(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(!forbidden_ip("93.184.216.34".parse().unwrap()));
+        assert!(!forbidden_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        ));
     }
 }

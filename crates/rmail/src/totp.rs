@@ -42,6 +42,14 @@ pub fn base32_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Canonical base32 TOTP secret (16–64 chars of `[A-Z2-7]`, matching schema).
+pub fn valid_secret(secret_b32: &str) -> bool {
+    (16..=64).contains(&secret_b32.len())
+        && secret_b32
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+}
+
 /// A new random 160-bit secret, base32.
 pub fn generate_secret() -> Option<String> {
     let mut raw = [0u8; 20];
@@ -131,6 +139,11 @@ mod tests {
         assert_eq!(verify_step(&b32, "000000", 59), None);
         let generated = generate_secret().unwrap();
         assert_eq!(base32_decode(&generated).unwrap().len(), 20);
+        assert!(valid_secret(&generated));
+        assert!(!valid_secret("short"));
+        assert!(!valid_secret("gezdgnbvgy3tqojq"));
+        assert!(!valid_secret("GEZDGNBVGY3TQOJQ="));
+        assert!(!valid_secret(&"A".repeat(65)));
         assert!(
             otpauth_uri("Rmail", "ops", &generated).starts_with("otpauth://totp/Rmail:ops?secret=")
         );

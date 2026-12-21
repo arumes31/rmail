@@ -173,7 +173,7 @@ async fn serve() -> Result<(), String> {
         queue: rmail::queue_spool::QueueSpool::create(&layout.queue).ok(),
     };
     let pool = PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(16)
         .acquire_timeout(Duration::from_secs(2))
         .connect_lazy(&config.database_url)
         .map_err(|_| "invalid PostgreSQL connection configuration")?;
@@ -428,7 +428,10 @@ async fn serve() -> Result<(), String> {
             Some(
                 rmail::smtp_auth::SmtpAuthenticator::new(
                     &config.database_url,
-                    rmail::smtp_auth::SmtpAuthPolicy::default(),
+                    rmail::smtp_auth::SmtpAuthPolicy {
+                        default_domain: config.auth_default_domain.clone(),
+                        ..rmail::smtp_auth::SmtpAuthPolicy::default()
+                    },
                 )
                 .map_err(|_| "invalid submission authentication configuration")?,
             )
@@ -603,7 +606,10 @@ async fn serve() -> Result<(), String> {
             quarantine_store.clone(),
             rmail::smtp_auth::SmtpAuthenticator::new(
                 &config.database_url,
-                rmail::smtp_auth::SmtpAuthPolicy::default(),
+                rmail::smtp_auth::SmtpAuthPolicy {
+                    default_domain: config.auth_default_domain.clone(),
+                    ..rmail::smtp_auth::SmtpAuthPolicy::default()
+                },
             )
             .map_err(|_| "invalid quarantine sign-in configuration")?,
             auth_throttle.clone(),

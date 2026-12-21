@@ -208,16 +208,22 @@ pub fn with_auth_scoped(
                     .headers_mut()
                     .insert(safe_marker, HeaderValue::from_static("1"));
             }
-            // Viewers also manage their own passkeys (those handlers act only
-            // on the session's account).
-            let own_passkeys = request
-                .uri()
-                .path()
+            // Viewers also re-authenticate and manage their own TOTP/passkeys
+            // (those handlers act only on the session's account).
+            let path = request.uri().path();
+            let own_passkeys = path
                 .strip_prefix("/api/v1/admin/session/passkeys")
                 .is_some_and(|rest| {
                     rest.is_empty() || rest.strip_prefix('/').is_some_and(|id| !id.contains('/'))
                 });
+            let own_session_action = (*request.method() == axum::http::Method::POST
+                && path == "/api/v1/admin/session/reauth")
+                || (matches!(
+                    *request.method(),
+                    axum::http::Method::POST | axum::http::Method::DELETE
+                ) && path == "/api/v1/admin/session/totp");
             if own_passkeys
+                || own_session_action
                 || matches!(
                     *request.method(),
                     axum::http::Method::GET | axum::http::Method::HEAD
@@ -1132,5 +1138,58 @@ mod tests {
         let mut invalid = parts(root.path());
         invalid.policy.base_retry_secs = 0;
         assert!(matches!(router(invalid), Err(AdminApiError::InvalidQueue)));
+    }
+
+    #[tokio::test]
+    async fn viewer_may_reauth_and_manage_own_totp() {
+        use crate::admin_session::{Role, SessionAuthorizer, SessionLimits, SessionStore};
+        let sessions = Arc::new(SessionStore::new(SessionLimits::default()).unwrap());
+        let (token, _, _) = sessions
+            .grant(Role::Viewer, None, crate::failure_throttle::now_ms())
+            .unwrap();
+        let authorizer: Arc<dyn AdminAuthorizer + Send + Sync> =
+            Arc::new(SessionAuthorizer::new(sessions.clone(), Role::Admin));
+        let ok = || async { StatusCode::OK };
+        let inner = Router::new()
+            .route("/api/v1/admin/session/reauth", axum::routing::post(ok))
+            .route(
+                "/api/v1/admin/session/totp",
+                axum::routing::post(ok).delete(ok),
+            )
+            .route("/api/v1/admin/queue", axum::routing::post(ok));
+        let app = with_auth_scoped(inner, authorizer, Some(sessions));
+        let send = |method: axum::http::Method, path: &'static str| {
+            let app = app.clone();
+            let token = token.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        assert_eq!(
+            send(axum::http::Method::POST, "/api/v1/admin/session/reauth").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(axum::http::Method::POST, "/api/v1/admin/session/totp").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(axum::http::Method::DELETE, "/api/v1/admin/session/totp").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(axum::http::Method::POST, "/api/v1/admin/queue").await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 }

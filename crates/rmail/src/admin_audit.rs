@@ -10,7 +10,9 @@ use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+#[cfg(test)]
+use axum::http::header;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -42,13 +44,7 @@ pub fn actor(headers: &HeaderMap) -> String {
 }
 
 fn token_actor(headers: &HeaderMap) -> String {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|token| !token.is_empty());
-    match token {
+    match crate::util::bearer_token(headers) {
         Some(token) => {
             let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
             let hex: String = digest.as_ref()[..6]
@@ -144,6 +140,37 @@ pub async fn record_global(
 ) {
     if let Some((pool, _)) = GLOBAL.get() {
         record(pool, headers, client_ip, action, target, detail).await;
+    }
+}
+
+/// [`record`] through the pool given to [`init`] in its own task, so a
+/// disconnected client cannot cancel a post-commit audit write.
+pub fn spawn_record_global(
+    headers: &HeaderMap,
+    client_ip: Option<IpAddr>,
+    action: &'static str,
+    target: &str,
+    detail: serde_json::Value,
+) {
+    if let Some((pool, _)) = GLOBAL.get() {
+        drop(spawn_record(
+            pool, headers, client_ip, action, target, detail,
+        ));
+    }
+}
+
+/// [`record_as`] through the pool given to [`init`] in its own task.
+pub fn spawn_record_as_global(
+    actor: String,
+    client_ip: Option<IpAddr>,
+    action: &'static str,
+    target: &str,
+    detail: serde_json::Value,
+) {
+    if let Some((pool, _)) = GLOBAL.get() {
+        drop(spawn_record_as(
+            pool, actor, client_ip, action, target, detail,
+        ));
     }
 }
 

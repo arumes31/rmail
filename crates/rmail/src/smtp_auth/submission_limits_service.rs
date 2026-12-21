@@ -63,7 +63,7 @@ impl SmtpAuthenticator {
         }
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .permits
+            .recheck_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SubmissionLimitError::Busy)?;
@@ -83,19 +83,23 @@ impl SmtpAuthenticator {
             ).fetch_optional(&mut *tx).await.map_err(db_error)?
                 .ok_or(SubmissionLimitError::MissingPolicy)?;
             let enabled: bool = settings.try_get("enabled").map_err(db_error)?;
+            if !enabled {
+                return Err(SubmissionLimitError::MissingPolicy);
+            }
             let profile: String = settings.try_get("profile").map_err(db_error)?;
             let source: String = settings.try_get("source_key").map_err(db_error)?;
             let timezone: String = settings.try_get("timezone").map_err(db_error)?;
             let version: i64 = settings.try_get("policy_version").map_err(db_error)?;
             let valid_zone: bool = settings.try_get("valid_zone").map_err(db_error)?;
-            if !enabled || profile != "RmailSubmissionLimitsV1" || source.is_empty()
+            if profile != "RmailSubmissionLimitsV1" || source.is_empty()
                 || source.len()>256 || timezone.is_empty() || timezone.len()>128
                 || version<=0 || !valid_zone {
                 return Err(SubmissionLimitError::InvalidPolicy);
             }
-            let domain = grant.address.split('@').nth(1);
+            let address = grant.address.to_ascii_lowercase();
+            let domain = address.split('@').nth(1);
             let policy = Policy { timezone: &timezone, version };
-            let verdict = if let Some(flags) = check_scope(&mut tx, &grant.address, domain,
+            let verdict = if let Some(flags) = check_scope(&mut tx, &address, domain,
                 false, &policy, recipients).await? {
                 SubmissionLimitVerdict::DeniedBox(flags)
             } else if let Some(flags) = match domain {
@@ -104,7 +108,7 @@ impl SmtpAuthenticator {
             } {
                 SubmissionLimitVerdict::DeniedDomain(flags)
             } else if let Some(relay) = relay {
-                match check_relay(&mut tx, &grant.address, relay, &policy, recipients).await? {
+                match check_relay(&mut tx, &address, relay, &policy, recipients).await? {
                     Some(flags) => SubmissionLimitVerdict::DeniedRelay(flags),
                     None => SubmissionLimitVerdict::Allowed,
                 }
@@ -143,9 +147,7 @@ impl SmtpAuthenticator {
             .await
         {
             Ok(verdict) => Ok(Some(verdict)),
-            Err(SubmissionLimitError::MissingPolicy | SubmissionLimitError::InvalidPolicy) => {
-                Ok(None)
-            }
+            Err(SubmissionLimitError::MissingPolicy) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -165,7 +167,7 @@ impl SmtpAuthenticator {
         }
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .permits
+            .recheck_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SubmissionLimitError::Busy)?;
@@ -194,8 +196,9 @@ impl SmtpAuthenticator {
             let timezone: String = settings.try_get("timezone").map_err(db_error)?;
             let version: i64 = settings.try_get("policy_version").map_err(db_error)?;
             let amount = i64::try_from(recipients).map_err(|_| SubmissionLimitError::Resource)?;
-            let mut targets = vec![grant.address.clone()];
-            if let Some(domain) = grant.address.split('@').nth(1) {
+            let address = grant.address.to_ascii_lowercase();
+            let mut targets = vec![address.clone()];
+            if let Some(domain) = address.split('@').nth(1) {
                 targets.push(format!("@{domain}"));
             }
             for target in targets {
@@ -238,7 +241,7 @@ impl SmtpAuthenticator {
         }
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .permits
+            .recheck_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SubmissionLimitError::Busy)?;
@@ -297,7 +300,7 @@ impl SmtpAuthenticator {
         }
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .permits
+            .recheck_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SubmissionLimitError::Busy)?;
