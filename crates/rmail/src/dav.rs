@@ -405,7 +405,10 @@ fn tokenize_xml(s: &str) -> Result<Vec<Token>, XmlError> {
                 .map(|i| pos + 2 + i + 2)
                 .ok_or(XmlError::UnexpectedEof)?;
             pos = end_idx;
-        } else if s[pos..].starts_with("<!DOCTYPE") || s[pos..].starts_with("<!doctype") {
+        } else if s
+            .get(pos..pos + 9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("<!DOCTYPE"))
+        {
             return Err(XmlError::MalformedTag("DOCTYPE is forbidden".to_string()));
         } else if s[pos..].starts_with("<![CDATA[") {
             let end_idx = s[pos + 9..]

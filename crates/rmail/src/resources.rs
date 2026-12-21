@@ -190,13 +190,34 @@ fn request(
     let anchor = crate::freebusy::first_start(ics).map_or(from, |start| start.max(from));
     let to = anchor.checked_add(span).ok()?;
     let mut wanted = crate::freebusy::scan([ics], from, to, None, Mode::Booking);
-    // Instances after the span: the series reaches too far.
+    // Instances after the span: the series reaches too far (also catch
+    // INTERVAL>=2 yearly rules and far-future overrides via UNTIL/DTSTART).
     let beyond = to
         .checked_add(jiff::SignedDuration::from_hours(24 * 366))
         .ok()?;
-    wanted.capped |= !crate::freebusy::scan([ics], to, beyond, None, Mode::Booking)
+    let reaches_beyond = !crate::freebusy::scan([ics], to, beyond, None, Mode::Booking)
         .busy
-        .is_empty();
+        .is_empty()
+        || crate::pim::vevents(ics).iter().any(|event| {
+            let start_after = event
+                .get("DTSTART")
+                .and_then(|(_, params, value)| {
+                    crate::freebusy::zoned_instant_for(ics, params, value)
+                })
+                .is_some_and(|t| t >= to);
+            let until_after = event
+                .get("RRULE")
+                .and_then(|(_, _, rule)| {
+                    rule.split(';').find_map(|p| {
+                        let (k, v) = p.split_once('=')?;
+                        k.trim().eq_ignore_ascii_case("UNTIL").then_some(v.trim())
+                    })
+                })
+                .and_then(|until| crate::freebusy::zoned_instant_for(ics, "", until))
+                .is_some_and(|t| t >= to);
+            start_after || until_after
+        });
+    wanted.capped |= reaches_beyond;
     if let Some(reason) = incomplete(&wanted) {
         return decline(reason.to_owned());
     }
@@ -220,6 +241,10 @@ fn request(
     let taken =
         crate::freebusy::owner_scan(dav_root, resource, first, last, Some(&uid), Mode::Booking)?;
     if taken.capped {
+        // Keep an existing valid booking on edits when the calendar is too full to recheck.
+        if path.exists() {
+            return None;
+        }
         return decline(TOO_FULL.to_owned());
     }
     let conflict = wanted.busy.iter().find_map(|w| {

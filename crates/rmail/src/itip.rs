@@ -849,6 +849,16 @@ fn set_partstat(
     matches: impl Fn(Option<&str>) -> bool,
     drop_method: bool,
 ) -> Option<String> {
+    set_partstat_stamped(text, answers, matches, drop_method, None)
+}
+
+fn set_partstat_stamped(
+    text: &str,
+    answers: &[(String, String)],
+    matches: impl Fn(Option<&str>) -> bool,
+    drop_method: bool,
+    stamp: Option<&str>,
+) -> Option<String> {
     let mut changed = false;
     let lines: Vec<String> = unfold(text)
         .into_iter()
@@ -875,17 +885,24 @@ fn set_partstat(
                 .and_then(|a| answers.iter().find(|(who, _)| *who == a));
             match answer {
                 Some((_, partstat))
-                    if param(params, "PARTSTAT").as_deref() != Some(partstat.as_str()) =>
+                    if param(params, "PARTSTAT").as_deref() != Some(partstat.as_str())
+                        || (stamp.is_some()
+                            && param(params, "X-RMAIL-REPLY").as_deref() != stamp) =>
                 {
                     let mut rebuilt = String::from("ATTENDEE");
                     for segment in raw_params(params) {
                         let key = segment.split('=').next().unwrap_or("").to_ascii_uppercase();
-                        if key != "PARTSTAT" && key != "SCHEDULE-STATUS" {
+                        if key != "PARTSTAT" && key != "SCHEDULE-STATUS" && key != "X-RMAIL-REPLY" {
                             rebuilt.push(';');
                             rebuilt.push_str(&segment);
                         }
                     }
-                    rebuilt.push_str(&format!(";PARTSTAT={partstat}:{value}"));
+                    rebuilt.push_str(&format!(";PARTSTAT={partstat}"));
+                    if let Some(stamp) = stamp {
+                        rebuilt.push_str(&format!(";X-RMAIL-REPLY={stamp}"));
+                    }
+                    rebuilt.push(':');
+                    rebuilt.push_str(value);
                     out.push(rebuilt);
                     changed = true;
                 }
@@ -895,6 +912,58 @@ fn set_partstat(
         out
     });
     changed.then(|| fold_join(&out))
+}
+
+fn parse_reply_stamp(raw: &str) -> (u32, &str) {
+    match raw.split_once('.') {
+        Some((seq, dt)) => (seq.parse::<u32>().unwrap_or(0), dt),
+        None => (raw.parse::<u32>().unwrap_or(0), ""),
+    }
+}
+
+fn reply_is_older(
+    stored_lines: &[String],
+    rid: Option<&str>,
+    attendee: &str,
+    seq: u32,
+    dtstamp: &str,
+) -> bool {
+    let mut in_event = false;
+    let mut nested = 0usize;
+    let mut event_rid: Option<String> = None;
+    let mut found_stamp: Option<String> = None;
+    for line in stored_lines {
+        let (name, params, value) = split_line(line);
+        match (name.as_str(), value.trim().to_ascii_uppercase().as_str()) {
+            ("BEGIN", "VEVENT") => {
+                in_event = true;
+                nested = 1;
+                event_rid = None;
+                found_stamp = None;
+            }
+            ("BEGIN", _) if in_event => nested += 1,
+            ("END", "VEVENT") if in_event => {
+                if event_rid.as_deref() == rid
+                    && let Some(prev) = found_stamp
+                {
+                    return (seq, dtstamp) < parse_reply_stamp(&prev);
+                }
+                in_event = false;
+                nested = 0;
+            }
+            ("END", _) if in_event => nested = nested.saturating_sub(1),
+            ("RECURRENCE-ID", _) if in_event && nested == 1 => {
+                event_rid = Some(value.trim().to_owned());
+            }
+            ("ATTENDEE", _)
+                if in_event && nested == 1 && mailto(value).as_deref() == Some(attendee) =>
+            {
+                found_stamp = param(params, "X-RMAIL-REPLY");
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// `lines` with every top-level VEVENT replaced by `edit(RECURRENCE-ID, event)`.
@@ -1004,8 +1073,12 @@ fn scan_event(
         return Err(());
     }
     let home = dav_root.join(owner).join("calendars");
-    let mut collections: Vec<PathBuf> = std::fs::read_dir(&home)
-        .map_err(|_| ())?
+    let read = match std::fs::read_dir(&home) {
+        Ok(read) => read,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut collections: Vec<PathBuf> = read
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.is_dir())
@@ -1621,11 +1694,20 @@ pub fn apply_reply(
     let Some(path) = find_event(dav_root, owner, &uid, None) else {
         return false;
     };
+    let _lock = path
+        .parent()
+        .and_then(|dir| crate::dav_server::lock_collection(dir).ok());
     let Ok(text) = std::fs::read_to_string(&path) else {
         return false;
     };
+    let stored_lines = unfold(&text);
+    // Reject replies for an older event SEQUENCE.
+    let reply_seq = sequence(&lines);
+    if reply_seq < sequence(&stored_lines) {
+        return false;
+    }
     // Only the owner's own meetings; never one an attendee organises.
-    let stored = organizer_address(&unfold(&text));
+    let stored = organizer_address(&stored_lines);
     if stored.is_none_or(|o| {
         !identities.iter().any(|i| i.eq_ignore_ascii_case(&o))
             || answers.iter().any(|(a, _)| *a == o)
@@ -1643,7 +1725,37 @@ pub fn apply_reply(
             stored_rid(&unfold(&text), params, value.trim())
         })
         .or(rid);
-    match set_partstat(&text, &answers, |r| r == rid.as_deref(), false) {
+    let reply_dtstamp: String = event_value(&lines, "DTSTAMP")
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(20)
+        .collect();
+    let stamp = (reply_seq > 0 || !reply_dtstamp.is_empty())
+        .then(|| format!("{reply_seq}.{reply_dtstamp}"));
+    let stored_lines = unfold(&text);
+    let fresh_answers: Vec<(String, String)> = answers
+        .into_iter()
+        .filter(|(attendee, _)| {
+            !reply_is_older(
+                &stored_lines,
+                rid.as_deref(),
+                attendee,
+                reply_seq,
+                &reply_dtstamp,
+            )
+        })
+        .collect();
+    if fresh_answers.is_empty() {
+        return false;
+    }
+    match set_partstat_stamped(
+        &text,
+        &fresh_answers,
+        |r| r == rid.as_deref(),
+        false,
+        stamp.as_deref(),
+    ) {
         Some(updated) => write_atomic(&path, &updated).is_ok(),
         None => false,
     }
@@ -2341,9 +2453,9 @@ pub fn invite_path(
     {
         return Err(Error::from(ErrorKind::PermissionDenied));
     }
-    let path = match find_event(dav_root, owner, &uid, None) {
-        Some(path) => path,
-        None => {
+    let path = match scan_event(dav_root, owner, &uid, None) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
             let path = dav_root
                 .join(owner)
                 .join("calendars")
@@ -2355,6 +2467,7 @@ pub fn invite_path(
                 false => Ok(path),
             };
         }
+        Err(()) => return Err(Error::other("calendar scan limit reached")),
     };
     let stored = read_capped(&path)
         .map(|text| unfold(&text))
@@ -2391,16 +2504,24 @@ pub fn file_invite(path: &Path, ics: &str, attendee: &str, partstat: &str) -> st
 /// (RECURRENCE-ID) is marked cancelled in it.
 pub fn cancel_at(path: &Path, ics: &str) -> std::io::Result<()> {
     let mail = unfold(ics);
-    if rid_line(&mail).is_none() {
+    let Some(rid) = rid_line(&mail) else {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
-    }
+    };
     let Some(stored) = read_capped(path) else {
         return Ok(());
     };
-    write_atomic(path, &fold_join(&cancel_copy(unfold(&stored), &mail)))
+    let stored_lines = unfold(&stored);
+    let this_and_future =
+        param(split_line(rid).1, "RANGE").is_some_and(|r| r.eq_ignore_ascii_case("THISANDFUTURE"));
+    let updated = if this_and_future {
+        cut_series(stored_lines.clone(), &mail).unwrap_or_else(|| cancel_copy(stored_lines, &mail))
+    } else {
+        cancel_copy(stored_lines, &mail)
+    };
+    write_atomic(path, &fold_join(&updated))
 }
 
 /// What the web client shows for an invitation.
@@ -3990,5 +4111,37 @@ END:VCALENDAR
 ";
         assert_eq!(when(zoned), "2027-02-01 12:00 (Europe/Vienna)");
         assert_eq!(shown(zoned, "SUMMARY"), "Lunch");
+    }
+
+    #[test]
+    fn apply_reply_ignores_stale_attendee_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let cal = dir.path().join("ann@x.test/calendars/default");
+        std::fs::create_dir_all(&cal).unwrap();
+        let path = cal.join("meet-1.ics");
+        std::fs::write(&path, event(&["bob@y.test"], "")).unwrap();
+        let stamped_reply = |partstat: &str, dtstamp: &str| {
+            let ics = format!(
+                "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:meet-1\r\n\
+DTSTAMP:{dtstamp}\r\nORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:bob@y.test\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            compose(
+                "bob@y.test",
+                &["ann@x.test".into()],
+                Method::Reply,
+                &ics,
+                NOW,
+            )
+        };
+        let newer = stamped_reply("DECLINED", "20270102T120000Z");
+        let older = stamped_reply("ACCEPTED", "20270102T110000Z");
+        assert!(answer(dir.path(), &newer));
+        assert!(!answer(dir.path(), &older));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("PARTSTAT=DECLINED")
+        );
     }
 }

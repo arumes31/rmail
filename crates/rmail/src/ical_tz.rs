@@ -317,12 +317,15 @@ pub fn file_zone(text: &str, tzid: &str) -> Option<TimeZone> {
     // (DAYLIGHT?, DTSTART, TZOFFSETTO, RRULE) of each observance.
     let mut observances: Vec<(bool, String, String, String)> = Vec::new();
     let (mut inside, mut current) = (false, None);
-    for line in text.lines().map(str::trim_end) {
-        let (head, value) = line.split_once(':').unwrap_or((line, ""));
+    for line in crate::itip::unfold(text) {
+        let (head, value) = line.split_once(':').unwrap_or((line.as_str(), ""));
         let name = head.split(';').next().unwrap_or("").to_ascii_uppercase();
         match (name.as_str(), value.to_ascii_uppercase().as_str()) {
             ("BEGIN", "VTIMEZONE") => inside = false,
-            ("TZID", _) if current.is_none() => inside = value.trim() == tzid,
+            ("TZID", _) if current.is_none() => {
+                let trimmed = value.trim();
+                inside = trimmed == tzid || crate::pim::unescape(trimmed) == tzid;
+            }
             ("END", "VTIMEZONE") if inside => break,
             ("BEGIN", kind @ ("STANDARD" | "DAYLIGHT")) if inside => {
                 current = Some((
@@ -363,7 +366,7 @@ pub fn file_zone(text: &str, tzid: &str) -> Option<TimeZone> {
     };
     let standard = newest(false)?;
     let std_offset = offset(&standard.2)?;
-    let Some(daylight) = newest(true).filter(|_| !standard.3.is_empty()) else {
+    let Some(daylight) = newest(true).filter(|d| !standard.3.is_empty() && !d.3.is_empty()) else {
         return Offset::from_seconds(std_offset).ok().map(TimeZone::fixed);
     };
     // POSIX `Mm.w.d/time`: the change's month, week (5 = last), weekday, wall time.
@@ -665,5 +668,14 @@ mod tests {
         let santiago = vtimezone("America/Santiago", at).unwrap();
         assert!(!santiago.contains("RRULE"), "{santiago}");
         assert_eq!(weekday("20261102T090000"), Some("MO"));
+    }
+
+    #[test]
+    fn file_zone_matches_escaped_tzid() {
+        let cal = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\n\
+TZID:Amsterdam\\, Berlin\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\n\
+TZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";
+        let tz = file_zone(cal, "Amsterdam, Berlin").expect("escaped TZID matches");
+        assert_eq!(tz.to_offset(Timestamp::UNIX_EPOCH).seconds(), 3600);
     }
 }

@@ -277,6 +277,13 @@ pub(crate) struct Vevent {
 }
 
 impl Vevent {
+    pub(crate) fn from_props(props: Vec<(String, String, String)>) -> Self {
+        Self {
+            props,
+            triggers: Vec::new(),
+        }
+    }
+
     pub(crate) fn get(&self, name: &str) -> Option<&(String, String, String)> {
         self.props.iter().find(|(n, _, _)| n == name)
     }
@@ -809,6 +816,9 @@ pub(crate) type Moment = (time::Date, Option<time::Time>);
 /// `20261113`, `20261113T100000` or `20261113T100000Z` (UTC flag second).
 pub(crate) fn parse_ics(value: &str) -> Option<(Moment, bool)> {
     let v = value.trim();
+    if v.contains(['\r', '\n']) {
+        return None;
+    }
     let num = |range: std::ops::Range<usize>| v.get(range)?.parse::<u8>().ok();
     let year: i32 = v.get(..4)?.parse().ok()?;
     let month = time::Month::try_from(num(4..6)?).ok()?;
@@ -817,6 +827,9 @@ pub(crate) fn parse_ics(value: &str) -> Option<(Moment, bool)> {
         return Some(((date, None), false));
     }
     if v.as_bytes().get(8) != Some(&b'T') {
+        return None;
+    }
+    if !(v.len() == 15 || (v.len() == 16 && v.ends_with('Z'))) {
         return None;
     }
     let clock = time::Time::from_hms(num(9..11)?, num(11..13)?, num(13..15)?).ok()?;
@@ -1016,9 +1029,13 @@ pub(crate) fn expand(
 fn file_events(text: &str, owner: &str, file: &str, from: &str, to: &str) -> Vec<Value> {
     let day = |v: &str| parse_ics(&v.get(..10)?.replace('-', "")).map(|((d, _), _)| d);
     let events = vevents(text);
-    let overrides: Vec<Moment> = events
+    let overrides: Vec<(Option<String>, Moment)> = events
         .iter()
-        .filter_map(|e| parse_ics(&e.get("RECURRENCE-ID")?.2).map(|(m, _)| m))
+        .filter_map(|e| {
+            let uid = e.get("UID").map(|(_, _, v)| v.trim().to_owned());
+            let (m, _) = parse_ics(&e.get("RECURRENCE-ID")?.2)?;
+            Some((uid, m))
+        })
         .collect();
     // Overrides show the series' repeat, which editing changes.
     let series_repeat = events
@@ -1041,7 +1058,12 @@ fn file_events(text: &str, owner: &str, file: &str, from: &str, to: &str) -> Vec
             out.push(value);
             continue;
         };
-        let mut excluded = overrides.clone();
+        let event_uid = event.get("UID").map(|(_, _, v)| v.trim());
+        let mut excluded: Vec<Moment> = overrides
+            .iter()
+            .filter(|(uid, _)| uid.as_deref() == event_uid)
+            .map(|(_, m)| *m)
+            .collect();
         for (_, _, list) in event.props.iter().filter(|(n, _, _)| n == "EXDATE") {
             excluded.extend(list.split(',').filter_map(|v| parse_ics(v).map(|(m, _)| m)));
         }
@@ -1305,15 +1327,26 @@ DTSTAMP:{}\r\nSUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
     ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
     let ics = with_vtimezone(ics, &kind, &start);
     let path = state.dir(&user, Kind::Calendar).join(format!("{uid}.ics"));
-    if !crate::dav_server::fits(&path, ics.len()) {
-        return reply(StatusCode::INSUFFICIENT_STORAGE, "the calendar is full");
-    }
-    match std::fs::write(&path, &ics) {
-        Ok(()) => {
+    let ics_bytes = ics.clone().into_bytes();
+    let dir = state.dir(&user, Kind::Calendar);
+    let written = tokio::task::spawn_blocking(move || {
+        if !crate::dav_server::fits(&path, ics_bytes.len()) {
+            return Err(StatusCode::INSUFFICIENT_STORAGE);
+        }
+        crate::util::write_atomic(&path, &ics_bytes, 0o600)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => {
+            let path = dir.join(format!("{uid}.ics"));
             state.schedule(&headers, &path, None, Some(&ics));
             (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response()
         }
-        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
+        Ok(Err(StatusCode::INSUFFICIENT_STORAGE)) => {
+            reply(StatusCode::INSUFFICIENT_STORAGE, "the calendar is full")
+        }
+        _ => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
     }
 }
 
@@ -1733,6 +1766,10 @@ async fn update_event(
     }
     let dir = state.dir(&user, Kind::Calendar);
     let path = dir.join(format!("{uid}.ics"));
+    let _guard = dir
+        .is_dir()
+        .then(|| crate::dav_server::lock_collection(&dir).ok())
+        .flatten();
     let Ok(mut updated) = std::fs::read_to_string(&path) else {
         return reply(StatusCode::NOT_FOUND, "not found");
     };
@@ -2460,13 +2497,21 @@ async fn create_task(
         |ics, (name, line)| with_todo_property(&ics, name, line),
     );
     let path = state.tasks_dir(&user).join(format!("{uid}.ics"));
-    if !crate::dav_server::fits(&path, ics.len()) {
-        return reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full");
-    }
-    let _guard = tasks_lock();
-    match std::fs::write(path, ics) {
-        Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
-        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"),
+    let written = tokio::task::spawn_blocking(move || {
+        if !crate::dav_server::fits(&path, ics.len()) {
+            return Err(StatusCode::INSUFFICIENT_STORAGE);
+        }
+        let _guard = tasks_lock();
+        crate::util::write_atomic(&path, ics.as_bytes(), 0o600)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
+        Ok(Err(StatusCode::INSUFFICIENT_STORAGE)) => {
+            reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full")
+        }
+        _ => reply(StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"),
     }
 }
 
@@ -3256,12 +3301,20 @@ async fn create_contact(
         &[names.to_vec(), properties].concat(),
     );
     let path = state.dir(&user, Kind::Contacts).join(format!("{uid}.vcf"));
-    if !crate::dav_server::fits(&path, vcf.len()) {
-        return reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full");
-    }
-    match std::fs::write(path, vcf) {
-        Ok(()) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
-        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"),
+    let written = tokio::task::spawn_blocking(move || {
+        if !crate::dav_server::fits(&path, vcf.len()) {
+            return Err(StatusCode::INSUFFICIENT_STORAGE);
+        }
+        crate::util::write_atomic(&path, vcf.as_bytes(), 0o600)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
+        Ok(Err(StatusCode::INSUFFICIENT_STORAGE)) => {
+            reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full")
+        }
+        _ => reply(StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"),
     }
 }
 
@@ -3453,14 +3506,18 @@ async fn import_contacts(
             };
             let path = dir.join(format!("{uid}.vcf"));
             // Importing the same file twice must not duplicate or overwrite.
-            let created = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let created = match opts.open(&path) {
                 // A half-written card is removed, never left behind.
                 Ok(mut file) => {
-                    let written = std::io::Write::write_all(&mut file, text.as_bytes()).is_ok();
+                    let written = std::io::Write::write_all(&mut file, text.as_bytes()).is_ok()
+                        && file.sync_all().is_ok();
                     drop(file);
                     if !written {
                         let _ = std::fs::remove_file(&path);
@@ -4698,5 +4755,15 @@ EXDATE;TZID=Europe/Vienna:20261109T100000,20261116T100000\r\nEND:VEVENT\r\nEND:V
         assert!(!fixed.contains('\r'));
         assert!(fixed.ends_with(&task["BEGIN:VCALENDAR\n".len()..]));
         assert_eq!(add_missing_vtimezones(&fixed), fixed);
+    }
+
+    #[test]
+    fn parse_ics_rejects_trailing_garbage_and_newlines() {
+        assert!(parse_ics("20261113").is_some());
+        assert!(parse_ics("20261113T100000").is_some());
+        assert!(parse_ics("20261113T100000Z").is_some());
+        assert!(parse_ics("20261113T100000FOO").is_none());
+        assert!(parse_ics("20261113T100000Z\rSTATUS:NEEDS-ACTION").is_none());
+        assert!(parse_ics("20261113T100000\nBAD").is_none());
     }
 }

@@ -113,9 +113,13 @@ fn scan_file(
 ) {
     use crate::pim::parse_ics;
     let events = crate::pim::vevents(text);
-    let overrides: Vec<crate::pim::Moment> = events
+    let overrides: Vec<(Option<String>, crate::pim::Moment, bool)> = events
         .iter()
-        .filter_map(|e| parse_ics(&e.get("RECURRENCE-ID")?.2).map(|(m, _)| m))
+        .filter_map(|e| {
+            let uid = e.get("UID").map(|(_, _, v)| v.trim().to_owned());
+            let (m, utc) = parse_ics(&e.get("RECURRENCE-ID")?.2)?;
+            Some((uid, m, utc))
+        })
         .collect();
     let day = |at: Timestamp, days: i64| {
         let date = at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
@@ -177,9 +181,30 @@ fn scan_file(
         }
         let starts = match rule {
             Some((_, _, rule)) => {
-                let mut excluded = overrides.clone();
+                let event_uid = event.get("UID").map(|(_, _, v)| v.trim());
+                let to_master_moment = |m: crate::pim::Moment, m_utc: bool| {
+                    if m_utc == utc || m.1.is_none() || zone.is_none() {
+                        return Some(m);
+                    }
+                    let tz = zone.as_ref()?;
+                    let ts = moment_instant(m, m_utc, (!m_utc).then_some(tz))?;
+                    let value = if utc {
+                        crate::ical_tz::utc_value(ts)
+                    } else {
+                        crate::ical_tz::local_in(ts, tz)
+                    };
+                    parse_ics(&value).map(|(m, _)| m)
+                };
+                let mut excluded: Vec<crate::pim::Moment> = overrides
+                    .iter()
+                    .filter(|(uid, _, _)| uid.as_deref() == event_uid)
+                    .map(|(_, m, m_utc)| to_master_moment(*m, *m_utc).unwrap_or(*m))
+                    .collect();
                 for (_, _, list) in event.props.iter().filter(|(n, _, _)| n == "EXDATE") {
-                    excluded.extend(list.split(',').filter_map(|v| parse_ics(v).map(|(m, _)| m)));
+                    excluded.extend(list.split(',').filter_map(|v| {
+                        let (m, m_utc) = parse_ics(v)?;
+                        Some(to_master_moment(m, m_utc).unwrap_or(m))
+                    }));
                 }
                 // A day of slack each side for the zone, more for long events.
                 // (Capped: a DURATION may be any number of days.)
@@ -207,14 +232,6 @@ fn scan_file(
     }
 }
 
-/// The busy periods of one calendar file within `from`..`to`, clipped to
-/// it, as people see them; events with UID `skip_uid` do not count.
-pub fn file_busy(text: &str, from: Timestamp, to: Timestamp, skip_uid: Option<&str>) -> Vec<Busy> {
-    let mut scan = Scan::default();
-    scan_file(&mut scan, text, from, to, skip_uid, Mode::Display);
-    scan.busy
-}
-
 /// Whether [`crate::pim::expand`] can expand `rule`.
 fn rule_supported(rule: &str) -> bool {
     let day = time::Date::from_calendar_date(2000, time::Month::January, 3).ok();
@@ -239,6 +256,11 @@ pub fn first_start(text: &str) -> Option<Timestamp> {
     let events = crate::pim::vevents(text);
     let event = events.iter().find(|e| e.get("RECURRENCE-ID").is_none())?;
     let (_, params, value) = event.get("DTSTART")?;
+    zoned_instant(text, tzid(params), value)
+}
+
+/// Resolve an iCalendar timestamp with optional `TZID=` in `params` against `text`.
+pub(crate) fn zoned_instant_for(text: &str, params: &str, value: &str) -> Option<Timestamp> {
     zoned_instant(text, tzid(params), value)
 }
 
@@ -452,26 +474,36 @@ pub fn owner_scan(
     }
     let home = dav_root.join(owner).join("calendars");
     let mut texts = Vec::new();
+    let mut dirs_capped = false;
     if let Ok(read) = std::fs::read_dir(&home) {
-        for entry in read.filter_map(|e| e.ok()).take(100) {
+        let mut dirs = Vec::new();
+        for entry in read.filter_map(|e| e.ok()) {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if name == "tasks" || !crate::dav_server::valid_segment(&name) {
+            if name == "tasks" || name.starts_with('.') || !crate::dav_server::valid_segment(&name)
+            {
                 continue;
             }
-            for (_, text) in crate::pim::files(&entry.path(), ".ics")? {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if dirs.len() == 100 {
+                dirs_capped = true;
+                break;
+            }
+            dirs.push(path);
+        }
+        for dir in dirs {
+            for (_, text) in crate::pim::files(&dir, ".ics")? {
                 texts.push(text);
             }
         }
     }
-    Some(scan(
-        texts.iter().map(String::as_str),
-        from,
-        to,
-        skip_uid,
-        mode,
-    ))
+    let mut out = scan(texts.iter().map(String::as_str), from, to, skip_uid, mode);
+    out.capped |= dirs_capped;
+    Some(out)
 }
 
 /// The busy periods of all of `owner`'s calendars as people see them.
