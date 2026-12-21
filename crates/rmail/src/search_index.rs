@@ -4,8 +4,9 @@
 //! 0600: it holds the account's own mail only (never a shared mailbox) and
 //! goes wherever the Maildir goes. Contentless (`content=''`): the mail
 //! text is not stored again, only the word index. It is a cache: it is
-//! grown by searches, left out of backups and quota, and on any SQLite
-//! error deleted and rebuilt; mail it does not cover is scanned instead.
+//! grown by searches and left out of backups and quota. If SQLite cannot
+//! use it, mail is scanned instead; a maintenance procedure may rebuild
+//! the cache after all instances that use the Maildir have stopped.
 //! It yields `(folder, UID)` only; every hit is re-read from the mailbox.
 //!
 //! Text goes in folded (webmail `fold`) and the tokenizer does not fold
@@ -20,7 +21,8 @@ use std::path::{Path, PathBuf};
 pub const INDEX_FILE: &str = "rmail-search.db";
 /// Past this size the index takes no more mail (the rest is scanned).
 const INDEX_MAX_BYTES: u64 = 256 * 1024 * 1024;
-/// Bump when the schema or the folding changes: an older file is rebuilt.
+/// Bump when the schema or the folding changes. An incompatible file is
+/// left intact while other instances may still use it.
 const SCHEMA: i64 = 1;
 
 /// Whether a file name is the index or its journal (backup and quota skip it).
@@ -51,18 +53,20 @@ pub struct SearchIndex {
 }
 
 impl SearchIndex {
-    /// The index in `maildir`, created if missing; a broken or outdated one
-    /// is deleted and created afresh. `None` if SQLite cannot open it
-    /// (busy elsewhere, read-only disk): search then scans.
+    /// Open or create the index. On failure, return `None` so search scans
+    /// the mailbox. Never unlink the database or journal while serving:
+    /// another process may still have the same database open.
     pub fn open(maildir: &Path) -> Option<Self> {
         let path = maildir.join(INDEX_FILE);
         match Self::try_open(&path) {
             Ok(index) => Some(index),
             Err(error) if is_busy(&error) => None,
             Err(error) => {
-                eprintln!("search index {}: {error}; rebuilding it", path.display());
-                remove(&path);
-                Self::try_open(&path).ok()
+                eprintln!(
+                    "search index {}: {error}; using uncached search",
+                    path.display()
+                );
+                None
             }
         }
     }
@@ -214,20 +218,15 @@ impl SearchIndex {
         rows.collect()
     }
 
-    /// After an error: busy (another instance writing) leaves the file for
-    /// the next search; anything else deletes it, to be built afresh.
+    /// Drop this connection after an error, leaving the cache and journal
+    /// available to other processes. The caller falls back to scanning.
     pub fn fail(self, error: &rusqlite::Error) {
         if !is_busy(error) {
-            self.discard();
+            eprintln!(
+                "search index {}: {error}; using uncached search",
+                self.path.display()
+            );
         }
-    }
-
-    /// Delete the file: the next search starts afresh.
-    pub fn discard(self) {
-        let path = self.path.clone();
-        drop(self);
-        eprintln!("search index {}: dropped after an error", path.display());
-        remove(&path);
     }
 
     fn new_folder(&self, name: &str, validity: u32) -> rusqlite::Result<i64> {
@@ -321,11 +320,6 @@ fn is_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
-fn remove(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(path.with_file_name(format!("{INDEX_FILE}-journal")));
-}
-
 /// Create the file readable by its owner only, before SQLite opens it.
 fn create_private(path: &Path) {
     let mut options = std::fs::OpenOptions::new();
@@ -353,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn adds_matches_prunes_and_rebuilds() {
+    fn adds_matches_and_prunes() {
         let dir = tempfile::tempdir().unwrap();
         let mut index = SearchIndex::open(dir.path()).unwrap();
         let uids: HashSet<u32> = [1, 2].into();
@@ -436,17 +430,35 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        drop(index);
-        // A mangled file is replaced.
-        std::fs::write(dir.path().join(INDEX_FILE), b"not a database at all").unwrap();
-        let mut index = SearchIndex::open(dir.path()).unwrap();
-        assert!(
-            index
-                .sync_folder("INBOX", 1, &[1].into())
-                .unwrap()
-                .is_empty()
-        );
         assert!(is_index_file("rmail-search.db") && is_index_file("rmail-search.db-journal"));
         assert!(!is_index_file("rmail-search.dbx"));
+    }
+
+    #[test]
+    fn unavailable_index_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INDEX_FILE);
+        let invalid = b"not a database at all";
+        std::fs::write(&path, invalid).unwrap();
+        assert!(SearchIndex::open(dir.path()).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), invalid);
+    }
+
+    #[test]
+    fn index_generation_used_by_another_connection_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open(dir.path()).unwrap();
+        let path = dir.path().join(INDEX_FILE);
+        let peer = Connection::open(&path).unwrap();
+        index.fail(&rusqlite::Error::InvalidQuery);
+        assert!(path.exists());
+        peer.pragma_update(None, "user_version", SCHEMA + 1)
+            .unwrap();
+        assert!(SearchIndex::open(dir.path()).is_none());
+        let current = Connection::open(&path).unwrap();
+        let version: i64 = current
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA + 1);
     }
 }
