@@ -210,6 +210,10 @@ impl AnnotationStore {
         uids: &[u32],
         writes: &[AnnotationWrite],
     ) -> Result<(), MailboxError> {
+        let mut uids = uids.to_vec();
+        uids.sort_unstable();
+        uids.dedup();
+        let uids = &uids[..];
         // Refused before anything is written when the request alone is too big.
         let adds = writes.iter().filter_map(|w| w.value.as_ref());
         let (values, bytes) = adds.fold((0usize, 0usize), |(n, b), v| (n + 1, b + v.len()));
@@ -265,6 +269,14 @@ impl AnnotationStore {
             Self::Postgres { pool, runtime } => runtime.block_on(async {
                 let ids = uids64(uids);
                 let mut tx = pool.begin().await.map_err(unavailable)?;
+                // Lock before writes so concurrent STOREs on one owner cannot deadlock.
+                sqlx::query(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(1919770979, pg_catalog.hashtext($1))",
+                )
+                .bind(owner)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
                 for write in writes {
                     let who = viewer_of(viewer, write.shared);
                     let query = match &write.value {
@@ -297,15 +309,6 @@ impl AnnotationStore {
                     };
                     query.execute(&mut *tx).await.map_err(unavailable)?;
                 }
-                // One owner's STOREs check the caps one at a time: each check
-                // then sees the rows the one before it committed.
-                sqlx::query(
-                    "SELECT pg_catalog.pg_advisory_xact_lock(1919770979, pg_catalog.hashtext($1))",
-                )
-                .bind(owner)
-                .execute(&mut *tx)
-                .await
-                .map_err(unavailable)?;
                 let over: Option<i64> = sqlx::query_scalar(
                     "SELECT uid FROM rmail.imap_annotations
                      WHERE owner = $1 AND mailbox = $2 AND uidvalidity = $3 AND uid = ANY($4)
@@ -424,14 +427,18 @@ impl AnnotationStore {
             Self::Postgres { pool, runtime } => runtime.block_on(async {
                 let below = |name: &str| format!("{name}{delimiter}");
                 let mut tx = pool.begin().await.map_err(unavailable)?;
-                // Rows left by a deleted folder of the new name go first.
+                // Rows left by a deleted folder of the new name go first,
+                // excluding the subtree being moved (e.g. RENAME A.B A).
                 sqlx::query(
                     "DELETE FROM rmail.imap_annotations
-                     WHERE owner = $1 AND (mailbox = $2 OR starts_with(mailbox, $3))",
+                     WHERE owner = $1 AND (mailbox = $2 OR starts_with(mailbox, $3))
+                       AND NOT (mailbox = $4 OR starts_with(mailbox, $5))",
                 )
                 .bind(owner)
                 .bind(to)
                 .bind(below(to))
+                .bind(from)
+                .bind(below(from))
                 .execute(&mut *tx)
                 .await
                 .map_err(unavailable)?;
@@ -488,42 +495,72 @@ impl AnnotationStore {
                         }
                     }
                 }
+                let mut next = rows.clone();
+                let mut next_clock = *clock;
                 for (key, value) in copies {
-                    *clock += 1;
-                    rows.insert(key, (value, *clock));
+                    next_clock += 1;
+                    next.insert(key, (value, next_clock));
                 }
+                let (count, size) = next
+                    .iter()
+                    .filter(|((o, ..), _)| o == to.0)
+                    .fold((0usize, 0usize), |(n, b), (_, (v, _))| (n + 1, b + v.len()));
+                if count > MAX_OWNER_VALUES || size > MAX_OWNER_BYTES {
+                    return Err(MailboxError::Limit);
+                }
+                *clock = next_clock;
+                *rows = next;
                 Ok(())
             }
             Self::Postgres { pool, runtime } => {
                 let (sources, targets): (Vec<u32>, Vec<u32>) = pairs.iter().copied().unzip();
-                runtime
-                    .block_on(
-                        sqlx::query(
-                            "INSERT INTO rmail.imap_annotations
-                                (owner, mailbox, uidvalidity, uid, entry, viewer, value)
-                             SELECT $9, $5, $6, p.target, a.entry, a.viewer, a.value
-                             FROM rmail.imap_annotations a
-                             JOIN unnest($7::bigint[], $8::bigint[]) AS p(source, target)
-                               ON a.uid = p.source
-                             WHERE a.owner = $1 AND a.mailbox = $2 AND a.uidvalidity = $3
-                               AND (a.viewer = '' OR $4::text IS NULL OR a.viewer = $4)
-                             ON CONFLICT (owner, mailbox, uidvalidity, uid, entry, viewer)
-                             DO UPDATE SET value = EXCLUDED.value,
-                                changed = nextval('rmail.imap_annotation_change_seq')",
-                        )
-                        .bind(from.0)
-                        .bind(from.1)
-                        .bind(i64::from(from.2))
-                        .bind(viewer)
-                        .bind(to.1)
-                        .bind(i64::from(to.2))
-                        .bind(uids64(&sources))
-                        .bind(uids64(&targets))
-                        .bind(to.0)
-                        .execute(&*pool),
+                runtime.block_on(async {
+                    let mut tx = pool.begin().await.map_err(unavailable)?;
+                    sqlx::query(
+                        "SELECT pg_catalog.pg_advisory_xact_lock(1919770979, pg_catalog.hashtext($1))",
                     )
-                    .map(drop)
-                    .map_err(unavailable)
+                    .bind(to.0)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(unavailable)?;
+                    sqlx::query(
+                        "INSERT INTO rmail.imap_annotations
+                            (owner, mailbox, uidvalidity, uid, entry, viewer, value)
+                         SELECT $9, $5, $6, p.target, a.entry, a.viewer, a.value
+                         FROM rmail.imap_annotations a
+                         JOIN unnest($7::bigint[], $8::bigint[]) AS p(source, target)
+                           ON a.uid = p.source
+                         WHERE a.owner = $1 AND a.mailbox = $2 AND a.uidvalidity = $3
+                           AND (a.viewer = '' OR $4::text IS NULL OR a.viewer = $4)
+                         ON CONFLICT (owner, mailbox, uidvalidity, uid, entry, viewer)
+                         DO UPDATE SET value = EXCLUDED.value,
+                            changed = nextval('rmail.imap_annotation_change_seq')",
+                    )
+                    .bind(from.0)
+                    .bind(from.1)
+                    .bind(i64::from(from.2))
+                    .bind(viewer)
+                    .bind(to.1)
+                    .bind(i64::from(to.2))
+                    .bind(uids64(&sources))
+                    .bind(uids64(&targets))
+                    .bind(to.0)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(unavailable)?;
+                    let (count, size): (i64, i64) = sqlx::query_as(
+                        "SELECT count(*), coalesce(sum(octet_length(value)), 0)::bigint
+                         FROM rmail.imap_annotations WHERE owner = $1",
+                    )
+                    .bind(to.0)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(unavailable)?;
+                    if count > MAX_OWNER_VALUES as i64 || size > MAX_OWNER_BYTES as i64 {
+                        return Err(MailboxError::Limit);
+                    }
+                    tx.commit().await.map_err(unavailable)
+                })
             }
         }
     }
@@ -679,10 +716,7 @@ mod tests {
             store.set("o", "ann", "Work", 1, &[1], &[write("/c", true, Some("x"))]),
             Err(MailboxError::Limit)
         );
-        // Removing still works at the cap; another owner is not affected.
-        store
-            .set("o", "ann", "INBOX", 7, &[1], &[write("/e0", true, None)])
-            .unwrap();
+        // Another owner is not affected, and COPY into the full owner fails.
         store
             .set(
                 "p",
@@ -692,6 +726,14 @@ mod tests {
                 &[1],
                 &[write("/c", true, Some("x"))],
             )
+            .unwrap();
+        assert_eq!(
+            store.copy(Some("ann"), ("p", "INBOX", 7), ("o", "Work", 1), &[(1, 2)]),
+            Err(MailboxError::Limit)
+        );
+        // Removing still works at the cap.
+        store
+            .set("o", "ann", "INBOX", 7, &[1], &[write("/e0", true, None)])
             .unwrap();
     }
 

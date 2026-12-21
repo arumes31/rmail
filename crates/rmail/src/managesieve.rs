@@ -1548,6 +1548,7 @@ async fn handle_sieve_session(
     let mut sync = LibrarySync {
         library,
         loaded: false,
+        unreadable_state: false,
         synced: None,
         synced_state: crate::sieve_store::ManageSieveState::default(),
     };
@@ -1573,6 +1574,7 @@ async fn handle_sieve_session(
 struct LibrarySync {
     library: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
     loaded: bool,
+    unreadable_state: bool,
     synced: Option<Vec<u8>>,
     synced_state: crate::sieve_store::ManageSieveState,
 }
@@ -1587,10 +1589,14 @@ impl LibrarySync {
         };
         if !self.loaded {
             self.loaded = true;
-            let state = library.read_state(&identity).unwrap_or_else(|_| {
-                eprintln!("managesieve: stored scripts of a user are unreadable");
-                crate::sieve_store::ManageSieveState::default()
-            });
+            let state = match library.read_state(&identity) {
+                Ok(state) => state,
+                Err(_) => {
+                    eprintln!("managesieve: stored scripts of a user are unreadable");
+                    self.unreadable_state = true;
+                    crate::sieve_store::ManageSieveState::default()
+                }
+            };
             for (name, text) in &state.inactive {
                 session.seed_script(name, text.as_bytes());
             }
@@ -1619,7 +1625,7 @@ impl LibrarySync {
             }
         }
         let state = session_state(session);
-        if state != self.synced_state {
+        if state != self.synced_state && !self.unreadable_state {
             if library.write_state(&identity, &state).is_ok() {
                 self.synced_state = state;
             } else {
@@ -1754,6 +1760,7 @@ mod library_sync_tests {
         let sync = || LibrarySync {
             library: Some(library.clone()),
             loaded: false,
+            unreadable_state: false,
             synced: None,
             synced_state: crate::sieve_store::ManageSieveState::default(),
         };
