@@ -264,7 +264,8 @@ fn mailbox_verdict(
 async fn load(pool: &PgPool, owner: Option<&str>) -> Result<Vec<ListEntry>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT id, owner, kind, pattern FROM rmail.sender_lists \
-         WHERE $1::text IS NULL OR owner = $1 ORDER BY owner, kind, pattern LIMIT $2",
+         WHERE $1::text IS NULL OR owner = $1 \
+         ORDER BY (kind <> 'block'), owner, kind, pattern LIMIT $2",
     )
     .bind(owner)
     .bind(MAX_ENTRIES)

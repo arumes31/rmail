@@ -656,108 +656,20 @@ pub fn is_srs_address(address: &str) -> bool {
 }
 
 /// SHA-1 digest for SRS's HMAC-SHA1 compatibility requirement.
-///
-/// SHA-1 is not used here for collision resistance. This function exists so
-/// the SRS wire format and its HMAC can be reproduced and tested without an
-/// external dependency.
 pub fn sha1_digest(input: &[u8]) -> [u8; 20] {
-    const INITIAL: [u32; 5] = [
-        0x6745_2301,
-        0xefcd_ab89,
-        0x98ba_dcfe,
-        0x1032_5476,
-        0xc3d2_e1f0,
-    ];
-
-    let mut state = INITIAL;
-    let (blocks, remainder) = input.as_chunks::<64>();
-    for block in blocks {
-        sha1_compress(&mut state, block);
-    }
-
-    let mut tail = Vec::with_capacity(128);
-    tail.extend_from_slice(remainder);
-    tail.push(0x80);
-    while tail.len() % 64 != 56 {
-        tail.push(0);
-    }
-    tail.extend_from_slice(&(input.len() as u64).wrapping_mul(8).to_be_bytes());
-    let (tail_blocks, tail_remainder) = tail.as_chunks::<64>();
-    debug_assert!(tail_remainder.is_empty());
-    for block in tail_blocks {
-        sha1_compress(&mut state, block);
-    }
-
-    let mut digest = [0u8; 20];
-    for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        chunk.copy_from_slice(&word.to_be_bytes());
-    }
-    digest
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input);
+    let mut out = [0u8; 20];
+    out.copy_from_slice(digest.as_ref());
+    out
 }
 
 /// HMAC-SHA1 (RFC 2104) for the SRS hash.
 pub fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
-    let mut key_block = [0u8; 64];
-    if key.len() > key_block.len() {
-        let digest = sha1_digest(key);
-        key_block[..digest.len()].copy_from_slice(&digest);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut inner = Vec::with_capacity(key_block.len() + message.len());
-    inner.extend(key_block.iter().map(|byte| byte ^ 0x36));
-    inner.extend_from_slice(message);
-    let inner_digest = sha1_digest(&inner);
-
-    let mut outer = Vec::with_capacity(key_block.len() + inner_digest.len());
-    outer.extend(key_block.iter().map(|byte| byte ^ 0x5c));
-    outer.extend_from_slice(&inner_digest);
-    let digest = sha1_digest(&outer);
-
-    key_block.zeroize();
-    inner.zeroize();
-    outer.zeroize();
-    digest
-}
-
-fn sha1_compress(state: &mut [u32; 5], block: &[u8]) {
-    let mut words = [0u32; 80];
-    for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-        words[index] = u32::from_be_bytes(*chunk);
-    }
-    for index in 16..80 {
-        words[index] =
-            (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
-                .rotate_left(1);
-    }
-
-    let [mut a, mut b, mut c, mut d, mut e] = *state;
-    for (index, word) in words.iter().enumerate() {
-        let (function, constant) = match index {
-            0..=19 => ((b & c) | (!b & d), 0x5a82_7999),
-            20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
-            40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-            _ => (b ^ c ^ d, 0xca62_c1d6),
-        };
-        let temporary = a
-            .rotate_left(5)
-            .wrapping_add(function)
-            .wrapping_add(e)
-            .wrapping_add(constant)
-            .wrapping_add(*word);
-        e = d;
-        d = c;
-        c = b.rotate_left(30);
-        b = a;
-        a = temporary;
-    }
-
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+    let tag = ring::hmac::sign(&key, message);
+    let mut out = [0u8; 20];
+    out.copy_from_slice(tag.as_ref());
+    out
 }
 
 fn hash_token(secret: &[u8], parts: &[&str], hash_length: usize) -> String {

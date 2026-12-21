@@ -203,6 +203,7 @@ impl ClamAvClient {
                 Ok(stream) => stream,
                 Err(_) => return ScanResult::Unavailable(UnavailableReason::ConnectFailed),
             };
+        let _ = stream.set_nodelay(true);
         if stream.write_all(COMMAND).await.is_err() {
             return ScanResult::Unavailable(UnavailableReason::WriteFailed);
         }
@@ -522,9 +523,12 @@ fn parse_reply(reply: &[u8]) -> ScanResult {
 }
 
 fn valid_signature(signature: &str) -> bool {
-    !signature.is_empty()
-        && signature.len() <= MAX_SIGNATURE_BYTES
-        && signature.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    let bytes = signature.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_SIGNATURE_BYTES
+        && bytes[0] != b' '
+        && bytes[bytes.len() - 1] != b' '
+        && bytes.iter().all(|byte| (0x20..=0x7e).contains(byte))
 }
 
 fn valid_detail(detail: &str) -> bool {
@@ -693,6 +697,10 @@ mod tests {
         }
         assert_eq!(scans(&scanned), 4, "every attempt was scanned");
         assert!(client.cache.state.lock().unwrap().entries.is_empty());
+        assert!(valid_signature("Eicar-Test-Signature"));
+        assert!(valid_signature("Unofficial Phishing Sig"));
+        assert!(!valid_signature(" leading"));
+        assert!(!valid_signature("trailing "));
     }
 
     #[tokio::test]
@@ -748,5 +756,9 @@ mod tests {
         client.scan_message_at(&mail, later + 1).await;
         assert_eq!(scans(&scanned), 4);
         assert!(client.cache.state.lock().unwrap().entries.is_empty());
+        assert!(valid_signature("Eicar-Test-Signature"));
+        assert!(valid_signature("Unofficial Phishing Sig"));
+        assert!(!valid_signature(" leading"));
+        assert!(!valid_signature("trailing "));
     }
 }

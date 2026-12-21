@@ -1057,6 +1057,7 @@ async fn serve() -> Result<(), String> {
                         sender_lists: sender_lists.clone(),
                         sieve: sieve_library.clone(),
                         security: security.clone(),
+                        dnsbl: dnsbl.clone(),
                     }),
                     dnsbl,
                 }),
@@ -1914,6 +1915,7 @@ struct ComponentReloads {
     sender_lists: std::sync::Arc<rmail::sender_lists::SenderLists>,
     sieve: Option<std::sync::Arc<rmail::sieve_store::SieveLibrary>>,
     security: std::sync::Arc<rmail::admin_security::SecurityState>,
+    dnsbl: Option<std::sync::Arc<rmail::dnsbl_monitor::DnsblMonitor>>,
 }
 
 /// rmail-internal components an admin can reload. The DNS resolver and the
@@ -1939,6 +1941,9 @@ fn component_reloads(parts: ComponentReloads) -> Vec<rmail::admin_ops::Reload> {
                 parts.mail_rules.invalidate();
                 parts.sender_lists.invalidate();
                 parts.security.reload().await?;
+                if let Some(dnsbl) = &parts.dnsbl {
+                    dnsbl.load_settings().await;
+                }
                 Ok("Settings reloaded from the database.".to_owned())
             })
         }),

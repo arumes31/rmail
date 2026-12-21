@@ -136,7 +136,7 @@ pub fn tiers_for(
     for recipient in recipients {
         let domain = recipient
             .rsplit_once('@')
-            .map(|(_, d)| d.trim_end_matches('>').to_ascii_lowercase())
+            .map(|(_, d)| d.trim_end_matches(['>', '.']).to_ascii_lowercase())
             .unwrap_or_default();
         let tiers = overrides.get(&domain).copied().unwrap_or(base);
         result = Some(result.map_or(tiers, |r| strictest(r, tiers)));
@@ -407,5 +407,19 @@ mod tests {
             !is_junk(b"Subject: s\r\n\r\nX-Rmail-Spam: junk\r\n"),
             "body lines are not headers"
         );
+    }
+
+    #[test]
+    fn tiers_for_strips_trailing_dot_and_angle_bracket() {
+        let base = SpamThresholds::default();
+        let strict = SpamThresholds {
+            tag_score: 2.0,
+            junk_score: 3.0,
+            quarantine_score: None,
+            reject_score: 9.0,
+        };
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert("example.test".to_owned(), strict);
+        assert_eq!(tiers_for(base, &overrides, &["<a@example.test.>"]), strict);
     }
 }

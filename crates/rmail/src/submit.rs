@@ -255,7 +255,7 @@ fn notice_targets(
 /// the send connector for their domain, or `direct` for normal MX delivery.
 fn relay_groups(
     recipients: &[String],
-    is_local: impl Fn(&str) -> bool,
+    mut is_local: impl FnMut(&str) -> bool,
     route: impl Fn(&str) -> Option<String>,
 ) -> Vec<(String, usize)> {
     let mut groups = std::collections::BTreeMap::<String, usize>::new();
@@ -344,6 +344,12 @@ impl SubmitServices {
     ) -> Result<SubmitSink, Failure> {
         if let Some(failure) = size_failure(recipients.len(), message_bytes) {
             return Err(failure);
+        }
+        if !recipients
+            .iter()
+            .all(|r| crate::queue_spool::valid_recipient(r))
+        {
+            return Err(Failure::new(553, "5.1.3", "Bad recipient address syntax"));
         }
         let mut sink = SubmitSink {
             services: self.clone(),
@@ -587,13 +593,17 @@ impl SubmitSink {
         recipients: &[String],
     ) -> Vec<(crate::submission_relay_limits::RelayIdentifier, usize)> {
         let routes = self.services.routes.as_ref();
+        let mut local_cache = std::collections::HashMap::<String, bool>::new();
         relay_groups(
             recipients,
             |domain| {
-                self.services
-                    .directory
-                    .is_local_domain(domain)
-                    .unwrap_or(false)
+                let key = domain.to_ascii_lowercase();
+                *local_cache.entry(key).or_insert_with(|| {
+                    self.services
+                        .directory
+                        .is_local_domain(domain)
+                        .unwrap_or(false)
+                })
             },
             |domain| {
                 routes?
@@ -837,7 +847,10 @@ impl RecipientSink for SubmitSink {
         {
             Ok(Some(grant)) => grant,
             // Size or cost limits: no password verdict, not counted as spraying.
-            Err(SmtpAuthError::LimitExceeded) => return AuthResult::Rejected,
+            Err(SmtpAuthError::LimitExceeded) => {
+                release();
+                return AuthResult::Rejected;
+            }
             Ok(None) | Err(SmtpAuthError::InvalidInput | SmtpAuthError::UnsupportedCredential) => {
                 throttle.fail_login(&keys);
                 return AuthResult::Rejected;
@@ -847,8 +860,13 @@ impl RecipientSink for SubmitSink {
                 return AuthResult::Unavailable;
             }
         };
-        throttle.succeed_login(&keys);
-        self.bind(Arc::new(grant))
+        let bound = self.bind(Arc::new(grant));
+        match bound {
+            AuthResult::Accepted => throttle.succeed_login(&keys),
+            AuthResult::Unavailable => release(),
+            AuthResult::Rejected => {}
+        }
+        bound
     }
 
     fn check_mail(&mut self, sender: Option<&str>) -> Option<Failure> {
@@ -1093,11 +1111,14 @@ impl SubmitSink {
             _ => None,
         };
         let message = signed.as_deref().unwrap_or(message);
+        if targets.is_empty() {
+            return DeliveryResult::Delivered;
+        }
         // The final limit check and the charge bracket the publish under one
         // lock, so parallel sessions cannot overrun a day limit together.
         let published = reserve_and_publish(
             &LIMIT_LOCK,
-            || self.limit_failure(recipients),
+            || self.limit_failure(&targets),
             || {
                 match self.send_at {
                     Some(at) => self.services.queue.publish_scheduled(
@@ -1114,7 +1135,7 @@ impl SubmitSink {
                 }
                 .map_err(|_| Failure::temporary("4.3.0", "Queue unavailable"))
             },
-            || self.charge(recipients),
+            || self.charge(&targets),
         );
         if let Err(failure) = published {
             return DeliveryResult::Failed(failure);

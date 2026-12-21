@@ -87,8 +87,10 @@ fn for_each_host(text: &str, mut visit: impl FnMut(&str) -> bool) -> bool {
             let rest = &after[slashes..];
             let mut length = rest
                 .find(|c: char| {
-                    matches!(c, '/' | '\\' | '?' | '#' | '"' | '\'' | '<' | '>' | ')')
-                        || c.is_whitespace()
+                    matches!(
+                        c,
+                        '/' | '\\' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | ',' | ';'
+                    ) || c.is_whitespace()
                 })
                 .unwrap_or(rest.len())
                 .min(MAX_AUTHORITY);

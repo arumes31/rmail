@@ -950,11 +950,11 @@ impl SrsRewriter {
         if secrets.is_empty() {
             return Ok(None);
         }
-        // New addresses carry 8 hash characters (48 bits). Reverse accepts
-        // `SRS_HASH_MIN` (4 by default, what older releases signed with):
-        // raise it to 8 once no address older than the 21-day window is left.
+        // New addresses carry 8 hash characters (48 bits). Reverse requires
+        // 8 by default; operators upgrading from 4-char addresses may set
+        // `SRS_HASH_MIN=4` until the 21-day window has passed.
         let hash_min = match lookup("SRS_HASH_MIN").filter(|v| !v.trim().is_empty()) {
-            None => crate::srs::MIN_HASH_LENGTH,
+            None => SRS_HASH_LENGTH,
             Some(value) => value
                 .trim()
                 .parse()
@@ -1545,6 +1545,8 @@ impl RecipientSink for MxSink {
 
     fn set_client(&mut self, peer: Option<std::net::IpAddr>, helo: &str) {
         self.client = (peer, helo.to_owned());
+        self.checked = None;
+        self.client_hostname = None;
     }
 
     fn check_mail(&mut self, sender: Option<&str>) -> Option<Failure> {
@@ -2021,10 +2023,11 @@ async fn scan_retry_one(
     merge_classifier(&mut verdict, outcome);
     match (verdict.quarantine, quarantine) {
         (true, Some(store)) => {
+            let clean_payload = payload.strip_prefix(junk.as_bytes()).unwrap_or(&payload);
             let message = [
                 crate::quarantine_store::SPAM_HOLD.as_bytes(),
                 verdict.headers.as_bytes(),
-                &payload,
+                clean_payload,
             ]
             .concat();
             store.hold(sender.as_deref(), &recipients, &message)?;
@@ -2866,12 +2869,16 @@ mod tests {
             srs.reverse(&signed),
             Some(Ok("x@sender.example".to_owned()))
         );
-        // Addresses an older release signed with 4 characters verify until
-        // the operator raises the minimum.
+        // 4-char addresses from older releases are refused by default until
+        // the operator explicitly sets SRS_HASH_MIN=4.
         let old = SrsRewriter::new(crate::srs::Srs::new(secret).unwrap(), "mx.test")
             .forward("x@sender.example")
             .unwrap();
-        assert!(matches!(srs.reverse(&old), Some(Ok(_))));
+        assert_eq!(srs.reverse(&old), Some(Err(())));
+        let legacy = SrsRewriter::from_lookup(env(Some("4")), "mx.test")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(legacy.reverse(&old), Some(Ok(_))));
         let strict = SrsRewriter::from_lookup(env(Some("8")), "mx.test")
             .unwrap()
             .unwrap();

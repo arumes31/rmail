@@ -555,10 +555,18 @@ impl UdpTcpResolver {
                 }
                 let response_id = u16::from_be_bytes([buffer[0], buffer[1]]);
                 // The question section cannot be compressed, so a complete
-                // echo is the query's own bytes (case-insensitively).
-                let other_question = length >= request.len()
-                    && !buffer[DNS_HEADER_LEN..request.len()]
-                        .eq_ignore_ascii_case(&request[DNS_HEADER_LEN..]);
+                // echo is the query's own bytes (case-insensitively). Drop
+                // short stray packets unless it is a header-only error reply.
+                let qdcount = if length >= 6 {
+                    u16::from_be_bytes([buffer[4], buffer[5]])
+                } else {
+                    0
+                };
+                let other_question = length < DNS_HEADER_LEN
+                    || (qdcount > 0
+                        && (length < request.len()
+                            || !buffer[DNS_HEADER_LEN..request.len()]
+                                .eq_ignore_ascii_case(&request[DNS_HEADER_LEN..])));
                 if response_id != request_id || other_question {
                     // A late, stray or spoofed datagram; keep waiting for the
                     // exchange deadline instead of treating it as an answer.
