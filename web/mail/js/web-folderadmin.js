@@ -238,7 +238,7 @@ function jumpToDate() {
   const field = node("input", "mt-input");
   field.type = "date";
   dialog(t("Jump to date"), field, t("Go"), async (value) => {
-    const end = new Date(`${value}T23:59:59`).getTime();
+    const end = new Date(`${value}T23:59:59.999`).getTime();
     if (Number.isNaN(end) || state.jumping) return false; // a second Go while pages load
     const folder = state.folder;
     // Arrival time, the list's order; the sender's Date header only when that does not parse.

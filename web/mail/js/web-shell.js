@@ -120,24 +120,29 @@ export function noteTaskReminders(tasks) {
 
 async function checkReminders() {
   if (!state.token) {
-    // Signed out: the next session loads its own events.
+    // Signed out: the next session loads its own events and tasks.
     reminders = [];
+    taskReminders = [];
+    reminded.clear();
     remindersLoaded = 0;
     return;
   }
   if (Date.now() - remindersLoaded > 15 * 60000) {
-    remindersLoaded = Date.now();
+    let loadedAny = false;
     const day = (offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
     try {
       noteReminders((await api(`/calendar/events?from=${day(-1)}&to=${day(29)}`)).events);
+      loadedAny = true;
     } catch (_) {
       // Next check tries again.
     }
     try {
       noteTaskReminders((await api("/tasks")).tasks || []);
+      loadedAny = true;
     } catch (_) {
       // Next check tries again.
     }
+    if (loadedAny) remindersLoaded = Date.now();
   }
   const now = Date.now();
   for (const event of reminders) {

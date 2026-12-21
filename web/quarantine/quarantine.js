@@ -82,12 +82,17 @@
         button.className = "mt-btn";
         button.textContent = label;
         button.addEventListener("click", async () => {
+          if (method === "DELETE" && !window.confirm("Delete this held message permanently?")) return;
+          const rowButtons = [...actions.querySelectorAll("button")];
+          rowButtons.forEach((b) => { b.disabled = true; });
           try {
             await api(path, method);
             toast(done);
             await load();
           } catch (error) {
             toast(error.message, "error");
+          } finally {
+            rowButtons.forEach((b) => { b.disabled = false; });
           }
         });
         actions.appendChild(button);

@@ -1099,7 +1099,7 @@ body.adm {
 .quarantine-table th,
 .quarantine-table td {
   padding: 8px;
-  border-bottom: 1px solid var(--mt-border, var(--mt-border));
+  border-bottom: 1px solid var(--mt-border);
   text-align: left;
 }
 
@@ -1225,7 +1225,7 @@ body.adm {
   white-space: pre-wrap;
   word-break: break-all;
   background: var(--mt-surface-alt, var(--mt-bg));
-  border: 1px solid var(--mt-border, var(--mt-border));
+  border: 1px solid var(--mt-border);
 }
 
 /* Bulk action results (mailboxes page). */

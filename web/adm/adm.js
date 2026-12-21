@@ -117,6 +117,33 @@
     return data;
   }
 
+  async function apiRaw(path, method, body, contentType, retried = false) {
+    const headers = { Accept: "application/json", "Content-Type": contentType };
+    if (session.token) headers.Authorization = `Bearer ${session.token}`;
+    let response;
+    try {
+      response = await fetch(API + path, {
+        method,
+        headers,
+        body,
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+    } catch {
+      throw new ApiError(0, "The server could not be reached.", false);
+    }
+    const data = await response.json().catch(() => null);
+    if (response.status === 403 && data && data.error === "reauth_required" && !retried) {
+      if (await reauthDialog()) return apiRaw(path, method, body, contentType, true);
+      throw new ApiError(403, t("Not done: confirming with your password was cancelled."), false);
+    }
+    if (!response.ok) {
+      const message = data && typeof data.error === "string" ? data.error : `HTTP ${response.status}`;
+      throw new ApiError(response.status, message, response.status === 404 && !(data && data.error));
+    }
+    return data;
+  }
+
   // Step-up: resolves true once password (and code) are accepted, false on cancel.
   function reauthDialog() {
     return new Promise((resolve) => {
@@ -1382,8 +1409,11 @@
     }));
     const picked = new Set();
     const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
-    // Checked rows, or else the open one.
-    const targets = () => (picked.size ? [...picked] : selected() ? [selected().id] : []);
+    // Checked visible rows, or else the open one.
+    const targets = () => {
+      const visible = rows.filter(matchesSearch).filter((row) => picked.has(row.id)).map((row) => row.id);
+      return visible.length ? visible : selected() ? [selected().id] : [];
+    };
     const act = (action, title, message, label, danger) => () => {
       const ids = targets();
       if (!ids.length) return toast("Select a message first.", "warning");
@@ -1569,6 +1599,9 @@
           event.dataTransfer.setData("text/plain", String(index));
         });
         item.addEventListener("dragover", (event) => event.preventDefault());
+        item.addEventListener("dragend", () => {
+          dragged = null;
+        });
         item.addEventListener("drop", (event) => {
           event.preventDefault();
           if (dragged !== null) move(dragged, index);
@@ -2067,14 +2100,9 @@
         }
         const actions = node("div", "adm-form__actions");
         actions.appendChild(
-          button(row.key.pending ? "Copy pending record value" : "Copy record value", "mt-btn", async () => {
-            try {
-              await navigator.clipboard.writeText((row.key.pending || row.key).dns_value);
-              toast("Record value copied.");
-            } catch {
-              toast("Copy failed; select the value manually.", "warning");
-            }
-          })
+          button(row.key.pending ? "Copy pending record value" : "Copy record value", "mt-btn", () =>
+            copyValue((row.key.pending || row.key).dns_value)
+          )
         );
         pane.appendChild(actions);
       }
@@ -2101,18 +2129,13 @@
         }
       });
     };
-    main.appendChild(
-      toolbar(
-        [
-          { label: "Refresh", icon: "Refresh", run: render },
-          { label: "New", icon: "Add", run: () => domainDialog() },
-          { label: "Edit", icon: "Edit", run: () => (selected() ? domainDialog(selected()) : toast("Select a domain first.", "warning")) },
-          { label: "Remove", icon: "Delete", run: remove },
-        ],
-        true,
-        () => view.update()
-      )
-    );
+    const domainActions = [
+      { label: "Refresh", icon: "Refresh", run: render },
+      ...(!domainSession() ? [{ label: "New", icon: "Add", run: () => domainDialog() }] : []),
+      { label: "Edit", icon: "Edit", run: () => (selected() ? domainDialog(selected()) : toast("Select a domain first.", "warning")) },
+      ...(!domainSession() ? [{ label: "Remove", icon: "Delete", run: remove }] : []),
+    ];
+    main.appendChild(toolbar(domainActions, true, () => view.update()));
     const view = listView(
       [
         { key: "name", label: "Domain", width: "36%" },
@@ -2153,6 +2176,7 @@
     view.update();
     const worker = async () => {
       for (let row = queue.shift(); row; row = queue.shift()) {
+        if (!view.element.isConnected) return;
         try {
           const result = await api(`/dns-health?domain=${encodeURIComponent(row.name)}`);
           row.health = result.score ? `${result.score.grade} (${result.score.points})` : "-";
@@ -2160,6 +2184,7 @@
         } catch {
           row.health = "-";
         }
+        if (!view.element.isConnected) return;
         view.update();
         if (String(state.selectedId) === String(row.id)) view.showDetail();
       }
@@ -2183,7 +2208,9 @@
           return false;
         }
         try {
-          await api("/domains", "POST", { name: name.value.trim(), disabled: disabled.checked });
+          if (!(row && domainSession())) {
+            await api("/domains", "POST", { name: name.value.trim(), disabled: disabled.checked });
+          }
           const previous = row ? row.domain.catch_all || "" : "";
           if (catchAll.value.trim() !== previous) {
             await api(`/domains/${encodeURIComponent(name.value.trim().toLowerCase())}`, "PUT", { catch_all: catchAll.value.trim() });
@@ -2410,16 +2437,16 @@
       name: box.name || box.address.split("@")[0],
       address: box.address,
       type: t(box.resource ? box.resource : box.redirect_only ? "forward only" : box.redirect_to ? "mailbox + forward" : "mailbox"),
-      quota: quotaPercent(usage.get(box.address)),
+      quota: quotaPercent(usage.get(String(box.address).toLowerCase())),
       activity: lastActivity(box),
       state: box.disabled ? "disabled" : box.expired ? "expired" : "active",
       box,
     }));
     const checked = new Set();
     const selected = () => rows.find((row) => String(row.id) === String(state.selectedId));
-    // Bulk actions use the checked rows, else the selected one.
+    // Bulk actions use only currently visible checked rows, else the selected one.
     const targets = () => {
-      const list = rows.filter((row) => checked.has(row.id));
+      const list = rows.filter(matchesSearch).filter((row) => checked.has(row.id));
       if (list.length) return list;
       return selected() ? [selected()] : [];
     };
@@ -2543,8 +2570,12 @@
           { label: "Add to group", icon: "Group", run: need(addToGroup) },
           { label: "Delete", icon: "Delete", run: need(remove) },
           { label: "Sign out everywhere", icon: "SignOut", run: () => (selected() ? signOutEverywhere(selected().address) : toast("Select a mailbox first.", "warning")) },
-          { label: "Empty", icon: "Archive", run: empty },
-          { label: "Import CSV", icon: "Upload", run: importDialog },
+          ...(!domainSession()
+            ? [
+                { label: "Empty", icon: "Archive", run: empty },
+                { label: "Import CSV", icon: "Upload", run: importDialog },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -2993,8 +3024,8 @@
           ["Why", row.why || "-"],
           ["Details", row.event.detail || "-"],
         ]);
-        // Refusals before DATA have no Message-ID: the row is all there is.
-        if (row.event.message_id) traceTimeline(pane, row.event.message_id);
+        // Refusals before DATA have no Message-ID; domain admins cannot read timelines.
+        if (row.event.message_id && !domainSession()) traceTimeline(pane, row.event.message_id);
       }
     );
     main.appendChild(view.element);
@@ -4509,13 +4540,7 @@
       confirmLabel: "Import",
       onConfirm: async () => {
         try {
-          const response = await fetch(`${API}/mailboxes/import`, {
-            method: "POST",
-            headers: { Authorization: `Bearer ${session.token}`, "Content-Type": "text/csv" },
-            body: text.value,
-          });
-          if (!response.ok) throw new Error(`Import failed (${response.status})`);
-          const data = await response.json();
+          const data = await apiRaw("/mailboxes/import", "POST", text.value, "text/csv");
           const failed = data.results.filter((r) => !r.ok);
           toast(`${data.results.length - failed.length} imported, ${failed.length} failed.`, failed.length ? "warning" : undefined);
           if (failed.length) {
@@ -4874,18 +4899,31 @@
       try {
         let body = chosen;
         if (/\.gz$/i.test(chosen.name)) {
-          body = await new Response(chosen.stream().pipeThrough(new DecompressionStream("gzip"))).blob();
+          if (typeof DecompressionStream !== "function") {
+            toast("This browser cannot unpack .gz reports; upload the .xml file instead.", "warning");
+            return;
+          }
+          const MAX_DMARC_BYTES = 16 * 1024 * 1024;
+          const reader = chosen.stream().pipeThrough(new DecompressionStream("gzip")).getReader();
+          const chunks = [];
+          let total = 0;
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > MAX_DMARC_BYTES) {
+              await reader.cancel();
+              toast("Decompressed DMARC report exceeds 16 MB.", "warning");
+              return;
+            }
+            chunks.push(value);
+          }
+          body = new Blob(chunks, { type: "application/xml" });
         } else if (/\.zip$/i.test(chosen.name)) {
           toast("Unpack .zip reports first; .xml and .gz open directly.", "warning");
           return;
         }
-        const response = await fetch(`${API}/dmarc/report`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${session.token}`, "Content-Type": "application/xml" },
-          body,
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new ApiError(response.status, data.error || `HTTP ${response.status}`, false);
+        const data = await apiRaw("/dmarc/report", "POST", body, "application/xml");
         host.textContent = "";
         const day = (secs) => new Date(secs * 1000).toISOString().slice(0, 10);
         const head = section("report");
@@ -5773,6 +5811,7 @@
             await api("/tls", "POST", body);
             key.value = "";
             toast("Certificate replaced.");
+            render();
             return true;
           } catch (error) {
             handleError(error);
@@ -5992,8 +6031,12 @@
     foot.appendChild(button("Cancel", "mt-btn", closeDialog));
     const confirm = button(confirmLabel || "OK", `mt-btn ${danger ? "mt-btn--danger" : "mt-btn--primary"}`, async () => {
       confirm.disabled = true;
-      const result = await onConfirm?.();
-      confirm.disabled = false;
+      let result;
+      try {
+        result = await onConfirm?.();
+      } finally {
+        confirm.disabled = false;
+      }
       if (result === false) return;
       closeDialog();
     });
@@ -6385,6 +6428,7 @@
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
         document.getElementById("adm-flyout")?.remove();
+        for (const hook of dialogCloseHooks.splice(0)) hook();
         el("adm-dialog-host").textContent = "";
       }
       const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(event.target?.tagName);
