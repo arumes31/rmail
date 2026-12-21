@@ -125,10 +125,16 @@ impl MigrationState {
     ) -> std::io::Result<Arc<Self>> {
         std::fs::create_dir_all(&dir)?;
         let file = dir.join("jobs.json");
-        let mut jobs: Vec<Job> = std::fs::read(&file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let mut jobs: Vec<Job> = match std::fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "migration jobs.json is corrupt",
+                )
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
         for job in &mut jobs {
             if job.state == "running" {
                 job.state = if job.password.is_some() {
@@ -164,11 +170,7 @@ impl MigrationState {
         else {
             return;
         };
-        let temp = self.file.with_extension("tmp");
-        if write_private(&temp, &bytes)
-            .and_then(|()| std::fs::rename(&temp, &self.file))
-            .is_err()
-        {
+        if crate::util::write_atomic(&self.file, &bytes, 0o600).is_err() {
             eprintln!("migration: cannot save {}", self.file.display());
         }
     }
@@ -252,24 +254,6 @@ impl MigrationState {
             }
         }
     }
-}
-
-#[cfg(unix)]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)
 }
 
 // ---- remote IMAP client ----------------------------------------------------
@@ -418,50 +402,7 @@ fn quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Addresses a migration may not reach unless private targets are allowed:
-/// loopback, RFC 1918, link-local, CGNAT, ULA, unspecified, multicast,
-/// broadcast, `0.0.0.0/8`, benchmarking `198.18.0.0/15` and reserved
-/// `240.0.0.0/4`. IPv6 forms that carry an IPv4 address (mapped, compatible,
-/// NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) are judged by that address; the
-/// local-use NAT64 prefix `64:ff9b:1::/48` is refused whole (where its IPv4
-/// sits depends on the operator's prefix length, RFC 6052).
-fn forbidden_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::{IpAddr, Ipv4Addr};
-    let v4 = |v4: Ipv4Addr| {
-        let [a, b, ..] = v4.octets();
-        v4.is_loopback()
-            || v4.is_private()
-            || v4.is_link_local()
-            || v4.is_unspecified()
-            || v4.is_multicast()
-            || a == 0
-            || a >= 240 // reserved, broadcast included
-            || (a == 100 && (b & 0xc0) == 64)
-            || (a == 198 && (b & 0xfe) == 18)
-    };
-    match ip {
-        IpAddr::V4(ip) => v4(ip),
-        IpAddr::V6(ip) => {
-            let s = ip.segments();
-            let embedded =
-                |high: u16, low: u16| v4(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)));
-            if ip.is_loopback() || ip.is_unspecified() {
-                true
-            } else if let Some(mapped) = ip.to_ipv4() {
-                // `::ffff:a.b.c.d` and the deprecated `::a.b.c.d`.
-                v4(mapped)
-            } else if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                embedded(s[6], s[7])
-            } else if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1 {
-                true
-            } else if s[0] == 0x2002 {
-                embedded(s[1], s[2])
-            } else {
-                ip.is_multicast() || ip.is_unique_local() || ip.is_unicast_link_local()
-            }
-        }
-    }
-}
+use crate::util::forbidden_ip;
 
 /// Resolve once and keep only permitted addresses; the caller connects to
 /// these exact addresses, so a second lookup cannot swap in another target.
@@ -743,6 +684,9 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
             Some((v, last)) if *v == validity => *last,
             _ => 0,
         };
+        if last == u32::MAX {
+            return Ok(());
+        }
         let mut uids: Vec<u32> = client
             .command(&format!("UID SEARCH UID {}:*", last + 1))
             .await?

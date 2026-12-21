@@ -309,6 +309,7 @@
     "End session": "Sitzung beenden",
     "admin {name}": "Admin {name}",
     "About: Rmail {version}": "Über: Rmail {version}",
+    "Request failed": "Anfrage fehlgeschlagen",
     "Request failed ({status})": "Anfrage fehlgeschlagen ({status})",
     "Mail · Calendar · Contacts": "E-Mail · Kalender · Kontakte",
     "Hello again": "Willkommen zurück",

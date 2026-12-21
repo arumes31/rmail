@@ -585,13 +585,6 @@ impl QueueSpool {
                 listing.skipped = listing.skipped.saturating_add(1);
                 continue;
             }
-            if metadata.len() > MAX_JOB_BYTES as u64 {
-                return Err(QueueError::TooLarge);
-            }
-            if listing.jobs.len() >= max_jobs {
-                listing.truncated = true;
-                break;
-            }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 listing.skipped = listing.skipped.saturating_add(1);
                 continue;
@@ -600,6 +593,13 @@ impl QueueSpool {
                 listing.skipped = listing.skipped.saturating_add(1);
                 continue;
             };
+            if listing.jobs.len() >= max_jobs {
+                listing.truncated = true;
+                break;
+            }
+            if metadata.len() > MAX_JOB_BYTES as u64 {
+                return Err(QueueError::TooLarge);
+            }
             // A damaged file is skipped, not fatal: it must not stall the
             // whole queue or quarantine; `load` still reports it as Corrupt.
             let job = match read_head(&path).map(|head| parse_with(&head, false)) {

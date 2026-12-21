@@ -51,6 +51,8 @@ use crate::user_quarantine::UserQuarantineState;
 pub const TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 /// Unused links kept at once; more are refused until some expire.
 const MAX_PENDING: usize = 1024;
+/// Unused links one mailbox may keep open at once.
+const MAX_PENDING_PER_OWNER: usize = 16;
 const MAX_NAME_CHARS: usize = 200;
 
 #[derive(Default, Deserialize)]
@@ -77,6 +79,7 @@ impl SetupRequest {
 }
 
 struct Pending {
+    owner: String,
     sealed: Vec<u8>,
     expires: Instant,
 }
@@ -191,17 +194,29 @@ impl DeviceSetup {
             .ok_or_else(|| reply(StatusCode::SERVICE_UNAVAILABLE, "no randomness"))?;
         let unavailable = || reply(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
         let sealed = seal(&token, &profile).ok_or_else(unavailable)?;
+        let owner = address.to_ascii_lowercase();
         let stored = match &self.pool {
-            Some(pool) => store_link(pool, &token, &sealed)
+            Some(pool) => store_link(pool, &token, &owner, &sealed)
                 .await
                 .map_err(|_| unavailable())?,
             None => {
                 let mut pending = self.pending.lock().map_err(|_| unavailable())?;
                 pending.retain(|_, entry| entry.expires > now);
-                let room = pending.len() < MAX_PENDING;
+                let own = pending
+                    .values()
+                    .filter(|entry| entry.owner == owner)
+                    .count();
+                let room = pending.len() < MAX_PENDING && own < MAX_PENDING_PER_OWNER;
                 if room {
                     let expires = now + TOKEN_TTL;
-                    pending.insert(token_key(&token), Pending { sealed, expires });
+                    pending.insert(
+                        token_key(&token),
+                        Pending {
+                            owner,
+                            sealed,
+                            expires,
+                        },
+                    );
                 }
                 room
             }
@@ -545,19 +560,24 @@ fn stable_uuid(seed: &str) -> String {
 pub async fn store_link(
     pool: &sqlx::PgPool,
     token: &str,
+    owner: &str,
     sealed: &[u8],
 ) -> Result<bool, sqlx::Error> {
     sqlx::query(
         "WITH gone AS (DELETE FROM rmail.device_setup_links WHERE expires_at <= clock_timestamp())
-         INSERT INTO rmail.device_setup_links(token_hash, sealed, expires_at)
-         SELECT $1, $2, clock_timestamp() + make_interval(secs => $3)
+         INSERT INTO rmail.device_setup_links(token_hash, owner, sealed, expires_at)
+         SELECT $1, $2, $3, clock_timestamp() + make_interval(secs => $4)
          WHERE (SELECT count(*) FROM rmail.device_setup_links
-                WHERE expires_at > clock_timestamp()) < $4",
+                WHERE expires_at > clock_timestamp()) < $5
+           AND (SELECT count(*) FROM rmail.device_setup_links
+                WHERE owner = $2 AND expires_at > clock_timestamp()) < $6",
     )
     .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(owner.to_ascii_lowercase())
     .bind(sealed)
     .bind(TOKEN_TTL.as_secs() as f64)
     .bind(MAX_PENDING as i64)
+    .bind(MAX_PENDING_PER_OWNER as i64)
     .execute(pool)
     .await
     .map(|done| done.rows_affected() == 1)
@@ -1076,6 +1096,32 @@ mod tests {
         assert_eq!(
             open(&token, sealed).as_deref(),
             Some("<plist>secret</plist>")
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_links_are_capped_per_owner() {
+        let setup = DeviceSetup::new(settings(), "https://mail.example.test");
+        let now = Instant::now();
+        for _ in 0..MAX_PENDING_PER_OWNER {
+            assert!(
+                setup
+                    .create_at("alice@example.test", None, false, None, now)
+                    .await
+                    .is_ok()
+            );
+        }
+        assert!(
+            setup
+                .create_at("Alice@Example.test", None, false, None, now)
+                .await
+                .is_err()
+        );
+        assert!(
+            setup
+                .create_at("bob@example.test", None, false, None, now)
+                .await
+                .is_ok()
         );
     }
 }

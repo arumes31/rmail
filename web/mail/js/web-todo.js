@@ -193,14 +193,28 @@ async function tdToggle(t) {
     const due = tdNextDue(t.due, t.repeat);
     const reminder = t.reminder ? tdRemAt(due, tdRemHm(t)) : "";
     try {
-      const created = await api("/tasks", {
-        method: "POST",
-        body: { summary: t.summary, notes: t.notes, due, list: t.list, important: t.important, steps: t.steps.map((s) => ({ text: s.text, done: false })), reminder, repeat: t.repeat, order: t.order ?? undefined },
+      await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: true, repeat: "none" } });
+      let created;
+      try {
+        created = await api("/tasks", {
+          method: "POST",
+          body: { summary: t.summary, notes: t.notes, due, list: t.list, important: t.important, steps: t.steps.map((s) => ({ text: s.text, done: false })), reminder, repeat: t.repeat, order: t.order ?? undefined },
+        });
+      } catch (error) {
+        await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: false, repeat: t.repeat } }).catch(() => {});
+        throw error;
+      }
+      t.completed = true;
+      t.repeat = "none";
+      tdToast(i18n.t("Completed. Next one planned for {date}.", { date: tdDueText(due) }), async () => {
+        try {
+          await api(`/tasks/${encodeURIComponent(created.uid)}`, { method: "DELETE" });
+          await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: false, repeat: t.repeat } });
+        } catch (error) {
+          toast(error.message, "error");
+        }
       });
-      await tdChange(t, { completed: true, repeat: "none" }, i18n.t("Completed. Next one planned for {date}.", { date: tdDueText(due) }), async () => {
-        await api(`/tasks/${encodeURIComponent(created.uid)}`, { method: "DELETE" });
-        await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: false, repeat: t.repeat } });
-      });
+      tdReload();
     } catch (error) {
       toast(error.message, "error");
     }
@@ -506,7 +520,13 @@ function tdEditList(list) {
   const close = () => backdrop.remove();
   const remove = tdButton(i18n.t("Delete list"), "mt-btn", async () => {
     if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = count ? i18n.t("Delete the list and {count} tasks?", { count }) : i18n.t("Delete this list?"); remove.classList.add("mt-btn--danger"); return; }
-    await Promise.all(tdState.tasks.filter((t) => t.list === list).map((t) => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "DELETE" }).catch((error) => toast(error.message, "error"))));
+    const results = await Promise.allSettled(tdState.tasks.filter((t) => t.list === list).map((t) => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "DELETE" })));
+    const failed = results.filter((r) => r.status === "rejected");
+    if (failed.length) {
+      toast(failed[0].reason?.message || i18n.t("Request failed"), "error");
+      tdReload();
+      return;
+    }
     userSetting("rmail.todo.lists", JSON.stringify(tdExtraLists().filter((l) => l !== list)));
     tdState.list = "tasks";
     close();
@@ -516,7 +536,13 @@ function tdEditList(list) {
   const save = tdButton(i18n.t("Save"), "mt-btn mt-btn--primary", async () => {
     const name = field.value.trim().replace(/,/g, " ");
     if (!name || name === list) return close();
-    await Promise.all(tdState.tasks.filter((t) => t.list === list).map((t) => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { list: name } }).catch((error) => toast(error.message, "error"))));
+    const results = await Promise.allSettled(tdState.tasks.filter((t) => t.list === list).map((t) => api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { list: name } })));
+    const failed = results.filter((r) => r.status === "rejected");
+    if (failed.length) {
+      toast(failed[0].reason?.message || i18n.t("Request failed"), "error");
+      tdReload();
+      return;
+    }
     userSetting("rmail.todo.lists", JSON.stringify([...tdExtraLists().filter((l) => l !== list), name]));
     tdState.list = name;
     close();

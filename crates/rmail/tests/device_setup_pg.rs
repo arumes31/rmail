@@ -32,7 +32,11 @@ async fn device_setup_links_postgres_contract() {
 
     let token = "a".repeat(64);
     let sealed = seal(&token, "<plist>profile with app password</plist>").unwrap();
-    assert!(store_link(&app, &token, &sealed).await.unwrap());
+    assert!(
+        store_link(&app, &token, "alice@example.test", &sealed)
+            .await
+            .unwrap()
+    );
 
     // The row holds neither the token nor a readable profile.
     let (hash, stored): (Vec<u8>, Vec<u8>) =
@@ -57,13 +61,21 @@ async fn device_setup_links_postgres_contract() {
 
     // Expired links are refused, and the next store deletes them.
     let old = "c".repeat(64);
-    assert!(store_link(&app, &old, &sealed).await.unwrap());
+    assert!(
+        store_link(&app, &old, "alice@example.test", &sealed)
+            .await
+            .unwrap()
+    );
     sqlx::query("UPDATE rmail.device_setup_links SET expires_at = now() - interval '1 second'")
         .execute(&mut owner)
         .await
         .unwrap();
     assert!(take_link(&app, &old).await.unwrap().is_none());
-    assert!(store_link(&app, &token, &sealed).await.unwrap());
+    assert!(
+        store_link(&app, &token, "alice@example.test", &sealed)
+            .await
+            .unwrap()
+    );
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM rmail.device_setup_links")
         .fetch_one(&mut owner)
         .await

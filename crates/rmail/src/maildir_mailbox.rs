@@ -299,6 +299,7 @@ impl MaildirMailbox {
         let updated = maildir
             .set_flags(entry, &flags, self.maildir_limits())
             .map_err(|_| MailboxError::Unavailable)?;
+        maildir.sync();
         Ok(letters_to_flags(&updated.flags, &keywords))
     }
 }
@@ -838,7 +839,9 @@ impl Mailbox for MaildirMailbox {
     }
 
     fn set_subscribed(&mut self, name: &str, subscribed: bool) -> Result<(), MailboxError> {
-        // Re-read so another session's (device's) changes are not overwritten.
+        let lock =
+            crate::uidlist::Lock::acquire(&self.root, "subscriptions").map_err(uidlist_error)?;
+        // Re-read under the dotlock so concurrent sessions do not lose updates.
         self.subscriptions = read_subscriptions(&self.root, self.limits)?;
         let present = self.subscriptions.iter().any(|s| s == name);
         if present == subscribed {
@@ -855,8 +858,7 @@ impl Mailbox for MaildirMailbox {
         // Dovecot's `subscriptions` file: one name per line, replaced atomically.
         let mut text = self.subscriptions.join("\n");
         text.push('\n');
-        crate::util::write_atomic(&self.root.join("subscriptions"), text.as_bytes(), 0o600)
-            .map_err(|_| MailboxError::Unavailable)
+        lock.commit(text.as_bytes()).map_err(uidlist_error)
     }
 
     fn append(
@@ -1057,7 +1059,7 @@ impl MaildirMailbox {
                         .join("cur")
                         .join(format!("{}:2,{flags}", entry.unique))
                 };
-                if fs::rename(&entry.path, &path).is_err() {
+                if path.exists() || fs::rename(&entry.path, &path).is_err() {
                     crate::uidlist::forget(source.maildir.root(), &moved).map_err(uidlist_error)?;
                     return Err(MailboxError::Unavailable);
                 }
@@ -1084,6 +1086,9 @@ impl MaildirMailbox {
         }
         if !placed.is_empty() {
             target.sync();
+        }
+        if !moved.is_empty() {
+            source.maildir.sync();
         }
         crate::uidlist::forget(source.maildir.root(), &moved).map_err(uidlist_error)?;
         if !mapped || placed.is_empty() {

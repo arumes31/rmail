@@ -589,7 +589,7 @@ impl SmtpAuthenticator {
         }
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .permits
+            .recheck_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SmtpAuthError::Busy)?;
@@ -619,7 +619,7 @@ impl SmtpAuthenticator {
         };
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .permits
+            .recheck_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SmtpAuthError::Busy)?;
@@ -649,7 +649,7 @@ impl SmtpAuthenticator {
         }
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .permits
+            .recheck_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SmtpAuthError::Busy)?;
@@ -702,7 +702,7 @@ impl SmtpAuthenticator {
             return Ok(None);
         }
         let _permit = self
-            .permits
+            .recheck_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SmtpAuthError::Busy)?;
@@ -791,7 +791,7 @@ impl SmtpAuthenticator {
         }
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .permits
+            .recheck_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SmtpAuthError::Busy)?;
@@ -1187,7 +1187,13 @@ mod tests {
             other.read_sender_policy_context(&grant, None).await,
             Ok(None)
         ));
-        let _held = issuer.permits.clone().acquire_many_owned(4).await.unwrap();
+        // DB rechecks use recheck_permits, not the CPU hashing permits.
+        let _held = issuer
+            .recheck_permits
+            .clone()
+            .acquire_many_owned(RECHECK_PERMITS as u32)
+            .await
+            .unwrap();
         assert_eq!(
             issuer.clone().revalidate(&grant).await,
             Err(SmtpAuthError::Busy)

@@ -48,10 +48,6 @@ impl SidecarTls {
         client_cert_pem: Option<&[u8]>,
         client_key_pem: Option<&[u8]>,
     ) -> Result<Self, AntispamError> {
-        // The process default provider may already be installed; either state
-        // is acceptable. `builder()` then uses the installed aws-lc-rs provider.
-        let _ = rmail_tls::crypto_provider().install_default();
-
         let mut roots = RootCertStore::empty();
         let root_blocks = pem_blocks(root_ca_pem)?;
         if root_blocks.is_empty() || root_blocks.len() > 4 {
@@ -69,7 +65,10 @@ impl SidecarTls {
             return Err(AntispamError::InvalidConfig);
         }
 
-        let builder = ClientConfig::builder().with_root_certificates(roots);
+        let builder = ClientConfig::builder_with_provider(Arc::new(rmail_tls::crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| AntispamError::InvalidConfig)?
+            .with_root_certificates(roots);
         let (config, client_auth) = match (client_cert_pem, client_key_pem) {
             (None, None) => (builder.with_no_client_auth(), false),
             (Some(cert_pem), Some(key_pem)) => {

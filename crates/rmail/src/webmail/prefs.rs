@@ -166,6 +166,31 @@ pub(super) fn strip_navigation_tags(html: &str) -> String {
     let mut at = 0;
     while let Some(found) = lower[at..].find('<').map(|i| at + i) {
         let tag = &lower[found + 1..];
+        if tag.starts_with("!--") {
+            at = tag
+                .find("-->")
+                .map_or(html.len(), |end| found + 1 + end + 3);
+            continue;
+        }
+        if tag.starts_with("style")
+            && tag["style".len()..]
+                .starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+        {
+            let after_open = scan_attributes(html, &lower, found + 1 + "style".len(), |_, _| {})
+                .unwrap_or(html.len());
+            let end = lower[after_open..]
+                .find("</style")
+                .and_then(|i| {
+                    let close = after_open + i;
+                    let tail = &lower[close + "</style".len()..];
+                    tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                        .then(|| lower[close..].find('>').map(|g| close + g + 1))
+                        .flatten()
+                })
+                .unwrap_or(after_open);
+            at = end;
+            continue;
+        }
         let name = ["base", "meta", "link"].into_iter().find(|name| {
             tag.starts_with(name)
                 && tag[name.len()..]
@@ -388,11 +413,24 @@ pub(super) fn sanitize_html(html: &str) -> String {
         };
         at = after;
         if !closing && HTML_DROP.contains(&name) {
+            let self_closed = html[lt..after].trim_end().ends_with("/>");
+            if self_closed {
+                continue;
+            }
             let end_tag = format!("</{name}");
-            at = lower[at..]
-                .find(&end_tag)
-                .and_then(|e| lower[at + e..].find('>').map(|g| at + e + g + 1))
-                .unwrap_or(html.len());
+            let mut search = at;
+            at = html.len();
+            while let Some(rel) = lower[search..].find(&end_tag) {
+                let close = search + rel;
+                let tail = &lower[close + end_tag.len()..];
+                if tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
+                    if let Some(gt) = tail.find('>') {
+                        at = close + end_tag.len() + gt + 1;
+                    }
+                    break;
+                }
+                search = close + end_tag.len();
+            }
             continue;
         }
         let Some(tag) = tag else { continue };
@@ -417,6 +455,130 @@ pub(super) fn sanitize_html(html: &str) -> String {
     }
     for t in open.into_iter().rev() {
         out.push_str(&format!("</{t}>"));
+    }
+    out
+}
+
+/// Scrub active/dangerous markup (`script`, `iframe`, `object`, `applet`,
+/// `svg`, `math`, `form`, `embed`, `meta`, `link`, `base`, `on*`,
+/// `javascript:`/`vbscript:` attributes) while preserving layout tags such as
+/// `<html>`, `<head>`, `<style>`, `<body ...>` and `cid:` inline images.
+pub(super) fn sanitize_forwarded_html(html: &str) -> String {
+    let cleaned = strip_navigation_tags(html);
+    let lower = cleaned.to_ascii_lowercase();
+    let bytes = cleaned.as_bytes();
+    let mut out = String::with_capacity(cleaned.len());
+    let mut at = 0;
+    while at < cleaned.len() {
+        let Some(lt) = cleaned[at..].find('<').map(|i| at + i) else {
+            out.push_str(&cleaned[at..]);
+            break;
+        };
+        out.push_str(&cleaned[at..lt]);
+        let rest = &lower[lt..];
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->").map_or(cleaned.len(), |i| lt + i + 3);
+            out.push_str(&cleaned[lt..end]);
+            at = end;
+            continue;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            let end = rest.find('>').map_or(cleaned.len(), |i| lt + i + 1);
+            out.push_str(&cleaned[lt..end]);
+            at = end;
+            continue;
+        }
+        let closing = rest.starts_with("</");
+        let name_start = lt + if closing { 2 } else { 1 };
+        let name_len = lower[name_start..]
+            .bytes()
+            .take_while(u8::is_ascii_alphanumeric)
+            .count();
+        if name_len == 0 || !bytes[name_start].is_ascii_alphabetic() {
+            out.push('<');
+            at = lt + 1;
+            continue;
+        }
+        let name = &lower[name_start..name_start + name_len];
+        let Some(after) = scan_attributes(&cleaned, &lower, name_start + name_len, |_, _| {})
+        else {
+            break;
+        };
+        if !closing && name == "style" {
+            let mut end = cleaned.len();
+            let mut search = after;
+            while let Some(rel) = lower[search..].find("</style") {
+                let close = search + rel;
+                let tail = &lower[close + "</style".len()..];
+                if tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
+                    if let Some(gt) = tail.find('>') {
+                        end = close + "</style".len() + gt + 1;
+                    }
+                    break;
+                }
+                search = close + "</style".len();
+            }
+            out.push_str(&cleaned[lt..end]);
+            at = end;
+            continue;
+        }
+        if matches!(
+            name,
+            "script" | "iframe" | "object" | "applet" | "svg" | "math"
+        ) {
+            at = after;
+            if !closing && !cleaned[lt..after].trim_end().ends_with("/>") {
+                let end_tag = format!("</{name}");
+                let mut search = at;
+                at = cleaned.len();
+                while let Some(rel) = lower[search..].find(&end_tag) {
+                    let close = search + rel;
+                    let tail = &lower[close + end_tag.len()..];
+                    if tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
+                        if let Some(gt) = tail.find('>') {
+                            at = close + end_tag.len() + gt + 1;
+                        }
+                        break;
+                    }
+                    search = close + end_tag.len();
+                }
+            }
+            continue;
+        }
+        if matches!(name, "form" | "embed") {
+            at = after;
+            continue;
+        }
+        if closing {
+            out.push_str(&cleaned[lt..after]);
+            at = after;
+            continue;
+        }
+        let mut bad = false;
+        let mut rebuilt = String::new();
+        scan_attributes(&cleaned, &lower, name_start + name_len, |attr, val| {
+            let trimmed = val.trim_start().to_ascii_lowercase();
+            let dangerous_scheme =
+                trimmed.starts_with("javascript:") || trimmed.starts_with("vbscript:");
+            if attr.starts_with("on") || dangerous_scheme {
+                bad = true;
+            } else {
+                rebuilt.push(' ');
+                rebuilt.push_str(attr);
+                rebuilt.push_str("=\"");
+                rebuilt.push_str(&crate::activesync::escape_html(val));
+                rebuilt.push('"');
+            }
+        });
+        if bad {
+            out.push('<');
+            out.push_str(&cleaned[name_start..name_start + name_len]);
+            out.push_str(&rebuilt);
+            out.push('>');
+        } else {
+            out.push_str(&cleaned[lt..after]);
+        }
+        at = after;
     }
     out
 }
@@ -862,9 +1024,35 @@ pub(super) async fn set_trusted(
             "enter an address (name@example.com) or a domain (@example.com)",
         );
     };
-    // Never from defaults: a failed read would replace the whole list.
-    let Ok(mut prefs) = try_load_prefs(pool, &address).await else {
+    let Ok(mut tx) = pool.begin().await else {
         return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    };
+    let key = prefs_key(&address);
+    if sqlx::query(
+        "INSERT INTO rmail.server_settings(key, value) VALUES($1, '{}'::jsonb)
+         ON CONFLICT (key) DO NOTHING",
+    )
+    .bind(&key)
+    .execute(&mut *tx)
+    .await
+    .is_err()
+    {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    }
+    let stored: Result<Option<Value>, _> =
+        sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1 FOR UPDATE")
+            .bind(&key)
+            .fetch_optional(&mut *tx)
+            .await;
+    let Ok(stored) = stored else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    };
+    let mut prefs: Prefs = match stored {
+        Some(value) => match serde_json::from_value(value) {
+            Ok(prefs) => prefs,
+            Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable"),
+        },
+        None => Prefs::default(),
     };
     prefs.trusted_senders.retain(|t| *t != entry);
     if request.trusted {
@@ -873,10 +1061,40 @@ pub(super) async fn set_trusted(
         }
         prefs.trusted_senders.push(entry);
     }
-    merge_prefs(
-        pool,
-        &address,
-        json!({ "trusted_senders": prefs.trusted_senders }),
+    if sqlx::query(
+        "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = rmail.server_settings.value || EXCLUDED.value,
+            revision = rmail.server_settings.revision + 1, updated_at = CURRENT_TIMESTAMP",
     )
+    .bind(&key)
+    .bind(json!({ "trusted_senders": prefs.trusted_senders }))
+    .execute(&mut *tx)
     .await
+    .is_err()
+    {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable");
+    }
+    match tx.commit().await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "preferences unavailable"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizers_handle_comments_styles_and_self_closing_drop_tags() {
+        let nav = "<!-- <meta x=\"a>b\"> --><style>.a{content:'<link x=\"1'}</style><meta name=\"x\"><p>keep</p>";
+        let stripped = strip_navigation_tags(nav);
+        assert!(stripped.contains("<p>keep</p>"));
+        assert!(!stripped.contains("<meta name=\"x\">"));
+        let cleaned =
+            sanitize_html("<p>before</p><svg/><iframe/><style>x</styles>y</style><p>after</p>");
+        assert!(cleaned.contains("<p>before</p>"));
+        assert!(cleaned.contains("<p>after</p>"));
+        assert!(!cleaned.contains("<svg"));
+        assert!(!cleaned.contains("<iframe"));
+    }
 }

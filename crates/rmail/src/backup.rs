@@ -595,7 +595,11 @@ fn walk_renamed(
     };
     let renamed = listing.flatten().find_map(|entry| {
         let name = entry.file_name().into_string().ok()?;
-        (base(&name) == gone_base && validate_component(&name).is_ok()).then_some(name)
+        let rel = format!("{relative}/{name}");
+        (base(&name) == gone_base
+            && validate_component(&name).is_ok()
+            && !entries.iter().any(|e| e.path == rel))
+        .then_some(name)
     });
     let Some(name) = renamed else {
         return Ok(());
@@ -1095,7 +1099,8 @@ fn temp_suffix() -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{}.{nanos}.{counter}", std::process::id())
+    let nonce = crate::util::random_hex(4).unwrap_or_default();
+    format!("{}.{nanos}.{counter}.{nonce}", std::process::id())
 }
 
 fn copy_hash(source: &Path, target: &Path, remaining: u64) -> Result<(u64, String), BackupError> {

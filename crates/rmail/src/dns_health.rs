@@ -119,7 +119,10 @@ pub fn evaluate_spf(txt: &[String]) -> Check {
                     "SPF allows every server (+all); anyone can send as this domain.",
                     spf,
                 )
-            } else if lower.contains("~all") || lower.contains("-all") {
+            } else if lower
+                .split_whitespace()
+                .any(|term| term == "~all" || term == "-all")
+            {
                 check(
                     "SPF",
                     Status::Ok,

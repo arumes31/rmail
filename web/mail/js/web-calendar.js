@@ -117,7 +117,7 @@ function repeatControls(repeat) {
     value(clock) {
       if (freq.value === "custom") return null;
       const value = { freq: freq.value };
-      if (freq.value !== "none" && ends.value === "until") {
+      if (freq.value !== "none" && ends.value === "until" && until.value) {
         value.until = until.value;
         const last = new Date(`${until.value}T${clock}`);
         if (clock && !Number.isNaN(last.getTime())) value.until_utc = last.toISOString();
@@ -189,11 +189,12 @@ function calOccurrence(event) {
     if (Number.isNaN(start.getTime())) return null;
     if (!(end > start)) end = calAddMinutes(start, 30);
   }
-  const mine = !state.address || event.owner === state.address;
+  const sameUser = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
+  const mine = !state.address || sameUser(event.owner, state.address);
   return { event, start, end, key: `${event.uid}@${start.getTime()}`, mine, editable: mine && !event.scheduled, allDay: event.all_day || end - start >= 86400000 };
 }
 const calColor = (occ) => CAL_COLORS[Math.max(0, calState.owners.indexOf(occ.event.owner)) % CAL_COLORS.length];
-const calOwnerName = (owner) => (owner === state.address || !owner ? t("Calendar") : owner);
+const calOwnerName = (owner) => (!owner || String(owner).toLowerCase() === String(state.address || "").toLowerCase() ? t("Calendar") : owner);
 
 function calVisible() {
   const q = calState.search.trim().toLowerCase();
@@ -305,6 +306,7 @@ async function calLoad() {
     calState.owners = [...new Set(owners)];
     if (data.note) toast(t("Some shared calendars are too large to show: {calendars}", { calendars: (data.too_large || []).join(", ") }), "error");
   } catch (error) {
+    if (load !== calState.load || !el("web-view")) return;
     toast(error.message, "error");
   }
   calRender();
@@ -1146,8 +1148,10 @@ async function calShare() {
   const body = node("div", "mt-dialog__body web-cal__form");
   body.appendChild(node("p", "web-setting__hint", t("People you share with see your calendar in their webmail and calendar apps.")));
   let shares = [];
+  let loaded = false;
   try {
     shares = (await api("/calendar/shares")).shares || [];
+    loaded = true;
   } catch (error) {
     toast(error.message, "error");
   }
@@ -1160,6 +1164,9 @@ async function calShare() {
   addOptions(mode, [["read", t("Can view")], ["write", t("Can edit")]]);
   const add = node("button", "mt-btn mt-btn--primary", t("Add"));
   add.type = "button";
+  who.disabled = !loaded;
+  mode.disabled = !loaded;
+  add.disabled = !loaded;
   const row = node("span", "web-cal__pair");
   row.append(who, mode, add);
   body.appendChild(row);

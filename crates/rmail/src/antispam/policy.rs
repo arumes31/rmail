@@ -159,7 +159,11 @@ fn classify(prepared: Prepared, llm: Option<&LlmAnswer>) -> Verdict {
     let (combined, phishing) = match llm {
         Some(answer) => (
             combined_score(prepared.adjusted_spam, llm_spam_score(answer)),
-            llm_phishing_score(prepared.phishing, answer.is_phishing),
+            llm_phishing_score(
+                prepared.phishing,
+                answer.is_phishing,
+                prepared.phishing_threshold,
+            ),
         ),
         None => (prepared.adjusted_spam, prepared.phishing),
     };
@@ -199,9 +203,9 @@ fn llm_spam_score(answer: &LlmAnswer) -> f32 {
     }
 }
 
-fn llm_phishing_score(phishing: f32, is_phishing: bool) -> f32 {
+fn llm_phishing_score(phishing: f32, is_phishing: bool, threshold: f32) -> f32 {
     if is_phishing {
-        phishing.max(LLM_PHISHING_FLOOR)
+        phishing.max(LLM_PHISHING_FLOOR.max(threshold))
     } else {
         phishing.min(LLM_PHISHING_CEILING)
     }
@@ -369,6 +373,26 @@ mod tests {
         let answer = llm(false, true, 0);
         assert_eq!(decide_default(0.10, 0.40), Verdict::Suspect);
         assert_eq!(decide_with_llm(0.10, 0.40, &answer), Verdict::Phishing);
+        // Even with a raised phishing threshold (0.98), an LLM phishing hit holds.
+        let strict = Thresholds {
+            phishing: 0.98,
+            ..Thresholds::default()
+        };
+        let report = HeuristicReport {
+            signals: crate::antispam::heuristics::HeuristicSignals::default(),
+            delta: 0.0,
+            reasons: Vec::new(),
+        };
+        assert_eq!(
+            decide(PolicyInput {
+                thresholds: &strict,
+                heuristics: &report,
+                spam: 0.10,
+                phishing: 0.40,
+                llm: Some(&answer),
+            }),
+            Verdict::Phishing
+        );
     }
 
     #[test]

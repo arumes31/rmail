@@ -227,10 +227,30 @@ fn map(parsed: &Parsed, files: &[&str]) -> UidMap {
 }
 
 fn fresh_validity() -> u32 {
+    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(1, |d| d.as_secs());
-    u32::try_from(secs).unwrap_or(u32::MAX).max(1)
+    let candidate = u32::try_from(secs).unwrap_or(u32::MAX).max(1);
+    let mut prev = LAST.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        let next = if candidate > prev {
+            candidate
+        } else if prev == u32::MAX {
+            1
+        } else {
+            prev + 1
+        };
+        match LAST.compare_exchange_weak(
+            prev,
+            next,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
 }
 
 /// Dovecot-style dotlock (`<name>.lock`); the new content is written into the
@@ -312,7 +332,8 @@ fn take_stale(path: &Path) -> bool {
     static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = path.as_os_str().to_owned();
-    name.push(format!(".{}.{n}.stale", std::process::id()));
+    let nonce = crate::util::random_hex(4).unwrap_or_default();
+    name.push(format!(".{}.{n}.{nonce}.stale", std::process::id()));
     let taken = std::path::PathBuf::from(name);
     if fs::rename(path, &taken).is_err() {
         return false;

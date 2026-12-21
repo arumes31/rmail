@@ -63,6 +63,26 @@ pub fn header<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str>
         .map(|(_, value)| value.as_str())
 }
 
+/// Split a header value on `;` outside double-quoted strings (RFC 2045).
+fn split_params(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0usize, false, false);
+    for (index, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quoted {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if ch == ';' && !quoted {
+            parts.push(&value[start..index]);
+            start = index + 1;
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
 /// A header parameter (`name=value`, quoted, or RFC 2231 `name*=charset''pct`
 /// and `name*0*=` continuations). Like mail clients, an RFC 2231 value wins
 /// over a plain one wherever it appears.
@@ -71,7 +91,7 @@ pub fn parameter(value: &str, name: &str) -> Option<String> {
     let mut extended = None;
     // RFC 2231 continuations: (index, percent-encoded, value) of `name*N[*]`.
     let mut sections: Vec<(usize, bool, &str)> = Vec::new();
-    for piece in value.split(';').skip(1) {
+    for piece in split_params(value).into_iter().skip(1) {
         let Some((key, raw)) = piece.split_once('=') else {
             continue;
         };
@@ -476,7 +496,10 @@ pub fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     let finder = memchr::memmem::Finder::new(delimiter);
     while let Some(found) = finder.find(&body[at..]) {
         let start = at + found;
-        if start == 0 || body[start - 1] == b'\n' {
+        let after = &body[start + delimiter.len()..];
+        let rest = after.strip_prefix(b"--").unwrap_or(after);
+        let valid_end = rest.is_empty() || matches!(rest[0], b'\r' | b'\n' | b' ' | b'\t');
+        if valid_end && (start == 0 || body[start - 1] == b'\n') {
             starts.push(start);
             // walk() never uses more than MAX_PARTS children: stop enumerating.
             if starts.len() > MAX_PARTS {
@@ -685,5 +708,17 @@ Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n";
     fn delimiter_floods_stop_at_the_part_budget() {
         let body = b"--x\r\n".repeat(10_000);
         assert_eq!(split_multipart(&body, "x").len(), MAX_PARTS);
+    }
+
+    #[test]
+    fn parameter_and_multipart_respect_quotes_and_boundary_end() {
+        assert_eq!(
+            parameter("attachment; filename=\"a;b.txt\"", "filename").as_deref(),
+            Some("a;b.txt")
+        );
+        let body = b"--b\r\n\r\nfirst\r\n--bfoo\r\nnot a split\r\n--b--\r\n";
+        let parts = split_multipart(body, "b");
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains(&b'f') && String::from_utf8_lossy(parts[0]).contains("--bfoo"));
     }
 }

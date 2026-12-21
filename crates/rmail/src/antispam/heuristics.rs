@@ -378,21 +378,10 @@ fn scan_prefix(value: &str, max_bytes: usize) -> &str {
 
 /// Extract the domain of one address-like header value.
 ///
-/// The address is taken from the first `<...>` pair when both angle brackets
-/// are present, otherwise the whole trimmed value is used. The domain is the
-/// part after the last `@`; it is lowercased, a trailing dot is removed, and
-/// values containing whitespace or control characters are rejected.
+/// Domain of the address in a header value using quote/comment-aware parsing
+/// (`"Brand <fake@evil.test>" <real@ok.test>` yields `ok.test`).
 fn address_domain(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    let address = match (trimmed.find('<'), trimmed.find('>')) {
-        (Some(start), Some(end)) if end > start => {
-            match trimmed.get(start.saturating_add(1)..end) {
-                Some(address) => address,
-                None => trimmed,
-            }
-        }
-        _ => trimmed,
-    };
+    let address = crate::dkim::addr_spec(value.trim())?;
     let (_, domain) = address.trim().rsplit_once('@')?;
     normalize_domain(domain)
 }
@@ -423,6 +412,26 @@ fn domains_differ(left: Option<&str>, right: Option<&str>) -> bool {
     }
 }
 
+/// Position of the first `<` outside quotes and comments.
+fn unquoted_angle_open(value: &str) -> Option<usize> {
+    let (mut quoted, mut escaped, mut comment) = (false, false, 0usize);
+    for (index, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quoted || comment > 0 => escaped = true,
+            '"' if comment == 0 => quoted = !quoted,
+            '(' if !quoted => comment += 1,
+            ')' if !quoted && comment > 0 => comment -= 1,
+            '<' if !quoted && comment == 0 => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// True when the From display name looks like an email address whose domain
 /// differs from the From address domain.
 fn display_name_mismatch(value: &str, address_domain: Option<&str>) -> bool {
@@ -430,7 +439,7 @@ fn display_name_mismatch(value: &str, address_domain: Option<&str>) -> bool {
         return false;
     };
     let bounded = scan_prefix(value, DISPLAY_NAME_SCAN_BYTES);
-    let Some(start) = bounded.find('<') else {
+    let Some(start) = unquoted_angle_open(bounded) else {
         return false;
     };
     let Some(raw_name) = bounded.get(..start) else {
@@ -446,7 +455,7 @@ fn display_name_mismatch(value: &str, address_domain: Option<&str>) -> bool {
     let Some((_, display_domain)) = name.rsplit_once('@') else {
         return false;
     };
-    match normalize_domain(display_domain) {
+    match normalize_domain(display_domain.trim_end_matches('>')) {
         Some(display_domain) => display_domain != address_domain,
         None => false,
     }
@@ -803,5 +812,25 @@ mod tests {
             !report.reasons.contains(&"auth_aligned"),
             "a mismatched Reply-To must not earn the aligned bonus"
         );
+    }
+
+    #[test]
+    fn quoted_angle_brackets_in_display_name_do_not_spoof_domain() {
+        assert_eq!(
+            address_domain("\"Brand <fake@evil.test>\" <real@ok.test>").as_deref(),
+            Some("ok.test")
+        );
+        assert!(display_name_mismatch(
+            "\"Brand <fake@evil.test>\" <real@ok.test>",
+            Some("ok.test")
+        ));
+        assert!(!display_name_mismatch(
+            "\"Brand <same@ok.test>\" <real@ok.test>",
+            Some("ok.test")
+        ));
+        assert!(display_name_mismatch(
+            "\"spoof@evil.test\" <real@ok.test>",
+            Some("ok.test")
+        ));
     }
 }

@@ -19,7 +19,7 @@ COPY crates ./crates
 RUN cargo fetch --locked && cargo about generate --frozen --fail -o THIRD-PARTY-CRATES.txt about.hbs
 
 # One-shot legacy import (`docker compose --profile tools run --rm import ...`).
-# Separate image so the server image carries no SQLite.
+# Kept as a separate image to isolate legacy migration code and dependencies.
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS import
 LABEL org.opencontainers.image.title="Rmail import" \
       org.opencontainers.image.description="One-shot import of a legacy mail server data copy into rmail"

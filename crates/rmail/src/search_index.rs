@@ -72,6 +72,9 @@ impl SearchIndex {
     }
 
     fn try_open(path: &Path) -> rusqlite::Result<Self> {
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         create_private(path);
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
@@ -320,7 +323,7 @@ fn is_busy(error: &rusqlite::Error) -> bool {
 /// Create the file readable by its owner only, before SQLite opens it.
 fn create_private(path: &Path) {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(false);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let _ = options.open(path);

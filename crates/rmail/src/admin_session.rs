@@ -29,7 +29,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode, header};
+#[cfg(test)]
+use axum::http::header;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -418,7 +420,23 @@ impl SessionStore {
                 self.failures.succeed_login(&keys);
                 lookup.record_login(identity.id).await;
                 // Enforcement may have been switched on during the awaits above.
-                let enroll_only = enroll_only || (password_only && self.require_mfa());
+                let enroll_only = if enroll_only {
+                    true
+                } else if password_only && self.require_mfa() {
+                    match lookup.has_passkey(&username).await {
+                        Ok(false) => true,
+                        Ok(true) => {
+                            release();
+                            return Err(SessionError::PasskeyRequired);
+                        }
+                        Err(()) => {
+                            release();
+                            return Err(SessionError::Verifier);
+                        }
+                    }
+                } else {
+                    false
+                };
                 let role = identity.role;
                 self.grant_session(role, Some(identity), now_ms, enroll_only)
             }
@@ -529,9 +547,13 @@ impl SessionStore {
             .filter(|password| !password.is_empty() && password.len() <= MAX_PASSWORD_BYTES)
             .ok_or(SessionError::InvalidPassword)?;
         let key = format!("confirm:{username}");
-        self.reserve_attempt(&key, now_ms)?;
+        let recorded = self
+            .failures
+            .reserve_shared(&key, now_ms)
+            .await
+            .map_err(throttle_error)?;
         let release = |error| {
-            self.release_attempt(&key);
+            self.failures.release_shared(&key, recorded);
             Err(error)
         };
         let identity = match verify_admin(lookup, username, password).await {
@@ -576,28 +598,32 @@ impl SessionStore {
             }
             Err(()) => return release(SessionError::Verifier),
         };
-        self.clear_failures(&key);
+        self.failures.clear_shared(&key);
         Ok(checked_code)
     }
 
     /// Count a passkey sign-in attempt per client against the login
-    /// throttle until [`Self::passkey_release`] settles it.
-    pub fn passkey_reserve(
+    /// throttle until [`Self::passkey_release`] settles it. Returns whether
+    /// the shared counters recorded it.
+    pub async fn passkey_reserve(
         &self,
         client: Option<std::net::IpAddr>,
         now_ms: u64,
-    ) -> Result<(), SessionError> {
-        self.reserve_attempt(&passkey_key(client), now_ms)
+    ) -> Result<bool, SessionError> {
+        self.failures
+            .reserve_shared(&passkey_key(client), now_ms)
+            .await
+            .map_err(throttle_error)
     }
 
     /// Settle [`Self::passkey_reserve`]: success clears the client's
     /// failures, `false` withdraws an attempt that was no guess (expired
     /// request, store outage). A rejected passkey is not settled: it counts.
-    pub fn passkey_release(&self, client: Option<std::net::IpAddr>, success: bool) {
+    pub fn passkey_release(&self, client: Option<std::net::IpAddr>, success: bool, recorded: bool) {
         if success {
-            self.clear_failures(&passkey_key(client));
+            self.failures.clear_shared(&passkey_key(client));
         } else {
-            self.release_attempt(&passkey_key(client));
+            self.failures.release_shared(&passkey_key(client), recorded);
         }
     }
 
@@ -848,16 +874,14 @@ impl SessionStore {
 
     /// Refuse when throttled, otherwise count this attempt as a failure until
     /// it is proven successful.
+    #[cfg(test)]
     fn reserve_attempt(&self, username: &str, now_ms: u64) -> Result<(), SessionError> {
         self.failures
             .reserve(username, now_ms)
             .map_err(throttle_error)
     }
 
-    fn release_attempt(&self, username: &str) {
-        self.failures.release(username);
-    }
-
+    #[cfg(test)]
     fn clear_failures(&self, username: &str) {
         self.failures.clear(username);
     }
@@ -921,6 +945,7 @@ pub async fn verify_admin(
     username: &str,
     password: &[u8],
 ) -> Result<Option<AdminIdentity>, SessionError> {
+    let started = std::time::Instant::now();
     let record = lookup
         .lookup(username)
         .await
@@ -937,6 +962,7 @@ pub async fn verify_admin(
     })
     .await
     .map_err(|_| SessionError::Verifier)?;
+    pad_verification(started).await;
     Ok(active.filter(|_| verified).map(|record| AdminIdentity {
         id: record.id,
         username: username.to_owned(),
@@ -1071,14 +1097,13 @@ async fn login(
         .await;
     if let (Ok((_, role, _)), Some(username)) = (&result, normalize_username(&request.username)) {
         // Feeds the "sign-in from a new address" security alert.
-        crate::admin_audit::record_as_global(
-            &format!("{}:{username}", role.as_str()),
+        crate::admin_audit::spawn_record_as_global(
+            format!("{}:{username}", role.as_str()),
             client,
             "session.login",
             &username,
             json!({}),
-        )
-        .await;
+        );
     }
     match result {
         Ok((token, role, expires_at)) => Json(json!({
@@ -1164,6 +1189,8 @@ pub fn needs_step_up(method: &axum::http::Method, path: &str) -> bool {
         axum::http::Method::POST => {
             rest.ends_with("/empty")
                 || rest.ends_with("/impersonate")
+                || rest.ends_with("/app-passwords")
+                || rest.ends_with("/device-setup")
                 || rest == "mobile/devices/wipe"
                 || rest == "redis/flush"
                 || rest == "admins"
@@ -1231,15 +1258,20 @@ async fn confirm_password(
         .filter(|password| !password.is_empty() && password.len() <= MAX_PASSWORD_BYTES)
         .ok_or(SessionError::InvalidPassword)?;
     let key = format!("confirm:{username}");
-    state.store.reserve_attempt(&key, unix_ms())?;
+    let recorded = state
+        .store
+        .failures
+        .reserve_shared(&key, unix_ms())
+        .await
+        .map_err(throttle_error)?;
     match verify_admin(state.lookup.as_ref(), username, password).await {
         Ok(Some(_)) => {
-            state.store.clear_failures(&key);
+            state.store.failures.clear_shared(&key);
             Ok(())
         }
         Ok(None) => Err(SessionError::InvalidCredentials),
         Err(error) => {
-            state.store.release_attempt(&key);
+            state.store.failures.release_shared(&key, recorded);
             Err(error)
         }
     }
@@ -1264,6 +1296,13 @@ async fn totp_enable(
         let uri = crate::totp::otpauth_uri("Rmail", &username, &secret);
         return Json(json!({ "secret": secret, "uri": uri })).into_response();
     };
+    if !crate::totp::valid_secret(&secret) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid two-factor secret" })),
+        )
+            .into_response();
+    }
     // Replacing an enrolled factor must cost the current one: turn it off
     // first, which needs a code from the stored secret.
     match state.lookup.totp(&username).await {
@@ -1292,21 +1331,22 @@ async fn totp_enable(
             .into_response();
     };
     // Recorded first, so the enrolment code can never sign in afterwards
-    // (replay); unrecorded, no factor is stored.
-    if state.lookup.totp_accept(&username, step).await.is_err() {
-        return error_response(SessionError::Verifier);
+    // (replay); unrecorded or reused, no factor is stored.
+    match state.lookup.totp_accept(&username, step).await {
+        Ok(true) => {}
+        Ok(false) => return error_response(SessionError::CodeReused),
+        Err(()) => return error_response(SessionError::Verifier),
     }
     match state.lookup.set_totp(&username, Some(secret)).await {
         Ok(true) => {
             // Named explicitly: an enrol-only session has no audit actor.
-            crate::admin_audit::record_as_global(
-                &format!("{}:{username}", role.as_str()),
+            crate::admin_audit::spawn_record_as_global(
+                format!("{}:{username}", role.as_str()),
                 client.map(|axum::extract::Extension(addr)| addr.0),
                 "session.totp.enable",
                 &username,
                 json!({}),
-            )
-            .await;
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         // Another request enrolled a factor since the check above.
@@ -1352,14 +1392,13 @@ async fn totp_disable(
     }
     match state.lookup.set_totp(&username, None).await {
         Ok(true) => {
-            crate::admin_audit::record_as_global(
-                &format!("{}:{username}", role.as_str()),
+            crate::admin_audit::spawn_record_as_global(
+                format!("{}:{username}", role.as_str()),
                 client.map(|axum::extract::Extension(addr)| addr.0),
                 "session.totp.disable",
                 &username,
                 json!({}),
-            )
-            .await;
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         _ => error_response(SessionError::Verifier),
@@ -1391,17 +1430,9 @@ pub(crate) fn error_response(error: SessionError) -> Response {
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
-        })
-        .filter(|token| {
-            token.len() == TOKEN_BYTES * 2 && token.bytes().all(|b| b.is_ascii_hexdigit())
-        })
+    crate::util::bearer_token(headers).filter(|token| {
+        token.len() == TOKEN_BYTES * 2 && token.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 /// SHA512-CRYPT at [`HASH_ROUNDS`], the same cost as newly created admin

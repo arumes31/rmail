@@ -104,7 +104,8 @@ async fn webmail_push_subscriptions_postgres_contract() {
         .await
         .unwrap();
     let failures: i32 = sqlx::query_scalar(
-        "SELECT failures FROM rmail.webmail_push_subscriptions WHERE address = $1 AND endpoint = $2",
+        "SELECT failures FROM rmail.webmail_push_subscriptions \
+         WHERE address = $1 AND endpoint_hash = encode(sha256(convert_to($2, 'UTF8')), 'hex')",
     )
     .bind(alice)
     .bind(endpoint(2))
@@ -228,8 +229,9 @@ async fn webmail_push_subscriptions_postgres_contract() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO rmail.webmail_push_subscriptions(address, endpoint) \
-         VALUES ('alice@example.test', 'https://push.example.net/send/late')",
+        "INSERT INTO rmail.webmail_push_subscriptions(address, endpoint, endpoint_hash) \
+         VALUES ('alice@example.test', 'https://push.example.net/send/late', \
+                 encode(sha256(convert_to('https://push.example.net/send/late', 'UTF8')), 'hex'))",
     )
     .execute(&app)
     .await
@@ -253,8 +255,9 @@ async fn webmail_push_subscriptions_postgres_contract() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO rmail.webmail_push_subscriptions(address, endpoint) \
-         VALUES ('gone@example.test', 'https://push.example.net/send/gone')",
+        "INSERT INTO rmail.webmail_push_subscriptions(address, endpoint, endpoint_hash) \
+         VALUES ('gone@example.test', 'https://push.example.net/send/gone', \
+                 encode(sha256(convert_to('https://push.example.net/send/gone', 'UTF8')), 'hex'))",
     )
     .execute(&app)
     .await
@@ -348,8 +351,10 @@ async fn mailbox_lifecycle_orphan_cleanup_postgres_contract() {
     for sql in [
         "INSERT INTO rmail.server_settings(key, value) \
          SELECT 'user-prefs:'||k, '{}'::jsonb FROM unnest($1) k",
-        "INSERT INTO rmail.webmail_push_subscriptions(address, endpoint) \
-         SELECT k, 'https://push.example.net/send' FROM unnest($1) k",
+        "INSERT INTO rmail.webmail_push_subscriptions(address, endpoint, endpoint_hash) \
+         SELECT k, 'https://push.example.net/send', \
+                encode(sha256(convert_to('https://push.example.net/send', 'UTF8')), 'hex') \
+         FROM unnest($1) k",
         "INSERT INTO rmail.jmap_push_subscriptions(id, address, device_client_id, url, \
             verification_code, expires_at, credential) \
          SELECT 'P'||left(md5(k), 24), k, 'device', 'https://push.example.net/jmap', md5(k), \

@@ -173,7 +173,7 @@ async fn serve() -> Result<(), String> {
         queue: rmail::queue_spool::QueueSpool::create(&layout.queue).ok(),
     };
     let pool = PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(16)
         .acquire_timeout(Duration::from_secs(2))
         .connect_lazy(&config.database_url)
         .map_err(|_| "invalid PostgreSQL connection configuration")?;
@@ -428,7 +428,10 @@ async fn serve() -> Result<(), String> {
             Some(
                 rmail::smtp_auth::SmtpAuthenticator::new(
                     &config.database_url,
-                    rmail::smtp_auth::SmtpAuthPolicy::default(),
+                    rmail::smtp_auth::SmtpAuthPolicy {
+                        default_domain: config.auth_default_domain.clone(),
+                        ..rmail::smtp_auth::SmtpAuthPolicy::default()
+                    },
                 )
                 .map_err(|_| "invalid submission authentication configuration")?,
             )
@@ -603,7 +606,10 @@ async fn serve() -> Result<(), String> {
             quarantine_store.clone(),
             rmail::smtp_auth::SmtpAuthenticator::new(
                 &config.database_url,
-                rmail::smtp_auth::SmtpAuthPolicy::default(),
+                rmail::smtp_auth::SmtpAuthPolicy {
+                    default_domain: config.auth_default_domain.clone(),
+                    ..rmail::smtp_auth::SmtpAuthPolicy::default()
+                },
             )
             .map_err(|_| "invalid quarantine sign-in configuration")?,
             auth_throttle.clone(),
@@ -697,9 +703,13 @@ async fn serve() -> Result<(), String> {
             layout.root.join("dav"),
             layout.mail.clone(),
             config.mail_hostname.clone(),
+            stop.subscribe(),
         ));
         // Snoozed webmail messages come back to the Inbox when due.
-        tokio::spawn(rmail::webmail::snooze_loop(layout.mail.clone()));
+        tokio::spawn(rmail::webmail::snooze_loop(
+            layout.mail.clone(),
+            stop.subscribe(),
+        ));
         // Passkey sign-in for admins and mailboxes; RP id MAIL_HOSTNAME, origin
         // WEBAUTHN_ORIGIN. A mismatching origin turns passkeys off, not the server.
         let passkeys = match rmail::passkeys::PasskeyService::from_env(
@@ -970,7 +980,8 @@ async fn serve() -> Result<(), String> {
                             Duration::from_secs(10),
                         )
                         .await
-                        .map_err(|_| "cannot resolve REDIS_ADMIN_URL")?;
+                        .map_err(|_| "cannot resolve REDIS_ADMIN_URL")?
+                        .with_password(std::env::var("REDIS_ADMIN_PASSWORD").ok());
                         Some(std::sync::Arc::new(client))
                     }
                     Err(_) => None,
@@ -1051,6 +1062,7 @@ async fn serve() -> Result<(), String> {
                         sender_lists: sender_lists.clone(),
                         sieve: sieve_library.clone(),
                         security: security.clone(),
+                        dnsbl: dnsbl.clone(),
                     }),
                     dnsbl,
                 }),
@@ -1253,6 +1265,7 @@ async fn serve() -> Result<(), String> {
             // Optional scheduled file backups into BACKUP_DIR (BACKUP_KEEP retention).
             let backup_interval = match std::env::var("BACKUP_INTERVAL_HOURS") {
                 Err(_) => None,
+                Ok(hours) if hours.trim().is_empty() => None,
                 Ok(hours) => match hours.trim().parse::<u64>() {
                     Ok(hours @ 1..=720) if std::env::var_os("BACKUP_DIR").is_some() => {
                         Some(Duration::from_secs(hours * 3600))
@@ -1908,6 +1921,7 @@ struct ComponentReloads {
     sender_lists: std::sync::Arc<rmail::sender_lists::SenderLists>,
     sieve: Option<std::sync::Arc<rmail::sieve_store::SieveLibrary>>,
     security: std::sync::Arc<rmail::admin_security::SecurityState>,
+    dnsbl: Option<std::sync::Arc<rmail::dnsbl_monitor::DnsblMonitor>>,
 }
 
 /// rmail-internal components an admin can reload. The DNS resolver and the
@@ -1933,6 +1947,9 @@ fn component_reloads(parts: ComponentReloads) -> Vec<rmail::admin_ops::Reload> {
                 parts.mail_rules.invalidate();
                 parts.sender_lists.invalidate();
                 parts.security.reload().await?;
+                if let Some(dnsbl) = &parts.dnsbl {
+                    dnsbl.load_settings().await;
+                }
                 Ok("Settings reloaded from the database.".to_owned())
             })
         }),

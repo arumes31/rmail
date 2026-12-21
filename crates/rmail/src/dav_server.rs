@@ -838,6 +838,34 @@ pub fn valid_segment(value: &str) -> bool {
     segment_ok(value)
 }
 
+/// Exclusive flock on `dir/.rmail.lock`, shared across processes using the
+/// same DAV collection directory.
+pub(crate) fn lock_collection(dir: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".rmail.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// HTTP `If-Match` check: supports `*`, comma-separated lists, and weak tags.
+fn etag_matches(header: &str, current: Option<&str>) -> bool {
+    fn strip_weak(tag: &str) -> &str {
+        let tag = tag.trim();
+        tag.strip_prefix("W/").unwrap_or(tag)
+    }
+    let header = header.trim();
+    if header == "*" {
+        return current.is_some();
+    }
+    let Some(current) = current.map(strip_weak) else {
+        return false;
+    };
+    header.split(',').any(|tag| strip_weak(tag) == current)
+}
+
 /// Serializes every share-list write in this process, so a read-modify-write
 /// ([`update_shares`]) never loses a concurrent change.
 static SHARES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1362,9 +1390,11 @@ fn dispatch(
                 };
             }
             let names_of = |hrefs: &[String]| -> Vec<String> {
+                let mut seen = std::collections::BTreeSet::new();
                 hrefs
                     .iter()
                     .filter_map(|h| percent_decode(h).rsplit('/').next().map(str::to_owned))
+                    .filter(|name| seen.insert(name.clone()))
                     .collect()
             };
             // A multiget reads only the named files, not the whole collection.
@@ -1486,6 +1516,9 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
             if !dir.is_dir() {
                 return StatusCode::CONFLICT.into_response();
             }
+            let Ok(_lock) = lock_collection(&dir) else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
             let path = dir.join(item);
             let legacy = read_legacy_state(&dir);
             let current = std::fs::read(&path)
@@ -1501,7 +1534,7 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
             if let Some(expected) = header_value("if-match")
-                && current.as_deref() != Some(expected)
+                && !etag_matches(expected, current.as_deref())
             {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
@@ -1530,10 +1563,13 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
                 return StatusCode::FORBIDDEN.into_response();
             }
             let dir = state.collection_dir(owner, *kind, name);
+            let Ok(_lock) = lock_collection(&dir) else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
             let path = dir.join(item);
             if let Some(expected) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
                 let current = std::fs::read(&path).ok().map(|b| item_etag(&dir, item, &b));
-                if current.as_deref() != Some(expected.trim()) {
+                if !etag_matches(expected, current.as_deref()) {
                     return StatusCode::PRECONDITION_FAILED.into_response();
                 }
             }
@@ -2528,5 +2564,14 @@ DTSTART;TZID=Europe/Vienna:20261102T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         assert_eq!(add_missing_vtimezones(root.path()), 0);
         // No temp files left behind.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn etag_matches_handles_wildcard_lists_and_weak_tags() {
+        assert!(etag_matches("*", Some("\"abc\"")));
+        assert!(!etag_matches("*", None));
+        assert!(etag_matches("\"x\", W/\"abc\"", Some("\"abc\"")));
+        assert!(etag_matches("\"abc\"", Some("W/\"abc\"")));
+        assert!(!etag_matches("\"x\", \"y\"", Some("\"abc\"")));
     }
 }

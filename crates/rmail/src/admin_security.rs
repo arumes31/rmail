@@ -83,6 +83,12 @@ impl AdminAllowlist {
         self.ready.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    fn clear(&self) {
+        if let Ok(mut list) = self.list.write() {
+            *list = None;
+        }
+    }
+
     fn set(&self, networks: Vec<String>, acl: RelayAcl) {
         if let Ok(mut list) = self.list.write() {
             *list = Some((networks, acl));
@@ -285,10 +291,13 @@ impl SecurityState {
             None => self.allowlist.set(Vec::new(), RelayAcl::default()),
             Some(value) => match stored_networks(&value) {
                 Some((networks, acl)) => self.allowlist.set(networks, acl),
-                // Fail closed; ADMIN_IP_ALLOWLIST=off is the way back in.
-                None => eprintln!(
-                    "rmail: the stored admin allowlist is invalid; admin access stays closed"
-                ),
+                // Fail closed on both startup and live reload; ADMIN_IP_ALLOWLIST=off escapes.
+                None => {
+                    self.allowlist.clear();
+                    eprintln!(
+                        "rmail: the stored admin allowlist is invalid; admin access stays closed"
+                    );
+                }
             },
         }
         self.allowlist.mark_ready();
@@ -375,7 +384,11 @@ struct SaveRequest {
     lockout: Option<Lockout>,
 }
 
-async fn store(pool: &PgPool, key: &str, value: &Value) -> bool {
+async fn store_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    key: &str,
+    value: &Value,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO rmail.server_settings(key, value) VALUES($1, $2)
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,
@@ -383,9 +396,9 @@ async fn store(pool: &PgPool, key: &str, value: &Value) -> bool {
     )
     .bind(key)
     .bind(value)
-    .execute(pool)
+    .execute(executor)
     .await
-    .is_ok()
+    .map(|_| ())
 }
 
 async fn save(
@@ -473,29 +486,45 @@ async fn save(
         }
     }
 
-    if let Some((networks, acl)) = allowlist {
-        let value = json!({ "cidrs": networks });
-        if !store(&state.pool, ALLOWLIST_KEY, &value).await {
+    let mut pending_audit: Vec<(&'static str, Value)> = Vec::new();
+    let allowlist_value = allowlist
+        .as_ref()
+        .map(|(networks, _)| json!({ "cidrs": networks }));
+    let mfa_value = request.require_mfa.map(|on| json!({ "enabled": on }));
+    let lockout_value = request.lockout.map(|lockout| json!(lockout));
+    if allowlist_value.is_some() || mfa_value.is_some() || lockout_value.is_some() {
+        let committed = async {
+            let mut tx = state.pool.begin().await?;
+            if let Some(value) = &allowlist_value {
+                store_in(&mut *tx, ALLOWLIST_KEY, value).await?;
+                pending_audit.push(("security.allowlist", value.clone()));
+            }
+            if let Some(value) = &mfa_value {
+                store_in(&mut *tx, MFA_KEY, value).await?;
+                pending_audit.push(("security.mfa", value.clone()));
+            }
+            if let Some(value) = &lockout_value {
+                store_in(&mut *tx, LOCKOUT_KEY, value).await?;
+                pending_audit.push(("security.lockout", value.clone()));
+            }
+            tx.commit().await
+        }
+        .await;
+        if committed.is_err() {
             return reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable");
         }
+    }
+    if let Some((networks, acl)) = allowlist {
         state.allowlist.set(networks, acl);
-        crate::admin_audit::record_global(&headers, client, "security.allowlist", "", value).await;
     }
     if let Some(on) = request.require_mfa {
-        let value = json!({ "enabled": on });
-        if !store(&state.pool, MFA_KEY, &value).await {
-            return reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable");
-        }
         state.sessions.set_require_mfa(on);
-        crate::admin_audit::record_global(&headers, client, "security.mfa", "", value).await;
     }
     if let Some(lockout) = request.lockout {
-        let value = json!(lockout);
-        if !store(&state.pool, LOCKOUT_KEY, &value).await {
-            return reply(StatusCode::SERVICE_UNAVAILABLE, "settings unavailable");
-        }
         state.apply_lockout(lockout);
-        crate::admin_audit::record_global(&headers, client, "security.lockout", "", value).await;
+    }
+    for (action, value) in pending_audit {
+        crate::admin_audit::spawn_record_global(&headers, client, action, "", value);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -959,5 +988,27 @@ mod tests {
         assert_eq!(alert_kind("session.login.failed"), "sign_in_code_failed");
         assert_eq!(alert_kind("admin.update"), "admin_changed");
         assert_eq!(alert_kind("tls.upload"), "certificate_uploaded");
+    }
+
+    #[tokio::test]
+    async fn mid_login_mfa_flip_requires_passkey_for_passkey_admin() {
+        let fixture = setup(false, false);
+        let _ = fixture
+            .lookup
+            .enforce_during_login
+            .set(fixture.sessions.clone());
+        let error = fixture
+            .sessions
+            .login_with_code(
+                fixture.lookup.as_ref(),
+                "secure",
+                PASSWORD,
+                None,
+                1_000,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, crate::admin_session::SessionError::PasskeyRequired);
     }
 }

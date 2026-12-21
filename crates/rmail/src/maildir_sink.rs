@@ -209,7 +209,14 @@ impl UsageCache {
         if entries.len() >= USAGE_CACHE_MAX {
             entries.retain(|_, (expires, _)| now < *expires);
             if entries.len() >= USAGE_CACHE_MAX {
-                entries.clear();
+                let mut oldest: Vec<(Instant, PathBuf)> = entries
+                    .iter()
+                    .map(|(path, (expires, _))| (*expires, path.clone()))
+                    .collect();
+                oldest.sort_unstable_by_key(|(expires, _)| *expires);
+                for (_, path) in oldest.into_iter().take(USAGE_CACHE_MAX / 4) {
+                    entries.remove(&path);
+                }
             }
         }
         entries.insert(root.to_path_buf(), (now + ttl, summary));
@@ -1286,7 +1293,11 @@ impl MaildirSink {
         let sent = vacation_replies_on(&counter, day);
         if sent >= MAX_VACATION_REPLIES_PER_DAY
             || std::fs::create_dir_all(&marker_dir).is_err()
-            || std::fs::write(&marker, b"").is_err()
+            || std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&marker)
+                .is_err()
         {
             return;
         }
@@ -1310,7 +1321,8 @@ impl MaildirSink {
             let _ = std::fs::remove_file(&marker);
             return;
         }
-        let _ = std::fs::write(&counter, format!("{day} {}", sent + 1));
+        let _ =
+            crate::util::write_atomic(&counter, format!("{day} {}", sent + 1).as_bytes(), 0o600);
     }
 
     /// The default delivery (no Sieve decision): INBOX, or Junk when MX
@@ -1623,11 +1635,11 @@ fn vacation_message(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d);
+    let nonce = crate::util::random_hex(6).unwrap_or_default();
     let mut head = format!(
         "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nDate: {}\r\n\
-Message-ID: <vacation.{now}.{}@{domain}>\r\nAuto-Submitted: auto-replied (vacation)\r\n",
+Message-ID: <vacation.{now}.{nonce}@{domain}>\r\nAuto-Submitted: auto-replied (vacation)\r\n",
         crate::queue_dsn::rfc5322_date(now),
-        std::process::id()
     );
     let in_reply_to = clean(in_reply_to);
     if !in_reply_to.is_empty() {
@@ -1635,8 +1647,8 @@ Message-ID: <vacation.{now}.{}@{domain}>\r\nAuto-Submitted: auto-replied (vacati
             "In-Reply-To: {in_reply_to}\r\nReferences: {in_reply_to}\r\n"
         ));
     }
-    let body =
-        base64::engine::general_purpose::STANDARD.encode(reason.replace('\n', "\r\n").as_bytes());
+    let normalized = reason.replace("\r\n", "\n").replace('\n', "\r\n");
+    let body = base64::engine::general_purpose::STANDARD.encode(normalized.as_bytes());
     let mut wrapped = String::new();
     for line in body.as_bytes().chunks(76) {
         wrapped.push_str(std::str::from_utf8(line).unwrap_or(""));
@@ -3057,5 +3069,23 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
         );
         assert_eq!(files(&alice), 1);
         assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
+    }
+
+    #[test]
+    fn vacation_message_normalizes_crlf_without_double_cr() {
+        use base64::Engine as _;
+        let raw = vacation_message(
+            "alice@example.test",
+            "bob@example.org",
+            "Away",
+            "",
+            "line1\r\nline2\nline3",
+        );
+        let text = String::from_utf8(raw).unwrap();
+        let body = text.split_once("\r\n\r\n").unwrap().1.replace("\r\n", "");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .unwrap();
+        assert_eq!(decoded, b"line1\r\nline2\r\nline3");
     }
 }

@@ -114,7 +114,7 @@ impl Store {
         let target = max - max / 10;
         if self.triplets.len() >= max {
             self.recount();
-            let mut order: Vec<(bool, usize, u64, String)> = self
+            let mut order: Vec<(bool, usize, u64, &str)> = self
                 .triplets
                 .iter()
                 .map(|(key, (first, passed, last))| {
@@ -129,27 +129,41 @@ impl Store {
                         *passed,
                         crowd,
                         if *passed { *last } else { *first },
-                        key.clone(),
+                        key.as_str(),
                     )
                 })
                 .collect();
             // Pending (`false`) sort before passed, oldest first.
-            order.sort_unstable();
             let excess = self.triplets.len() - target;
-            for (_, _, _, key) in order.into_iter().take(excess) {
-                self.triplets.remove(&key);
+            if excess > 0 {
+                order.select_nth_unstable(excess - 1);
+                let drop_keys: Vec<String> = order
+                    .into_iter()
+                    .take(excess)
+                    .map(|(_, _, _, key)| key.to_owned())
+                    .collect();
+                for key in drop_keys {
+                    self.triplets.remove(&key);
+                }
             }
         }
         if self.networks.len() >= max {
-            let mut order: Vec<(u64, String)> = self
+            let mut order: Vec<(u64, &str)> = self
                 .networks
                 .iter()
-                .map(|(key, last)| (*last, key.clone()))
+                .map(|(key, last)| (*last, key.as_str()))
                 .collect();
-            order.sort_unstable();
             let excess = self.networks.len() - target;
-            for (_, key) in order.into_iter().take(excess) {
-                self.networks.remove(&key);
+            if excess > 0 {
+                order.select_nth_unstable(excess - 1);
+                let drop_keys: Vec<String> = order
+                    .into_iter()
+                    .take(excess)
+                    .map(|(_, key)| key.to_owned())
+                    .collect();
+                for key in drop_keys {
+                    self.networks.remove(&key);
+                }
             }
         }
         self.recount();
@@ -178,7 +192,7 @@ fn network(ip: IpAddr) -> String {
 }
 
 fn exempt(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
@@ -560,6 +574,9 @@ mod tests {
                 .check_bounded(flood, "new@spam.example", &rcpt, 2000, bounds)
                 .is_some()
         );
+        assert!(exempt("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(exempt("::ffff:10.0.0.5".parse().unwrap()));
+        assert!(!exempt("::ffff:93.184.216.34".parse().unwrap()));
         // Once its stale triplets expire, the capped network may queue new
         // ones again: a new triplet is recorded (it waits, then passes).
         let later = 2000 + PENDING_TTL + 1;

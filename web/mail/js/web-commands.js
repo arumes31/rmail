@@ -312,7 +312,7 @@ export function moreMenu(anchor, at) {
   if (!state.shared && state.folder === "Snoozed") {
     entries.push([t("Unsnooze"), () => act("/mail/unsnooze", { folder: state.folder, uids: selection() }, t("Moved to Inbox."), false)]);
   } else if (!state.shared) {
-    entries.push([t("Snooze…"), () => snoozeMenu(anchor)]);
+    entries.push([t("Snooze…"), () => snoozeMenu(anchor, at)]);
   }
   // The message open in the reading pane (a right-clicked row is opened first).
   const open = !bulk && shared.current && shared.current.uid === message.uid ? shared.current : null;
@@ -346,7 +346,7 @@ export function moreMenu(anchor, at) {
 
 
 // Snooze: to the Snoozed folder until a picked time, then back in the Inbox, unread.
-function snoozeMenu(anchor) {
+function snoozeMenu(anchor, at) {
   const uids = selection();
   const folder = state.folder;
   const entries = [
@@ -357,7 +357,7 @@ function snoozeMenu(anchor) {
   timeMenu(anchor, entries, { title: t("Snooze until"), action: t("Snooze"), days: 366 }, (date) => {
     const until = Math.floor(date.getTime() / 1000);
     act("/mail/snooze", { folder, uids, until }, t("Snoozed until {time}.", { time: date.toLocaleString(LOCALE) }), false);
-  });
+  }, at);
 }
 
 // Where Enter searches, picked from a menu like the others on the page.

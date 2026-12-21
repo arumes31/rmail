@@ -234,9 +234,7 @@ pub fn find<'n, 'a>(root: &'n Node<'a>, path: &[u32]) -> Option<&'n Node<'a>> {
         let index = usize::try_from(number).ok()?.checked_sub(1)?;
         // Descend into an encapsulated message first.
         let container = match &node.message {
-            Some(message) if node.children.is_empty() && !std::ptr::eq(node, root) => {
-                message.as_ref()
-            }
+            Some(message) if node.children.is_empty() => message.as_ref(),
             _ => node,
         };
         node = if container.children.is_empty() {
@@ -256,10 +254,7 @@ pub fn nstring(value: Option<&[u8]>) -> String {
     let Some(value) = value else {
         return "NIL".into();
     };
-    let plain = value.len() <= 1024
-        && value
-            .iter()
-            .all(|b| b.is_ascii() && *b != b'\r' && *b != b'\n' && *b != 0);
+    let plain = value.len() <= 1024 && value.iter().all(|b| (0x20..0x7f).contains(b));
     if plain {
         let text = String::from_utf8_lossy(value);
         format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
@@ -755,6 +750,7 @@ mod tests {
             "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"us-ascii\") NIL NIL \"7BIT\" 6 1)"
         );
         assert_eq!(nstring(Some(b"a\"b")), "\"a\\\"b\"");
+        assert_eq!(nstring(Some(b"\x07")), "{1}\r\n\x07");
         assert_eq!(nstring(Some("Jürgen".as_bytes())), "{7}\r\nJürgen");
         assert_eq!(nstring(None), "NIL");
         // A multipart without its boundary falls back to text.

@@ -120,14 +120,15 @@ function ctExport() {
 
 // A vCard of the fields shown here, for single contacts and selections.
 function ctVcard(list) {
-  const e = (s) => String(s || "").replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
+  const e = (s) => String(s || "").replace(/\\/g, "\\\\").replace(/\r\n|\r|\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
+  const lineSafe = (s) => String(s || "").replace(/[\r\n]/g, "");
   const tel = { Mobile: "CELL", Home: "HOME,VOICE", Work: "WORK,VOICE", Fax: "FAX" };
   return list.map((c) => [
     "BEGIN:VCARD", "VERSION:3.0", `N:${e(c.last)};${e(c.first)};;;`, `FN:${e(ctName(c))}`,
     c.org && `ORG:${e(c.org)}`, c.title && `TITLE:${e(c.title)}`,
-    ...(c.emails || []).map((m) => `EMAIL;TYPE=INTERNET${m.type === "Work" ? ",WORK" : m.type === "Home" ? ",HOME" : ""}:${m.value}`),
-    ...(c.phones || []).map((p) => `TEL;TYPE=${tel[p.type] || "VOICE"}:${p.value}`),
-    c.address && `ADR;TYPE=HOME:;;${e(c.address)};;;;`, c.birthday && `BDAY:${c.birthday}`, c.note && `NOTE:${e(c.note)}`,
+    ...(c.emails || []).map((m) => `EMAIL;TYPE=INTERNET${m.type === "Work" ? ",WORK" : m.type === "Home" ? ",HOME" : ""}:${lineSafe(m.value)}`),
+    ...(c.phones || []).map((p) => `TEL;TYPE=${tel[p.type] || "VOICE"}:${lineSafe(p.value)}`),
+    c.address && `ADR;TYPE=HOME:;;${e(c.address)};;;;`, c.birthday && `BDAY:${lineSafe(c.birthday)}`, c.note && `NOTE:${e(c.note)}`,
     (c.groups || []).length && `CATEGORIES:${c.groups.map(e).join(",")}`, "END:VCARD",
   ].filter(Boolean).join("\r\n")).join("\r\n") + "\r\n";
 }
@@ -188,8 +189,8 @@ function ctRender() {
   }
   tabs.appendChild(ctButton("", "web-ct__tab web-ct__tab--add", ctNewGroup, "Add", t("New group")));
 
-  // Bulk actions for ticked contacts.
-  const picked = ctState.contacts.filter((c) => ctState.checked.has(c.uid));
+  // Bulk actions apply only to currently visible ticked contacts.
+  const picked = list.filter((c) => ctState.checked.has(c.uid));
   const bulk = view.querySelector(".web-ct__bulk");
   bulk.textContent = "";
   bulk.hidden = !picked.length;
@@ -200,20 +201,33 @@ function ctRender() {
     toGroup.addEventListener("change", async () => {
       const g = toGroup.value;
       if (!g) return;
-      await Promise.all(picked.filter((c) => !(c.groups || []).includes(g)).map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: { groups: [...(c.groups || []), g] } }).catch((error) => toast(error.message, "error"))));
-      toast(t("{count} added to {group}.", { count: picked.length, group: g }));
+      const targets = picked.filter((c) => !(c.groups || []).includes(g));
+      const results = await Promise.allSettled(targets.map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: { groups: [...(c.groups || []), g] } })));
+      const ok = results.filter((r) => r.status === "fulfilled").length;
+      const failed = results.length - ok;
+      if (failed) toast(results.find((r) => r.status === "rejected").reason?.message || t("Request failed"), "error");
+      if (ok) toast(t("{count} added to {group}.", { count: ok, group: g }));
       ctReload();
     });
     const remove = ctButton(t("Delete"), "mt-btn", async () => {
       if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.textContent = picked.length === 1 ? t("Delete 1 contact?") : t("Delete {count} contacts?", { count: picked.length }); remove.classList.add("mt-btn--danger"); return; }
-      await Promise.all(picked.map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "DELETE" }).catch((error) => toast(error.message, "error"))));
+      const results = await Promise.allSettled(picked.map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "DELETE" })));
+      const ok = results.filter((r) => r.status === "fulfilled").length;
+      const failed = results.length - ok;
       ctState.checked.clear();
-      toast(picked.length === 1 ? t("1 contact deleted.") : t("{count} contacts deleted.", { count: picked.length }));
+      if (failed) toast(results.find((r) => r.status === "rejected").reason?.message || t("Request failed"), "error");
+      if (ok) toast(ok === 1 ? t("1 contact deleted.") : t("{count} contacts deleted.", { count: ok }));
       ctReload();
     }, "Delete");
     bulk.append(
       node("strong", "", t("{count} selected", { count: picked.length })), toGroup,
-      ctButton(t("Favorite"), "mt-btn", async () => { await Promise.all(picked.filter((c) => !c.favorite).map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: { favorite: true } }).catch(() => {}))); ctReload(); }, "FavoriteStar"),
+      ctButton(t("Favorite"), "mt-btn", async () => {
+        const targets = picked.filter((c) => !c.favorite);
+        const results = await Promise.allSettled(targets.map((c) => api(`/contacts/${encodeURIComponent(c.uid)}`, { method: "PUT", body: { favorite: true } })));
+        const failed = results.find((r) => r.status === "rejected");
+        if (failed) toast(failed.reason?.message || t("Request failed"), "error");
+        ctReload();
+      }, "FavoriteStar"),
       ctButton(t("Email"), "mt-btn", () => { const to = picked.map((c) => c.email).filter(Boolean); if (to.length) writeTo(to); else toast(t("None of them has an email address."), "error"); }, "Mail"),
       ctButton(t("Export"), "mt-btn", () => ctDownload(picked, "contacts.vcf"), "Download"),
       remove,

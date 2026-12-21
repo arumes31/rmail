@@ -1354,6 +1354,13 @@ impl CommandDecoder {
         self.buf.len() > self.start
     }
 
+    fn take_buffered(&mut self) -> Vec<u8> {
+        let rest = self.buf[self.start..].to_vec();
+        self.buf.clear();
+        self.start = 0;
+        rest
+    }
+
     fn clear_buffered_line(&mut self) {
         self.buf.clear();
         self.start = 0;
@@ -3297,6 +3304,9 @@ impl<'a> Cursor<'a> {
     }
 
     fn search_key(&mut self, depth: usize, terms: &mut usize) -> Result<SearchKey, ParseError> {
+        if depth > self.limits.max_search_depth {
+            return Err(ParseError::invalid("Search criteria nested too deeply"));
+        }
         *terms = terms.saturating_add(1);
         if *terms > self.limits.max_search_terms {
             return Err(ParseError::invalid("Too many search terms"));
@@ -3471,6 +3481,13 @@ pub(crate) fn search_day(value: &str) -> Option<i64> {
     let month = parts.next()?.to_ascii_lowercase();
     let month = MONTHS.iter().position(|m| month.starts_with(m))? as i64 + 1;
     let year: i64 = parts.next()?.parse().ok()?;
+    let year = if (0..=49).contains(&year) {
+        year + 2000
+    } else if (50..=99).contains(&year) {
+        year + 1900
+    } else {
+        year
+    };
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let month_days = match month {
         2 if leap => 29,
@@ -4294,133 +4311,148 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             return Vec::new();
         }
         let mut responses = Vec::new();
-        let mut bytes = bytes;
-        if let Some(tag) = self.idling.clone() {
-            // During IDLE only "DONE" is valid; it ends the command.
-            let Some(end) = bytes.iter().position(|b| *b == b'\n') else {
-                if self.idle_line.len() + bytes.len() > 1024 {
-                    self.idling = None;
-                    self.idle_line.clear();
-                    return vec![tagged_bad(&tag, "Expected DONE")];
+        let mut chunk = std::borrow::Cow::Borrowed(bytes);
+        'receive: loop {
+            let mut bytes = &chunk[..];
+            if let Some(tag) = self.idling.clone() {
+                // During IDLE only "DONE" is valid; it ends the command.
+                let Some(end) = bytes.iter().position(|b| *b == b'\n') else {
+                    if self.idle_line.len() + bytes.len() > 1024 {
+                        self.idling = None;
+                        self.idle_line.clear();
+                        responses.push(tagged_bad(&tag, "Expected DONE"));
+                        return responses;
+                    }
+                    self.idle_line.extend_from_slice(bytes);
+                    return responses;
+                };
+                self.idle_line.extend_from_slice(&bytes[..end]);
+                let line = std::mem::take(&mut self.idle_line);
+                self.idling = None;
+                let done = String::from_utf8_lossy(&line)
+                    .trim()
+                    .eq_ignore_ascii_case("DONE");
+                responses.extend(self.mailbox_updates());
+                if self.recreated {
+                    responses.push(self.bye_recreated());
+                    return responses;
                 }
-                self.idle_line.extend_from_slice(bytes);
-                return Vec::new();
-            };
-            self.idle_line.extend_from_slice(&bytes[..end]);
-            let line = std::mem::take(&mut self.idle_line);
-            self.idling = None;
-            let done = String::from_utf8_lossy(&line)
-                .trim()
-                .eq_ignore_ascii_case("DONE");
-            responses.extend(self.mailbox_updates());
-            if self.recreated {
-                return vec![self.bye_recreated()];
+                responses.push(if done {
+                    tagged_ok(&tag, "IDLE terminated")
+                } else {
+                    tagged_bad(&tag, "Expected DONE")
+                });
+                bytes = &bytes[end + 1..];
             }
-            responses.push(if done {
-                tagged_ok(&tag, "IDLE terminated")
-            } else {
-                tagged_bad(&tag, "Expected DONE")
-            });
-            bytes = &bytes[end + 1..];
-        }
-        self.decoder.push(bytes);
-        if let Some(pending) = self.pending_fetch.take() {
-            let out = self.fetch_from(pending);
-            if self.recreated {
-                responses.push(self.bye_recreated());
-                return responses;
-            }
-            responses.extend(out);
-            if self.pending_fetch.is_some() {
-                self.output_paused = true;
-                return responses;
-            }
-        }
-        let (mut used, mut counted) = (0usize, 0usize);
-        loop {
-            if self.auth_in_flight {
-                break;
-            }
-            // Pipelined commands must not pile up more than one command's
-            // response budget in memory before the listener writes it out.
-            used += responses[counted..].iter().map(Vec::len).sum::<usize>();
-            counted = responses.len();
-            if used >= self.limits.max_response_bytes {
-                self.output_paused = self.decoder.has_buffered();
-                break;
-            }
-            let mut limits = self.limits;
-            if self.state == SessionState::NotAuthenticated {
-                // Before login only LOGIN/AUTHENTICATE literals make sense:
-                // an anonymous peer gets no message-sized buffer.
-                limits.max_literal_bytes = limits.max_literal_bytes.min(PRE_AUTH_LITERAL_BYTES);
-                // Long UID sets are for signed-in clients only.
-                limits.max_command_line_bytes =
-                    limits.max_command_line_bytes.min(PRE_AUTH_LINE_BYTES);
-                // A larger command is refused outright (connection closed)
-                // instead of being read and discarded byte by byte.
-                limits.max_command_bytes = limits
-                    .max_command_bytes
-                    .min(PRE_AUTH_LITERAL_BYTES + limits.max_command_line_bytes);
-            }
-            let Some(event) = self.decoder.next(&limits) else {
-                break;
-            };
-            match event {
-                DecodeEvent::Command(raw) => {
-                    let out = self.dispatch(raw);
-                    if self.recreated {
-                        responses.push(self.bye_recreated());
-                        break;
-                    }
-                    responses.extend(out);
-                    if self.pending_fetch.is_some() {
-                        // The rest of this FETCH goes before any later command.
-                        self.output_paused = true;
-                        break;
-                    }
-                    if self.starttls_pending || self.compress_pending {
-                        // STARTTLS ends cleartext parsing, COMPRESS plain
-                        // parsing; discard pipelined bytes and let the
-                        // listener switch the transport.
-                        self.decoder.clear();
-                        break;
-                    }
-                    if self.pending_auth.is_some() {
-                        self.decoder.enter_sasl();
-                    }
-                    if self.state == SessionState::Logout {
-                        self.decoder.clear();
-                        break;
-                    }
+            self.decoder.push(bytes);
+            if let Some(pending) = self.pending_fetch.take() {
+                let out = self.fetch_from(pending);
+                if self.recreated {
+                    responses.push(self.bye_recreated());
+                    return responses;
                 }
-                DecodeEvent::Continuation => {
-                    responses.push(b"+ Ready for literal data\r\n".to_vec());
+                responses.extend(out);
+                if self.pending_fetch.is_some() {
+                    self.output_paused = true;
+                    return responses;
                 }
-                DecodeEvent::Sasl(line) => {
-                    responses.extend(self.handle_sasl_line(&line));
-                    if self.state == SessionState::Logout {
-                        self.decoder.clear();
-                        break;
-                    }
-                }
-                DecodeEvent::Bad(tag, reason) => {
-                    let pending = self.pending_auth.take();
-                    let tag = tag.or_else(|| pending.as_ref().map(|pending| pending.tag.clone()));
-                    if pending.is_some() {
-                        self.auth_failures = self.auth_failures.saturating_add(1);
-                    }
-                    let tag = tag.unwrap_or_else(|| "*".to_owned());
-                    responses.push(tagged_bad(&tag, reason));
-                }
-                DecodeEvent::Fatal(tag, reason) => {
-                    responses.push(tagged_bad(tag.as_deref().unwrap_or("*"), reason));
-                    responses.push(untagged("BYE Literal exceeds limit"));
-                    self.state = SessionState::Logout;
-                    self.decoder.clear();
+            }
+            let (mut used, mut counted) = (0usize, 0usize);
+            loop {
+                if self.auth_in_flight {
                     break;
                 }
+                // Pipelined commands must not pile up more than one command's
+                // response budget in memory before the listener writes it out.
+                used += responses[counted..].iter().map(Vec::len).sum::<usize>();
+                counted = responses.len();
+                if used >= self.limits.max_response_bytes {
+                    self.output_paused = self.decoder.has_buffered();
+                    break;
+                }
+                let mut limits = self.limits;
+                if self.state == SessionState::NotAuthenticated {
+                    // Before login only LOGIN/AUTHENTICATE literals make sense:
+                    // an anonymous peer gets no message-sized buffer.
+                    limits.max_literal_bytes = limits.max_literal_bytes.min(PRE_AUTH_LITERAL_BYTES);
+                    // Long UID sets are for signed-in clients only.
+                    limits.max_command_line_bytes =
+                        limits.max_command_line_bytes.min(PRE_AUTH_LINE_BYTES);
+                    // A larger command is refused outright (connection closed)
+                    // instead of being read and discarded byte by byte.
+                    limits.max_command_bytes = limits
+                        .max_command_bytes
+                        .min(PRE_AUTH_LITERAL_BYTES + limits.max_command_line_bytes);
+                }
+                let Some(event) = self.decoder.next(&limits) else {
+                    break;
+                };
+                match event {
+                    DecodeEvent::Command(raw) => {
+                        let out = self.dispatch(raw);
+                        if self.recreated {
+                            responses.push(self.bye_recreated());
+                            break;
+                        }
+                        responses.extend(out);
+                        if self.idling.is_some() {
+                            // Process any pipelined DONE iteratively instead of hanging or recursing.
+                            if self.decoder.has_buffered() {
+                                chunk = std::borrow::Cow::Owned(self.decoder.take_buffered());
+                                continue 'receive;
+                            }
+                            break;
+                        }
+                        if self.pending_fetch.is_some() {
+                            // The rest of this FETCH goes before any later command.
+                            self.output_paused = true;
+                            break;
+                        }
+                        if self.starttls_pending || self.compress_pending {
+                            // STARTTLS ends cleartext parsing, COMPRESS plain
+                            // parsing; discard pipelined bytes and let the
+                            // listener switch the transport.
+                            self.decoder.clear();
+                            break;
+                        }
+                        if self.pending_auth.is_some() {
+                            self.decoder.enter_sasl();
+                        }
+                        if self.state == SessionState::Logout {
+                            self.decoder.clear();
+                            break;
+                        }
+                    }
+                    DecodeEvent::Continuation => {
+                        responses.push(b"+ Ready for literal data\r\n".to_vec());
+                    }
+                    DecodeEvent::Sasl(line) => {
+                        responses.extend(self.handle_sasl_line(&line));
+                        if self.state == SessionState::Logout {
+                            self.decoder.clear();
+                            break;
+                        }
+                    }
+                    DecodeEvent::Bad(tag, reason) => {
+                        let pending = self.pending_auth.take();
+                        let tag =
+                            tag.or_else(|| pending.as_ref().map(|pending| pending.tag.clone()));
+                        if pending.is_some() {
+                            self.auth_failures = self.auth_failures.saturating_add(1);
+                        }
+                        let tag = tag.unwrap_or_else(|| "*".to_owned());
+                        responses.push(tagged_bad(&tag, reason));
+                    }
+                    DecodeEvent::Fatal(tag, reason) => {
+                        responses.push(tagged_bad(tag.as_deref().unwrap_or("*"), reason));
+                        responses.push(untagged("BYE Literal exceeds limit"));
+                        self.state = SessionState::Logout;
+                        self.decoder.clear();
+                        break;
+                    }
+                }
             }
+            break;
         }
         responses
     }
@@ -4939,12 +4971,16 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 self.mailbox_change(&tag, "CREATE", |m| m.create_mailbox(&mailbox))
             }
             Command::Delete { mailbox } => {
-                let selected = self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|s| s.name.eq_ignore_ascii_case(&mailbox));
+                let selected = self.selected.as_ref().is_some_and(|s| {
+                    s.name == mailbox
+                        || (s.name.eq_ignore_ascii_case("INBOX")
+                            && mailbox.eq_ignore_ascii_case("INBOX"))
+                });
                 let out = self.mailbox_change(&tag, "DELETE", |m| m.delete_mailbox(&mailbox));
-                if selected && self.state == SessionState::Selected {
+                let deleted = out
+                    .last()
+                    .is_some_and(|l| l.starts_with(format!("{tag} OK").as_bytes()));
+                if deleted && selected && self.state == SessionState::Selected {
                     self.deselect();
                 }
                 out
@@ -7996,8 +8032,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 line.push(b' ');
             }
             found += 1;
+            let prefix = if value.contains(&0) { "~" } else { "" };
             line.extend_from_slice(
-                format!("{} {{{}}}\r\n", quote_string(name), value.len()).as_bytes(),
+                format!("{} {prefix}{{{}}}\r\n", quote_string(name), value.len()).as_bytes(),
             );
             line.extend_from_slice(value);
         }
@@ -9861,12 +9898,18 @@ where
         }
 
         let mut input: &[u8] = &buf[..n];
+        let mut inflated_this_read = 0usize;
+        let max_inflate = session.limits.max_command_bytes.saturating_add(1024);
         loop {
             let (chunk, more) = match deflate.as_mut() {
                 None => (std::mem::take(&mut input).to_vec(), false),
                 Some(layer) => {
                     // Bounded pieces: a 16 KiB read can inflate ~1000-fold.
                     let (chunk, full) = layer.inflate(&mut input)?;
+                    inflated_this_read = inflated_this_read.saturating_add(chunk.len());
+                    if inflated_this_read > max_inflate {
+                        return Err("imap inflated input exceeds limit");
+                    }
                     (chunk, full || !input.is_empty())
                 }
             };
@@ -10850,5 +10893,17 @@ mod tests {
                 .contains("BYE")
         );
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn pipelined_idle_done_and_two_digit_years() {
+        let mut session = memory_session(InMemoryMailbox::default());
+        let _ = memory_reply(&mut session, "a2 SELECT INBOX\r\n");
+        let replies = memory_reply(&mut session, "a3 IDLE\r\nDONE\r\na4 NOOP\r\n");
+        assert!(replies.contains("+ idling\r\n"), "{replies}");
+        assert!(replies.contains("a3 OK IDLE terminated\r\n"), "{replies}");
+        assert!(replies.contains("a4 OK"), "{replies}");
+        assert_eq!(search_day("7 Feb 24"), search_day("7 Feb 2024"));
+        assert_eq!(search_day("7 Feb 99"), search_day("7 Feb 1999"));
     }
 }

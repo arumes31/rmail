@@ -400,11 +400,12 @@ fn publish(
 /// reported leave the job, and a later DSN must not take an earlier one's id.
 fn dsn_job_id(kind: &str, job_id: &str, recipient: &str) -> String {
     use sha2::Digest as _;
-    let prefix: String = job_id.chars().take(90).collect();
-    let key: String = sha2::Sha256::digest(recipient.as_bytes())[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let prefix: String = job_id.chars().take(64).collect();
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(job_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(recipient.to_ascii_lowercase().as_bytes());
+    let key = crate::util::hex(&hasher.finalize()[..8]);
     format!("{kind}-{prefix}-{key}")
 }
 
@@ -842,6 +843,20 @@ mod tests {
         assert_eq!(
             build_dsns(&failed_job(), 0, policy(), &bad_host),
             Err(DsnError::Render)
+        );
+    }
+
+    #[test]
+    fn dsn_job_id_hashes_full_job_id_and_lowercased_recipient() {
+        let a = format!("{}-one", "x".repeat(95));
+        let b = format!("{}-two", "x".repeat(95));
+        assert_ne!(
+            dsn_job_id("dsn", &a, "Alice@Example.test"),
+            dsn_job_id("dsn", &b, "alice@example.test")
+        );
+        assert_eq!(
+            dsn_job_id("dsn", &a, "Alice@Example.test"),
+            dsn_job_id("dsn", &a, "alice@example.test")
         );
     }
 }

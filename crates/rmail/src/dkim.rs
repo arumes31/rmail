@@ -304,7 +304,7 @@ pub(crate) fn split_message(message: &[u8]) -> Option<(Vec<&str>, &[u8])> {
     let body = &message[end + 4..];
     let mut fields: Vec<&str> = Vec::new();
     let mut start = 0;
-    let mut offset = 0;
+    let mut offset = 0usize;
     for line in head.split("\r\n") {
         if offset > 0 && !line.starts_with([' ', '\t']) {
             fields.push(&head[start..offset - 2]);
@@ -580,6 +580,7 @@ pub(crate) fn from_has_multiple_mailboxes(message: &[u8]) -> bool {
 fn single_mailbox(value: &str) -> bool {
     let (mut quoted, mut escaped, mut comment, mut angle) = (false, false, 0usize, false);
     let mut closed = false;
+    let mut saw_at_outside = false;
     for c in value.chars() {
         if escaped {
             escaped = false;
@@ -590,8 +591,11 @@ fn single_mailbox(value: &str) -> bool {
             '"' if comment == 0 => quoted = !quoted,
             '(' if !quoted => comment += 1,
             ')' if !quoted && comment > 0 => comment -= 1,
+            '@' if !quoted && comment == 0 && !angle => saw_at_outside = true,
             // A second angle-addr (`A <a@x> B <b@y>`) is a second mailbox.
             '<' if !quoted && comment == 0 && closed => return false,
+            // Unquoted `@` in display name before `<...>` confuses readers.
+            '<' if !quoted && comment == 0 && saw_at_outside => return false,
             '<' if !quoted && comment == 0 => angle = true,
             '>' if !quoted && comment == 0 && angle => {
                 angle = false;
@@ -783,6 +787,12 @@ mod tests {
 
     /// Independent check: verify a signed message's first DKIM-Signature.
     fn verify(message: &[u8], public_key: &[u8], rsa: bool) -> bool {
+        assert!(!from_has_multiple_mailboxes(
+            b"From: \"a@b\" <alice@example.test>\r\n\r\nbody"
+        ));
+        assert!(from_has_multiple_mailboxes(
+            b"From: spoof@evil.test <alice@example.test>\r\n\r\nbody"
+        ));
         let (headers, body) = split_message(message).unwrap();
         let signature = headers[0];
         let tags: std::collections::HashMap<String, String> = signature

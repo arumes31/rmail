@@ -203,11 +203,15 @@ impl SyslogEmitter {
     async fn dispatch(&self, payload: &[u8]) -> Result<(), SyslogError> {
         match self.target.transport {
             SyslogTransport::Udp => {
-                let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
-                    .await
-                    .map_err(|_| SyslogError::Io)?;
                 let mut last = SyslogError::Io;
                 for address in &self.addresses {
+                    let socket = match tokio::net::UdpSocket::bind(udp_bind_addr(address)).await {
+                        Ok(socket) => socket,
+                        Err(_) => {
+                            last = SyslogError::Io;
+                            continue;
+                        }
+                    };
                     match tokio::time::timeout(self.timeout, socket.send_to(payload, address)).await
                     {
                         Ok(Ok(_)) => return Ok(()),
@@ -432,4 +436,25 @@ pub async fn healthcheck() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     println!("syslog: test message sent");
     Ok(())
+}
+
+fn udp_bind_addr(address: &SocketAddr) -> &'static str {
+    if address.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_bind_addr_matches_target_family() {
+        let v4: SocketAddr = "127.0.0.1:514".parse().unwrap();
+        let v6: SocketAddr = "[::1]:514".parse().unwrap();
+        assert_eq!(udp_bind_addr(&v4), "0.0.0.0:0");
+        assert_eq!(udp_bind_addr(&v6), "[::]:0");
+    }
 }

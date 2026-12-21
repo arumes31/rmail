@@ -96,11 +96,11 @@ impl SieveScripts {
         };
         for entry in fs::read_dir(root).map_err(|_| SieveStoreError::Io)? {
             let entry = entry.map_err(|_| SieveStoreError::Io)?;
-            let file = entry.file_type().map_err(|_| SieveStoreError::Io)?;
-            if file.is_symlink() {
+            let meta = fs::symlink_metadata(entry.path()).map_err(|_| SieveStoreError::Io)?;
+            if meta.file_type().is_symlink() {
                 return Err(SieveStoreError::InvalidRoot);
             }
-            if !file.is_file() {
+            if !meta.is_file() {
                 continue;
             }
             let Ok(name) = entry.file_name().into_string() else {
@@ -254,11 +254,28 @@ impl SieveLibrary {
 
     /// The stored script text for `address`, if any.
     pub fn read(&self, address: &str) -> Result<Option<String>, SieveStoreError> {
-        match fs::read(self.file_for(address)?) {
-            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(SieveStoreError::Io),
+        use std::io::Read as _;
+        let path = self.file_for(address)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(SieveStoreError::InvalidRoot);
+            }
+            Ok(meta) if meta.len() > MAX_SCRIPT_BYTES as u64 => {
+                return Err(SieveStoreError::TooMany);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(SieveStoreError::Io),
         }
+        let file = fs::File::open(&path).map_err(|_| SieveStoreError::Io)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SCRIPT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| SieveStoreError::Io)?;
+        if bytes.len() > MAX_SCRIPT_BYTES {
+            return Err(SieveStoreError::TooMany);
+        }
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     fn write_guard(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -337,8 +354,12 @@ impl SieveLibrary {
     /// The ManageSieve state of `address` beyond its active script (empty
     /// when none was stored).
     pub fn read_state(&self, address: &str) -> Result<ManageSieveState, SieveStoreError> {
+        use std::io::Read as _;
         let path = self.state_file(address)?;
-        match fs::metadata(&path) {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(SieveStoreError::InvalidRoot);
+            }
             Ok(meta) if meta.len() > MAX_STATE_BYTES => return Err(SieveStoreError::TooMany),
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -346,7 +367,14 @@ impl SieveLibrary {
             }
             Err(_) => return Err(SieveStoreError::Io),
         }
-        let bytes = fs::read(&path).map_err(|_| SieveStoreError::Io)?;
+        let file = fs::File::open(&path).map_err(|_| SieveStoreError::Io)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| SieveStoreError::Io)?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(SieveStoreError::TooMany);
+        }
         serde_json::from_slice(&bytes).map_err(|_| SieveStoreError::InvalidScript)
     }
 

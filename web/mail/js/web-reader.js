@@ -26,6 +26,9 @@ export function clearReading() {
 // Open one message, or with `threadUids` (newest first) a whole conversation.
 export async function openMessage(uid, threadUids) {
   const uids = threadUids && threadUids.length > 1 ? threadUids : [uid];
+  const folder = state.folder;
+  const prevSelected = state.selected;
+  const prevSelectedUids = state.selectedUids;
   state.selected = uid;
   state.selectedUids = uids;
   let all;
@@ -36,16 +39,20 @@ export async function openMessage(uid, threadUids) {
     const worker = async () => {
       while (next < uids.length) {
         const at = next++;
-        all[at] = await api(`/mail/message?folder=${encodeURIComponent(state.folder)}&uid=${uids[at]}`);
+        all[at] = await api(`/mail/message?folder=${encodeURIComponent(folder)}&uid=${uids[at]}`);
       }
     };
     await Promise.all(Array.from({ length: Math.min(5, uids.length) }, worker));
   } catch (error) {
+    if (state.selected === uid && state.folder === folder) {
+      state.selected = prevSelected;
+      state.selectedUids = prevSelectedUids;
+    }
     toast(error.message, "error");
     return;
   }
-  // Superseded while loading: another row was opened, or rows were ticked.
-  if (state.selected !== uid || state.checked.size) return;
+  // Superseded while loading: another row was opened, folder changed, or rows were ticked.
+  if (state.selected !== uid || state.folder !== folder || state.checked.size) return;
   let changed = false;
   for (const one of uids) {
     const listed = state.messages.find((m) => isListed(m, one));

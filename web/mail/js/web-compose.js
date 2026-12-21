@@ -323,7 +323,7 @@ function sendLaterMenu(anchor, run) {
 
 // A menu of `entries` ([label, date]) and "Pick date and time…", which asks
 // for a time within `days` days; `run(date)` gets the choice.
-export function timeMenu(anchor, entries, { title, action, days }, run) {
+export function timeMenu(anchor, entries, { title, action, days }, run, at = null) {
   closeMenus();
   const menu = node("div", "mt-flyout mt-flyout--context");
   menu.id = "web-more-menu";
@@ -359,7 +359,7 @@ export function timeMenu(anchor, entries, { title, action, days }, run) {
     });
   });
   menu.appendChild(pick);
-  placeMenu(menu, anchor, null, 260);
+  placeMenu(menu, anchor, at, 260);
   menu.querySelector("button").focus();
 }
 
@@ -505,7 +505,14 @@ export function openCompose(mode, preset) {
         const link = document.createElement("a");
         link.href = url;
         link.textContent = url;
-        (range || document.createRange()).insertNode(link);
+        if (range) {
+          range.insertNode(link);
+        } else {
+          const fallback = document.createRange();
+          fallback.selectNodeContents(editor);
+          fallback.collapse(false);
+          fallback.insertNode(link);
+        }
         editor.dispatchEvent(new Event("input", { bubbles: true }));
       }
     });
@@ -847,7 +854,10 @@ export function openCompose(mode, preset) {
           if (draft.forward && draft.forward.fromDraft) {
             draft.forward.uid = result.uid;
             draft.forward.attachments.push(...included.map((file) => ({ name: file.name, size: file.size })));
-            attached.splice(0, included.length);
+            const savedFiles = new Set(included);
+            for (let i = attached.length - 1; i >= 0; i--) {
+              if (savedFiles.has(attached[i])) attached.splice(i, 1);
+            }
             renderAttached();
             renderOriginal();
           }

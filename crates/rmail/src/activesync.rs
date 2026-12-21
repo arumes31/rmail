@@ -251,10 +251,12 @@ fn valid_address(address: &str) -> bool {
         && address.split_once('@').is_some_and(|(user, domain)| {
             !user.is_empty()
                 && !domain.is_empty()
-                && !address.contains(['/', '\\'])
+                && !address.contains(['/', '\\', ';', ':', '"', '<', '>', ','])
                 && !address.contains("..")
                 && !address.starts_with('.')
-                && address.chars().all(|c| !c.is_control())
+                && address
+                    .chars()
+                    .all(|c| !c.is_control() && !c.is_whitespace())
         })
 }
 
@@ -464,18 +466,6 @@ async fn endpoint(
     } else {
         None
     };
-    // Read the body only after sign-in: anonymous peers never get it buffered.
-    let body = match read_body(
-        &headers,
-        body,
-        MAX_REQUEST,
-        crate::webmail::BODY_READ_DEADLINE,
-    )
-    .await
-    {
-        Ok(body) => body,
-        Err(status) => return status.into_response(),
-    };
     if method == Method::OPTIONS {
         return with_eas_headers(StatusCode::OK.into_response());
     }
@@ -512,6 +502,18 @@ async fn endpoint(
             );
         }
     }
+    // Read the body only after auth, method, device and policy checks pass.
+    let body = match read_body(
+        &headers,
+        body,
+        MAX_REQUEST,
+        crate::webmail::BODY_READ_DEADLINE,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(status) => return status.into_response(),
+    };
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -821,6 +823,8 @@ impl Session {
             current.push(CALENDAR_ID.to_owned());
         }
         let path = self.device_dir.join("folders.json");
+        let lock = self.state.collection_lock(&path);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let stored: FolderState = read_json(&path).unwrap_or_default();
         let known: Vec<String> = match key {
             "0" => Vec::new(),
@@ -1005,10 +1009,13 @@ impl Session {
                         .iter()
                         .find(|(key, _)| *key == sent_key)
                         .map(|(_, uid)| *uid);
-                    let retried = state
-                        .added
-                        .get(client_id)
-                        .copied()
+                    let is_retry = state
+                        .previous
+                        .as_ref()
+                        .is_some_and(|p| p.key.to_string() == key);
+                    let retried = is_retry
+                        .then(|| state.added.get(client_id).copied())
+                        .flatten()
                         .filter(|uid| snapshot.messages.iter().any(|m| m.uid == *uid));
                     let mut references = Vec::new();
                     let mut filed = None;
@@ -1264,9 +1271,9 @@ impl Session {
                     _ => {}
                 }
             }
-            if !added_now.is_empty() {
-                state.added = added_now;
-            }
+            state.added = added_now;
+        } else if base.key == state.current.key {
+            state.added.clear();
         }
         // Server -> phone changes.
         let Ok(Some(snapshot)) = mailbox.snapshot(folder) else {
@@ -1354,11 +1361,6 @@ impl Session {
                 sent += 1;
             }
             for message in visible.iter().filter(|m| rebuilt.contains(&m.uid)) {
-                // Not charged to the budget: a Change skipped here is never sent later.
-                if sent >= window {
-                    more = true;
-                    break;
-                }
                 let mut message = (*message).clone();
                 let _ = mailbox.load_body(folder, &mut message);
                 commands.push(
@@ -3601,13 +3603,17 @@ fn provision(request: Option<&Element>, state_root: &Path, device_dir: &Path) ->
         .and_then(|p| p.child("Provision:Policy"))
         .and_then(|p| p.child_text("Provision:PolicyKey"))
         .map(str::to_owned);
+    let ack_status = request
+        .and_then(|r| r.child("Provision:Policies"))
+        .and_then(|p| p.child("Provision:Policy"))
+        .and_then(|p| p.child_text("Provision:Status"));
     let mut policy = Element::new("Provision:Policy")
         .with(Element::text("Provision:PolicyType", policy_type))
         .with(Element::text("Provision:Status", "1"))
         .with(Element::text("Provision:PolicyKey", key.clone()));
     match acknowledged {
         // The device applied the policy it was sent.
-        Some(acked) if acked == key => {
+        Some(acked) if acked == key && ack_status == Some("1") => {
             if let Err(error) = std::fs::write(device_dir.join("policy_key"), &key) {
                 eprintln!("rmail: activesync could not store the policy key: {error}");
             }
@@ -4163,8 +4169,8 @@ fn meeting_request(parts: &[crate::mime::Part], version: u16) -> Option<Element>
     if let Some((_, _, stamp)) = get("DTSTAMP") {
         request.push(Element::text("Email:DTStamp", eas_time(stamp)));
     }
-    if let Some((_, params, end)) = get("DTEND").or_else(|| get("DTSTART")) {
-        request.push(Element::text("Email:EndTime", utc_time(&text, params, end)));
+    if let Some(end) = event_end_time(&text, &props) {
+        request.push(Element::text("Email:EndTime", end));
     }
     request.push(Element::text("Email:InstanceType", "0"));
     if let Some((_, _, place)) = get("LOCATION") {
@@ -4306,10 +4312,32 @@ fn props(text: &str, component: &str) -> Vec<(String, String, String)> {
             break;
         }
         if inside {
-            out.push((name, params, value));
+            let bare = name
+                .rsplit_once('.')
+                .map_or(name.as_str(), |(_, n)| n)
+                .to_owned();
+            out.push((bare, params, value));
         }
     }
     out
+}
+
+/// Event `EndTime` in compact UTC: uses `DTEND`, or computes from `DURATION`
+/// / all-day default via `freebusy::event_length`, falling back to `DTSTART`.
+fn event_end_time(text: &str, props: &[(String, String, String)]) -> Option<String> {
+    let get = |n: &str| props.iter().find(|(name, _, _)| name == n);
+    if let Some((_, params, end)) = get("DTEND") {
+        return Some(utc_time(text, params, end));
+    }
+    let (_, start_params, start_val) = get("DTSTART")?;
+    let event = crate::pim::Vevent::from_props(props.to_vec());
+    if let Some((start, utc)) = crate::pim::parse_ics(start_val)
+        && let Some(length) = crate::freebusy::event_length(text, &event)
+        && let Some(end_val) = length.end_value(text, &event, start, utc)
+    {
+        return Some(utc_time(text, start_params, &end_val));
+    }
+    Some(utc_time(text, start_params, start_val))
 }
 
 /// iCalendar time -> ActiveSync compact UTC (`20261113T100000Z`).
@@ -4420,11 +4448,8 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
                 utc_time(text, params, start),
             ));
         }
-        if let Some((_, params, end)) = get("DTEND").or_else(|| get("DTSTART")) {
-            data.push(Element::text(
-                "Calendar:EndTime",
-                utc_time(text, params, end),
-            ));
+        if let Some(end) = event_end_time(text, &props) {
+            data.push(Element::text("Calendar:EndTime", end));
         }
         data.push(Element::text(
             "Calendar:Subject",
@@ -4580,6 +4605,9 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
     }
     for (_, params, number) in props.iter().filter(|(n, _, _)| n == "TEL") {
         let params = params.to_ascii_uppercase();
+        if params.contains("FAX") {
+            continue;
+        }
         let name = if params.contains("CELL") {
             "Contacts:MobilePhoneNumber"
         } else if params.contains("WORK") {
@@ -4910,6 +4938,7 @@ fn merge_pim(stored: &str, fresh: &str, calendar: bool, only: Option<&[&str]>) -
             }
             let head = line.split(':').next().unwrap_or("").to_ascii_uppercase();
             let kind = match name.as_str() {
+                "TEL" if head.contains("FAX") => continue,
                 "TEL" if head.contains("CELL") => "TEL CELL".to_owned(),
                 "TEL" if head.contains("WORK") => "TEL WORK".to_owned(),
                 _ => name.clone(),
@@ -5419,7 +5448,9 @@ fn logical_lines(text: &str) -> Vec<String> {
 /// Upper-case property name, as `crate::pim::lines` reads it.
 fn prop_name(line: &str) -> String {
     let head = line.split(':').next().unwrap_or("");
-    head.split(';').next().unwrap_or("").to_ascii_uppercase()
+    let raw = head.split(';').next().unwrap_or("");
+    // Strip optional vCard property group prefix (e.g. `item1.TEL`).
+    raw.rsplit('.').next().unwrap_or(raw).to_ascii_uppercase()
 }
 
 /// `(BEGIN, END)` line indices of each VEVENT.
@@ -5525,7 +5556,37 @@ fn recurrence_from(rule: &str) -> Option<Element> {
     if let Some(count) = parts.get("COUNT").filter(|c| c.parse::<u32>().is_ok()) {
         recurrence.push(Element::text("Calendar:Occurrences", count.as_str()));
     }
+    if let Some(month_day) = parts
+        .get("BYMONTHDAY")
+        .and_then(|v| v.split(',').next())
+        .filter(|d| d.parse::<u32>().is_ok_and(|n| (1..=31).contains(&n)))
+    {
+        recurrence.push(Element::text("Calendar:DayOfMonth", month_day));
+    }
+    if let Some(month) = parts
+        .get("BYMONTH")
+        .and_then(|v| v.split(',').next())
+        .filter(|m| m.parse::<u32>().is_ok_and(|n| (1..=12).contains(&n)))
+    {
+        recurrence.push(Element::text("Calendar:MonthOfYear", month));
+    }
     if let Some(days) = parts.get("BYDAY") {
+        let first = days.split(',').next().unwrap_or("").trim();
+        let pos: String = first
+            .chars()
+            .take_while(|c| *c == '-' || *c == '+' || c.is_ascii_digit())
+            .collect();
+        let week = match pos.as_str() {
+            "1" | "+1" => Some("1"),
+            "2" | "+2" => Some("2"),
+            "3" | "+3" => Some("3"),
+            "4" | "+4" => Some("4"),
+            "5" | "+5" | "-1" => Some("5"),
+            _ => None,
+        };
+        if let Some(week) = week {
+            recurrence.push(Element::text("Calendar:WeekOfMonth", week));
+        }
         let mask: u8 = days
             .split(',')
             .filter_map(|d| {
@@ -5575,11 +5636,26 @@ fn rrule_from(recurrence: &Element) -> Option<String> {
             rule.push_str(&format!(";UNTIL={}T{}Z", &digits[..8], &digits[8..14]));
         }
     }
+    if let Ok(day) = text("Calendar:DayOfMonth").trim().parse::<u32>()
+        && (1..=31).contains(&day)
+    {
+        rule.push_str(&format!(";BYMONTHDAY={day}"));
+    }
+    if let Ok(month) = text("Calendar:MonthOfYear").trim().parse::<u32>()
+        && (1..=12).contains(&month)
+    {
+        rule.push_str(&format!(";BYMONTH={month}"));
+    }
     if let Ok(mask) = text("Calendar:DayOfWeek").trim().parse::<u8>() {
-        let days: Vec<&str> = WEEKDAYS
+        let prefix = match text("Calendar:WeekOfMonth").trim().parse::<u8>().ok() {
+            Some(5) => "-1".to_owned(),
+            Some(w @ 1..=4) => w.to_string(),
+            _ => String::new(),
+        };
+        let days: Vec<String> = WEEKDAYS
             .iter()
             .filter(|(_, bit)| mask & bit != 0)
-            .map(|(name, _)| *name)
+            .map(|(name, _)| format!("{prefix}{name}"))
             .collect();
         if !days.is_empty() {
             rule.push_str(&format!(";BYDAY={}", days.join(",")));
@@ -9727,5 +9803,74 @@ DTSTART;TZID=Europe/Vienna:20261102T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let binned = folder_files(&maildir.join(".Trash"));
         assert_eq!(binned.len(), 1);
         assert!(binned[0].contains("Subject: old bin"));
+    }
+
+    #[tokio::test]
+    async fn phase6_activesync_regressions() {
+        // #71: reject iCalendar/header metacharacters and whitespace.
+        assert!(valid_address("alice@example.test"));
+        for bad in [
+            "a@b.test;ROLE=CHAIR",
+            "a@b.test:mailto:c",
+            "a@b.test,c@d.test",
+            "a@b.test<x>",
+            "a b@example.test",
+            "\"a\"@example.test",
+        ] {
+            assert!(!valid_address(bad), "{bad}");
+        }
+        // #73: FAX skipped, grouped item1.TEL mapped cleanly.
+        let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\n\
+TEL;TYPE=FAX:+1000\r\nitem1.TEL;TYPE=WORK:+2000\r\nEND:VCARD\r\n";
+        let xml = pim_data(vcard, false, 160);
+        assert!(xml.child_text("Contacts:HomePhoneNumber").is_none());
+        assert_eq!(
+            xml.child_text("Contacts:BusinessPhoneNumber"),
+            Some("+2000")
+        );
+        // #68: DayOfMonth / MonthOfYear / WeekOfMonth round-trip.
+        let yearly = recurrence_from("FREQ=YEARLY;BYMONTH=5;BYMONTHDAY=12").unwrap();
+        assert_eq!(yearly.child_text("Calendar:MonthOfYear"), Some("5"));
+        assert_eq!(yearly.child_text("Calendar:DayOfMonth"), Some("12"));
+        let rrule = rrule_from(&yearly).unwrap();
+        assert!(rrule.contains("BYMONTH=5") && rrule.contains("BYMONTHDAY=12"));
+        let nth = recurrence_from("FREQ=MONTHLY;BYDAY=2TU").unwrap();
+        assert_eq!(nth.child_text("Calendar:WeekOfMonth"), Some("2"));
+        assert!(rrule_from(&nth).unwrap().contains("BYDAY=2TU"));
+        // #69: Provision Status != "1" never persists policy_key.
+        let root = tempfile::tempdir().unwrap();
+        let first = decoded(provision(None, root.path(), root.path())).await;
+        let key = first
+            .child("Provision:Policies")
+            .and_then(|p| p.child("Provision:Policy"))
+            .and_then(|p| p.child_text("Provision:PolicyKey"))
+            .unwrap()
+            .to_owned();
+        let rejected = Element::new("Provision:Provision").with(
+            Element::new("Provision:Policies").with(
+                Element::new("Provision:Policy")
+                    .with(Element::text(
+                        "Provision:PolicyType",
+                        "MS-EAS-Provisioning-WBXML",
+                    ))
+                    .with(Element::text("Provision:PolicyKey", key.as_str()))
+                    .with(Element::text("Provision:Status", "2")),
+            ),
+        );
+        let _ = provision(Some(&rejected), root.path(), root.path());
+        assert!(!root.path().join("policy_key").exists());
+        // #72: DURATION and all-day without DTEND compute real EndTime.
+        let dur_ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n\
+DTSTART:20261102T100000Z\r\nDURATION:PT90M\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert_eq!(
+            event_end_time(dur_ics, &props(dur_ics, "VEVENT")).as_deref(),
+            Some("20261102T113000Z")
+        );
+        let all_day = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n\
+DTSTART;VALUE=DATE:20261102\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert_eq!(
+            event_end_time(all_day, &props(all_day, "VEVENT")).as_deref(),
+            Some("20261103T000000Z")
+        );
     }
 }

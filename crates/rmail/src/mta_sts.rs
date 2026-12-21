@@ -17,12 +17,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::Bytes;
-use axum::http::{Request, header};
-use http_body_util::{BodyExt, Limited};
-use instant_acme::BodyWrapper;
-
-use crate::acme::HttpsClient;
 use crate::dns::DnsResolver;
 
 /// RFC 8461 §3.2 upper bound for `max_age` (about one year).
@@ -195,18 +189,15 @@ pub trait PolicySource: Send + Sync {
 }
 
 /// Production source: TXT via the outbound resolver, policy over HTTPS with
-/// webpki verification, a short timeout, a size limit and no redirects.
+/// webpki verification, SSRF IP vetting, a short timeout, a size limit and no
+/// redirects.
 pub struct HttpsPolicySource {
     resolver: Arc<dyn DnsResolver>,
-    client: HttpsClient,
 }
 
 impl HttpsPolicySource {
     pub fn new(resolver: Arc<dyn DnsResolver>) -> Result<Self, String> {
-        Ok(Self {
-            resolver,
-            client: crate::acme::https_client(None)?,
-        })
+        Ok(Self { resolver })
     }
 }
 
@@ -224,30 +215,94 @@ impl PolicySource for HttpsPolicySource {
 
     fn fetch<'a>(&'a self, domain: &'a str) -> StsFuture<'a, Option<String>> {
         Box::pin(async move {
-            let request = Request::builder()
-                .uri(format!("https://mta-sts.{domain}/.well-known/mta-sts.txt"))
-                .header(header::USER_AGENT, format!("rmail/{}", crate::VERSION))
-                .body(BodyWrapper::<Bytes>::default())
-                .ok()?;
-            let response = tokio::time::timeout(FETCH_TIMEOUT, self.client.request(request))
-                .await
-                .ok()?
-                .ok()?;
-            // Redirects are not followed (RFC 8461 §3.3): only a 200 counts.
-            if response.status().as_u16() != 200 {
-                return None;
-            }
-            let bytes = tokio::time::timeout(
-                FETCH_TIMEOUT,
-                Limited::new(response.into_body(), MAX_POLICY_BYTES).collect(),
-            )
-            .await
-            .ok()?
-            .ok()?
-            .to_bytes();
-            String::from_utf8(bytes.to_vec()).ok()
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let host = format!("mta-sts.{domain}");
+            let fetch = async {
+                let addresses = crate::imap_migration::vetted_addresses(&host, 443, false)
+                    .await
+                    .ok()?;
+                let tcp = tokio::net::TcpStream::connect(addresses.as_slice())
+                    .await
+                    .ok()?;
+                let config = crate::outbound_smtp::SmtpClient::webpki_tls().ok()?;
+                let name = rustls::pki_types::ServerName::try_from(host.clone()).ok()?;
+                let mut tls = tokio_rustls::TlsConnector::from(config)
+                    .connect(name, tcp)
+                    .await
+                    .ok()?;
+                let req = format!(
+                    "GET /.well-known/mta-sts.txt HTTP/1.1\r\nHost: {host}\r\n\
+                     User-Agent: rmail/{}\r\nConnection: close\r\n\r\n",
+                    crate::VERSION
+                );
+                tls.write_all(req.as_bytes()).await.ok()?;
+                tls.flush().await.ok()?;
+                let max_total = MAX_POLICY_BYTES + 16 * 1024;
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = tls.read(&mut chunk).await.ok()?;
+                    if read == 0 {
+                        break;
+                    }
+                    if raw.len() + read > max_total {
+                        return None;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                }
+                parse_http_200_body(&raw, MAX_POLICY_BYTES)
+            };
+            tokio::time::timeout(FETCH_TIMEOUT, fetch).await.ok()?
         })
     }
+}
+
+/// Extract the body of an HTTP 200 response (identity or chunked encoding),
+/// rejecting redirects, other statuses and bodies larger than `max_bytes`.
+fn parse_http_200_body(raw: &[u8], max_bytes: usize) -> Option<String> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..split]).ok()?;
+    let mut lines = head.split("\r\n");
+    let status = lines.next()?.split_whitespace().nth(1)?;
+    if status != "200" {
+        return None;
+    }
+    let chunked = lines.any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let rest = &raw[split + 4..];
+    let body = if chunked {
+        let mut out = Vec::new();
+        let mut at = 0;
+        loop {
+            let line_end = rest[at..].windows(2).position(|w| w == b"\r\n")?;
+            let size_str = std::str::from_utf8(&rest[at..at + line_end])
+                .ok()?
+                .split(';')
+                .next()?
+                .trim();
+            let size = usize::from_str_radix(size_str, 16).ok()?;
+            at += line_end + 2;
+            if size == 0 {
+                break;
+            }
+            if out.len().checked_add(size)? > max_bytes || at + size + 2 > rest.len() {
+                return None;
+            }
+            out.extend_from_slice(&rest[at..at + size]);
+            at += size + 2;
+        }
+        out
+    } else {
+        if rest.len() > max_bytes {
+            return None;
+        }
+        rest.to_vec()
+    };
+    String::from_utf8(body).ok()
 }
 
 struct Cached {
@@ -691,5 +746,26 @@ pub(crate) mod tests {
         assert!(sts.cached("first.test", 100).is_none());
         assert!(sts.cached("d1.test", 100).is_some());
         assert!(sts.cached("new.test", 100).is_some());
+    }
+
+    #[test]
+    fn http_200_body_decodes_identity_and_chunked_and_refuses_redirects() {
+        assert_eq!(
+            parse_http_200_body(b"HTTP/1.1 200 OK\r\n\r\nhello", 64).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            parse_http_200_body(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n3;ext\r\nbye\r\n0\r\n\r\n",
+                64
+            )
+            .as_deref(),
+            Some("hibye")
+        );
+        assert!(
+            parse_http_200_body(b"HTTP/1.1 301 Moved\r\nLocation: https://x/\r\n\r\n", 64)
+                .is_none()
+        );
+        assert!(parse_http_200_body(b"HTTP/1.1 200 OK\r\n\r\ntoolong", 3).is_none());
     }
 }

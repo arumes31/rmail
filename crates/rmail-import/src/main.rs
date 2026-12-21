@@ -1,5 +1,5 @@
 //! One-shot import of a legacy server data copy into rmail. Shipped as its
-//! own image so the server binary carries no SQLite.
+//! own image to keep legacy migration tooling out of the main server binary.
 
 use std::process::ExitCode;
 

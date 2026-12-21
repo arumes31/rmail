@@ -92,6 +92,8 @@ pub(super) fn forward_html(text: &str, original: &str) -> Option<String> {
 padding-top:8px;margin-bottom:16px\">{FORWARD_MARKER}<br>{}</div>",
         header.join("<br>")
     );
+    // Scrub active/navigation markup while keeping layout tags and cid: images.
+    let original = super::prefs::sanitize_forwarded_html(original);
     // ASCII lowercasing keeps byte offsets, so positions map back to `original`.
     let lower = original.to_ascii_lowercase();
     let body_end = lower
@@ -941,5 +943,26 @@ pub(super) fn remove_sent_copy(mailbox: &mut UserMailbox, id: &str) {
         if marked.is_ok() {
             let _ = mailbox.expunge("Sent", &[uid]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_html_sanitizes_original_markup() {
+        let text = format!("hi\n\n{FORWARD_MARKER}\nFrom: a@x.test\n\nbody");
+        let dirty = "<html><head><style>p{color:blue}</style><meta http-equiv=\"refresh\" content=\"0\"></head><body class=\"x\"><p onclick=\"evil()\">ok <img src=\"cid:logo1\"><a href=\"javascript:alert(1)\">x</a></p><form action=\"https://evil.test\"><script>alert(1)</script></form></body></html>";
+        let out = forward_html(&text, dirty).unwrap();
+        assert!(out.contains("<body class=\"x\">"));
+        assert!(out.contains("<style>p{color:blue}</style>"));
+        assert!(out.contains("<img src=\"cid:logo1\">"));
+        assert!(!out.contains("<script"));
+        assert!(!out.contains("alert(1)"));
+        assert!(!out.contains("<meta"));
+        assert!(!out.contains("<form"));
+        assert!(!out.contains("onclick="));
+        assert!(!out.contains("javascript:"));
     }
 }

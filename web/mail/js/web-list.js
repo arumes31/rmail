@@ -199,16 +199,21 @@ export function pageSize() {
   return state.threads ? 200 : PAGE;
 }
 
+let listSeq = 0;
+
 export async function loadMessages() {
+  const seq = ++listSeq;
+  const folder = state.folder;
   try {
     const data = await api(
-      `/mail/messages?folder=${encodeURIComponent(state.folder)}&offset=${state.offset}&limit=${pageSize()}`
+      `/mail/messages?folder=${encodeURIComponent(folder)}&offset=${state.offset}&limit=${pageSize()}`
     );
+    if (seq !== listSeq || folder !== state.folder) return;
     state.messages = data.messages;
     state.total = data.total;
     renderList();
   } catch (error) {
-    toast(error.message, "error");
+    if (seq === listSeq) toast(error.message, "error");
   }
 }
 
@@ -407,11 +412,14 @@ export function renderList() {
       if (loading || state.jumping || folder !== state.folder) return;
       loading = true;
       more.textContent = t("Loading…");
+      const seq = ++listSeq;
       const offset = state.offset + pageSize();
       const data = await api(
         `/mail/messages?folder=${encodeURIComponent(folder)}&offset=${offset}&limit=${pageSize()}`
-      ).catch((error) => toast(error.message, "error"));
-      if (data && folder === state.folder && !state.jumping) {
+      ).catch((error) => {
+        if (seq === listSeq) toast(error.message, "error");
+      });
+      if (data && seq === listSeq && folder === state.folder && !state.jumping) {
         state.offset = offset;
         state.messages = state.messages.concat(data.messages);
         renderList();

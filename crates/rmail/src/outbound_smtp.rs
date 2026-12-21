@@ -1997,14 +1997,11 @@ max_age: 600
         ))
         .unwrap();
         client.set_routes(Arc::new(std::sync::RwLock::new(routes)));
-        let statuses = deliver_job(
-            &client,
-            &resolver,
-            &job,
-            OutboundLimits::default(),
-            TlsPolicy::None,
-        )
-        .await;
+        let limits = OutboundLimits {
+            allow_local_targets: true,
+            ..OutboundLimits::default()
+        };
+        let statuses = deliver_job(&client, &resolver, &job, limits, TlsPolicy::None).await;
         assert_eq!(
             statuses[0].outcome,
             RecipientOutcome::Delivered,
@@ -2021,14 +2018,7 @@ max_age: 600
             ))
             .unwrap(),
         )));
-        let statuses = deliver_job(
-            &client,
-            &resolver,
-            &job,
-            OutboundLimits::default(),
-            TlsPolicy::None,
-        )
-        .await;
+        let statuses = deliver_job(&client, &resolver, &job, limits, TlsPolicy::None).await;
         assert_eq!(statuses[0].outcome, RecipientOutcome::Deferred);
     }
 

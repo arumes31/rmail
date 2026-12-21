@@ -109,6 +109,11 @@ impl FailureThrottle {
         let _ = self.auditor.set(auditor);
     }
 
+    /// True when the login auditor has banned `client`.
+    pub(crate) fn is_peer_blocked(&self, client: Option<IpAddr>) -> bool {
+        matches!((self.auditor.get(), client), (Some(auditor), Some(peer)) if auditor.is_blocked(peer))
+    }
+
     fn banned(&self, keys: &LoginKeys) -> bool {
         matches!((self.auditor.get(), keys.peer), (Some(auditor), Some(peer)) if auditor.is_blocked(peer))
     }
@@ -474,7 +479,7 @@ impl LoginKeys {
 static DEFAULT_DOMAIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 pub fn set_default_domain(domain: &str) {
-    let _ = DEFAULT_DOMAIN.set(domain.trim().to_ascii_lowercase());
+    let _ = DEFAULT_DOMAIN.set(domain.trim().trim_end_matches('.').to_ascii_lowercase());
 }
 
 /// Trimmed, lower-cased login; a bare login gets the default domain, as in

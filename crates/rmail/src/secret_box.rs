@@ -64,7 +64,7 @@ impl SecretBox {
 
     pub fn from_key_file(path: &Path) -> Result<Self, SecretError> {
         use std::io::Read as _;
-        let mut file = std::fs::File::open(path).map_err(|_| SecretError::NoKey)?;
+        let file = std::fs::File::open(path).map_err(|_| SecretError::NoKey)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -78,7 +78,9 @@ impl SecretBox {
             }
         }
         let mut raw = Zeroizing::new(Vec::new());
-        file.read_to_end(&mut raw).map_err(|_| SecretError::NoKey)?;
+        file.take(4096)
+            .read_to_end(&mut raw)
+            .map_err(|_| SecretError::NoKey)?;
         if raw.len() == 32 {
             return Self::from_key_bytes(&raw);
         }
@@ -197,7 +199,8 @@ pub async fn legacy_plaintext_with(
 ) -> Result<usize, &'static str> {
     Ok(crate::admin_users::legacy_totp(pool, key).await?
         + crate::relay_admin::legacy_passwords(pool, key).await?
-        + crate::jmap::legacy_vapid(pool, key).await?)
+        + crate::jmap::legacy_vapid(pool, key).await?
+        + crate::webmail::push::legacy_endpoints(pool, key).await?)
 }
 
 /// Open a stored value (sealed or legacy plaintext).

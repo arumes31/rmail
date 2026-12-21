@@ -773,12 +773,7 @@ fn impersonation_refused(method: &axum::http::Method, path: &str) -> bool {
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
-        .filter(|t| t.len() == 64)
+    crate::util::bearer_token(headers).filter(|t| t.len() == 64)
 }
 
 #[derive(Deserialize)]

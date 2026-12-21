@@ -397,13 +397,12 @@ pub fn evaluate(rules: &[Rule], facts: &MessageFacts<'_>) -> Outcome {
     };
     let mut outcome = Outcome::default();
     for rule in rules.iter().filter(|r| r.enabled) {
-        let restricts = !rule.stop
-            && rule.actions.iter().all(|action| {
-                matches!(
-                    action,
-                    Action::Reject { .. } | Action::Quarantine | Action::Junk
-                )
-            });
+        let restricts = rule.actions.iter().all(|action| {
+            matches!(
+                action,
+                Action::Reject { .. } | Action::Quarantine | Action::Junk
+            )
+        });
         if !rule
             .conditions
             .iter()
@@ -573,15 +572,28 @@ async fn load(pool: &PgPool) -> Result<Vec<Rule>, sqlx::Error> {
     Ok(rows
         .iter()
         .filter_map(|row| {
-            let conditions = serde_json::from_str(&row.get::<String, _>("conditions")).ok()?;
-            let actions = serde_json::from_str(&row.get::<String, _>("actions")).ok()?;
+            let id: i64 = row.get("id");
+            let conditions = match serde_json::from_str(&row.get::<String, _>("conditions")) {
+                Ok(conditions) => conditions,
+                Err(_) => {
+                    eprintln!("rmail: mail rule {id} skipped: invalid conditions JSON");
+                    return None;
+                }
+            };
+            let actions = match serde_json::from_str(&row.get::<String, _>("actions")) {
+                Ok(actions) => actions,
+                Err(_) => {
+                    eprintln!("rmail: mail rule {id} skipped: invalid actions JSON");
+                    return None;
+                }
+            };
             let applies_to = match row.get::<String, _>("applies_to").as_str() {
                 "outbound" => Direction::Outbound,
                 "all" => Direction::All,
                 _ => Direction::Inbound,
             };
             Some(Rule {
-                id: row.get("id"),
+                id,
                 name: row.get("name"),
                 priority: row.get("priority"),
                 enabled: row.get("enabled"),

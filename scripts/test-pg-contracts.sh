@@ -5,12 +5,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-PG_IMAGE=postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc
+PG_IMAGE=postgres:18-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
 PG_PORT=${PG_PORT:-55432}
 PG=rmail-contract-pg
 TESTS=${*:-"mailbox_admin_pg mx_pg admin_users_pg login_passdb_pg smtp_auth authority_entry_pg
   submission_limits_store_pg submission_relay_limits_pg passkeys_pg device_setup_pg
-  jmap_submission_pg instance_lock_pg webmail_push_pg jmap_push_pg"}
+  jmap_submission_pg instance_lock_pg webmail_push_pg jmap_push_pg imap_annotate_pg"}
 
 hex() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
 BOOT=$(hex) MIG=$(hex) APP=$(hex) DOV=$(hex)
