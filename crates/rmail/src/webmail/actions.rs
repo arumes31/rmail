@@ -94,7 +94,10 @@ pub(crate) fn move_and_learn(
 ) -> Result<(usize, Vec<u32>), MailboxError> {
     let class = learner.and_then(|_| crate::spam_learn::learn_class(from, to));
     let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
+    const MAX_LEARN_MESSAGE_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_LEARN_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
     let mut bodies = Vec::new();
+    let mut learned_bytes = 0u64;
     // A move keeps the file's unique name: that finds the messages in `to` again.
     let mut names = std::collections::HashSet::new();
     if let Some(snapshot) = mailbox.snapshot(from)? {
@@ -105,8 +108,11 @@ pub(crate) fn move_and_learn(
         {
             names.extend(message.source.as_deref().and_then(maildir_unique));
             if let Some(spam) = class
+                && message.size <= MAX_LEARN_MESSAGE_BYTES
+                && learned_bytes.saturating_add(message.size) <= MAX_LEARN_TOTAL_BYTES
                 && mailbox.load_body(from, &mut message).is_ok()
             {
+                learned_bytes = learned_bytes.saturating_add(message.raw.len() as u64);
                 bodies.push((spam, message.raw));
             }
         }

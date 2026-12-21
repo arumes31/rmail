@@ -312,6 +312,14 @@ async fn dns(inputs: &Inputs) -> Vec<Finding> {
         Ok(domains) if domains.is_empty() => {
             findings.push(finding("Domains", "warn", "no hosted domain").hint("Add a domain."))
         }
+        Ok(domains) if domains.len() as i64 >= MAX_DOMAINS => findings.push(
+            finding(
+                "Domains",
+                "warn",
+                format!("checked the first {MAX_DOMAINS} hosted domains only"),
+            )
+            .hint("More hosted domains exist than doctor inspects at once."),
+        ),
         Ok(_) => {}
         Err(()) => findings.push(finding("Domains", "warn", "the domain list cannot be read")),
     }
@@ -414,7 +422,7 @@ fn backup_finding(newest: Option<Duration>, interval: Duration, verify: Option<&
     };
     let mut status = if age > BACKUP_FAIL_AGE {
         "fail"
-    } else if age > interval * 2 {
+    } else if crate::ops_health::backup_overdue(Some(age), age, interval) {
         "warn"
     } else {
         "ok"
@@ -464,7 +472,7 @@ async fn queue(spool: Option<crate::queue_spool::QueueSpool>) -> Finding {
     let section = tokio::task::spawn_blocking(move || {
         crate::monitoring_snapshot::queue_section(
             &spool,
-            crate::queue_spool::QueuePolicy::default(),
+            crate::queue_service::policy_from_env().unwrap_or_default(),
             crate::util::unix_now(),
             crate::monitoring_snapshot::SnapshotLimits::default(),
         )
@@ -775,6 +783,7 @@ mod tests {
         let f = |age: Option<Duration>, verify| backup_finding(age, day, verify).status;
         assert_eq!(f(None, None), "warn");
         assert_eq!(f(Some(day / 2), None), "ok");
+        assert_eq!(f(Some(day + Duration::from_secs(3 * 3_600)), None), "warn");
         assert_eq!(f(Some(day * 3), None), "warn");
         assert_eq!(f(Some(day * 8), None), "fail");
         assert_eq!(f(Some(day / 2), Some("2026-12-01 OK rmail-20261201")), "ok");

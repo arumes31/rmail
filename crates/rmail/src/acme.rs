@@ -64,8 +64,17 @@ const MAX_ERROR_CHARS: usize = 300;
 const RENEW_COOLDOWN_SECS: u64 = 10 * 60;
 
 /// HTTP client for the ACME CA and DNS provider APIs: webpki roots plus an
-/// optional extra CA bundle (for a test CA such as Pebble).
+/// optional extra CA bundle (for a test CA such as Pebble). Enforces HTTPS.
 pub fn https_client(ca_bundle: Option<&Path>) -> Result<HttpsClient, String> {
+    build_client(ca_bundle, true)
+}
+
+#[cfg(test)]
+pub(crate) fn http_or_https_client(ca_bundle: Option<&Path>) -> Result<HttpsClient, String> {
+    build_client(ca_bundle, false)
+}
+
+fn build_client(ca_bundle: Option<&Path>, https_only: bool) -> Result<HttpsClient, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = ca_bundle {
@@ -83,11 +92,12 @@ pub fn https_client(ca_bundle: Option<&Path>) -> Result<HttpsClient, String> {
             .map_err(|_| "TLS client configuration failed".to_owned())?
             .with_root_certificates(roots)
             .with_no_client_auth();
-    let connector = HttpsConnectorBuilder::new()
-        .with_tls_config(config)
-        .https_or_http()
-        .enable_http1()
-        .build();
+    let builder = HttpsConnectorBuilder::new().with_tls_config(config);
+    let connector = if https_only {
+        builder.https_only().enable_http1().build()
+    } else {
+        builder.https_or_http().enable_http1().build()
+    };
     Ok(Client::builder(TokioExecutor::new()).build(connector))
 }
 
@@ -345,8 +355,8 @@ impl AcmeManager {
 
     pub fn status_json(&self) -> serde_json::Value {
         let runtime = self.lock_status().clone();
-        let not_after = rmail_tls::certificate_not_after(&self.files.cert_file).ok();
-        let names = rmail_tls::certificate_dns_names(&self.files.cert_file).unwrap_or_default();
+        let (not_after, names) = rmail_tls::certificate_not_after_and_names(&self.files.cert_file)
+            .map_or((None, Vec::new()), |(t, n)| (Some(t), n));
         let not_after_secs = not_after
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
@@ -383,8 +393,8 @@ impl AcmeManager {
     pub async fn check(&self, force: bool) -> Result<CheckOutcome, String> {
         let _guard = self.issuing.lock().await;
         let now = SystemTime::now();
-        let not_after = rmail_tls::certificate_not_after(&self.files.cert_file).ok();
-        let names = rmail_tls::certificate_dns_names(&self.files.cert_file).unwrap_or_default();
+        let (not_after, names) = rmail_tls::certificate_not_after_and_names(&self.files.cert_file)
+            .map_or((None, Vec::new()), |(t, n)| (Some(t), n));
         let reason = if force {
             Some("renewal requested by an administrator")
         } else {
@@ -896,5 +906,15 @@ mod tests {
         assert!(manager.trigger());
         // A second click right after is refused: one queued renewal only.
         assert!(!manager.trigger());
+    }
+
+    #[tokio::test]
+    async fn https_client_rejects_plain_http_urls() {
+        let client = https_client(None).unwrap();
+        let req = Request::builder()
+            .uri("http://127.0.0.1:9/")
+            .body(BodyWrapper::<Bytes>::default())
+            .unwrap();
+        assert!(client.request(req).await.is_err());
     }
 }

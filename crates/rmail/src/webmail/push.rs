@@ -15,12 +15,21 @@ use super::*;
 
 /// Browsers one account may register.
 pub const MAX_DEVICES: i64 = 10;
+/// Consecutive delivery failures before a dead subscription is dropped.
+const MAX_FAILURES: i32 = 20;
+const SECRET_CONTEXT: &str = "webmail-push-endpoint";
 /// How often the pass looks at the subscribed INBOXes.
 const POLL: Duration = Duration::from_secs(15);
 /// Push POSTs in flight at once, server-wide.
 const MAX_POSTS: usize = 8;
 /// RFC 8030 TTL: a "new mail" ping older than an hour is not worth showing.
 const TTL_SECONDS: u32 = 3600;
+
+/// Lowercase hex SHA-256 of the plaintext push endpoint (primary key).
+pub fn endpoint_hash(endpoint: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, endpoint.as_bytes());
+    crate::util::hex(digest.as_ref())
+}
 
 /// Register `endpoint` for `address`; false when the account already has
 /// [`MAX_DEVICES`] others, or is no mailbox (any more).
@@ -47,18 +56,23 @@ pub async fn subscribe(
     if !exists {
         return Ok(false);
     }
+    let hash = endpoint_hash(endpoint);
+    let sealed = crate::secret_box::seal(SECRET_CONTEXT, endpoint)
+        .map_err(|_| sqlx::Error::Protocol("push endpoint could not be sealed".into()))?;
     let subscribed = sqlx::query_scalar(
         "WITH added AS (\
-           INSERT INTO rmail.webmail_push_subscriptions (address, endpoint) \
-           SELECT $1, $2 WHERE (SELECT count(*) FROM rmail.webmail_push_subscriptions \
-                                WHERE address = $1) < $3 \
-           ON CONFLICT (address, endpoint) DO NOTHING RETURNING 1) \
+           INSERT INTO rmail.webmail_push_subscriptions (address, endpoint, endpoint_hash) \
+           SELECT $1, $2, $4 WHERE (SELECT count(*) FROM rmail.webmail_push_subscriptions \
+                                    WHERE address = $1) < $3 \
+           ON CONFLICT (address, endpoint_hash) DO NOTHING RETURNING 1) \
          SELECT EXISTS (SELECT 1 FROM added) OR EXISTS (\
-           SELECT 1 FROM rmail.webmail_push_subscriptions WHERE address = $1 AND endpoint = $2)",
+           SELECT 1 FROM rmail.webmail_push_subscriptions \
+           WHERE address = $1 AND endpoint_hash = $4)",
     )
     .bind(address)
-    .bind(endpoint)
+    .bind(sealed)
     .bind(MAX_DEVICES)
+    .bind(hash)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -70,24 +84,66 @@ pub async fn unsubscribe(
     address: &str,
     endpoint: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM rmail.webmail_push_subscriptions WHERE address = $1 AND endpoint = $2")
-        .bind(address)
-        .bind(endpoint)
-        .execute(pool)
-        .await
-        .map(drop)
+    sqlx::query(
+        "DELETE FROM rmail.webmail_push_subscriptions WHERE address = $1 AND endpoint_hash = $2",
+    )
+    .bind(address)
+    .bind(endpoint_hash(endpoint))
+    .execute(pool)
+    .await
+    .map(drop)
 }
 
 /// The account's devices not pushed to in the last minute, marked pushed now.
 pub async fn claim(pool: &sqlx::PgPool, address: &str) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
+    let rows: Vec<String> = sqlx::query_scalar(
         "UPDATE rmail.webmail_push_subscriptions SET last_push = now() \
-         WHERE address = $1 AND (last_push IS NULL OR last_push < now() - interval '1 minute') \
+         WHERE address = $1 AND failures < $2 \
+           AND (last_push IS NULL OR last_push < now() - interval '1 minute') \
          RETURNING endpoint",
     )
     .bind(address)
+    .bind(MAX_FAILURES)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|stored| crate::secret_box::open(SECRET_CONTEXT, &stored).ok())
+        .collect())
+}
+
+/// Count (and with `key`, seal) legacy plaintext webmail push endpoints.
+pub(crate) async fn legacy_endpoints(
+    pool: &sqlx::PgPool,
+    key: Option<&crate::secret_box::SecretBox>,
+) -> Result<usize, &'static str> {
+    let database = |_| "the database is unavailable";
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT address, endpoint_hash, endpoint FROM rmail.webmail_push_subscriptions \
+         WHERE endpoint NOT LIKE 'v1:%'",
+    )
     .fetch_all(pool)
     .await
+    .map_err(database)?;
+    if let Some(key) = key {
+        for (address, hash, plain) in &rows {
+            let sealed = key
+                .seal(SECRET_CONTEXT, plain)
+                .map_err(|_| "a secret could not be sealed")?;
+            sqlx::query(
+                "UPDATE rmail.webmail_push_subscriptions SET endpoint = $3 \
+                 WHERE address = $1 AND endpoint_hash = $2 AND endpoint = $4",
+            )
+            .bind(address)
+            .bind(hash)
+            .bind(sealed)
+            .bind(plain)
+            .execute(pool)
+            .await
+            .map_err(database)?;
+        }
+    }
+    Ok(rows.len())
 }
 
 /// What a push's answer means for its subscription.
@@ -113,25 +169,49 @@ pub async fn record(
     endpoint: &str,
     outcome: Outcome,
 ) -> Result<(), sqlx::Error> {
-    let sql = match outcome {
-        Outcome::Delivered => {
+    let hash = endpoint_hash(endpoint);
+    match outcome {
+        Outcome::Delivered => sqlx::query(
             "UPDATE rmail.webmail_push_subscriptions SET last_ok = now(), failures = 0 \
-             WHERE address = $1 AND endpoint = $2"
-        }
-        Outcome::Gone => {
-            "DELETE FROM rmail.webmail_push_subscriptions WHERE address = $1 AND endpoint = $2"
-        }
-        Outcome::Failed => {
-            "UPDATE rmail.webmail_push_subscriptions SET failures = failures + 1 \
-             WHERE address = $1 AND endpoint = $2"
-        }
-    };
-    sqlx::query(sql)
+                 WHERE address = $1 AND endpoint_hash = $2",
+        )
         .bind(address)
-        .bind(endpoint)
+        .bind(hash)
         .execute(pool)
         .await
-        .map(drop)
+        .map(drop),
+        Outcome::Gone => sqlx::query(
+            "DELETE FROM rmail.webmail_push_subscriptions \
+                 WHERE address = $1 AND endpoint_hash = $2",
+        )
+        .bind(address)
+        .bind(hash)
+        .execute(pool)
+        .await
+        .map(drop),
+        Outcome::Failed => {
+            let failures: Option<i32> = sqlx::query_scalar(
+                "UPDATE rmail.webmail_push_subscriptions SET failures = failures + 1 \
+                 WHERE address = $1 AND endpoint_hash = $2 RETURNING failures",
+            )
+            .bind(address)
+            .bind(&hash)
+            .fetch_optional(pool)
+            .await?;
+            if failures.is_some_and(|n| n >= MAX_FAILURES) {
+                sqlx::query(
+                    "DELETE FROM rmail.webmail_push_subscriptions \
+                     WHERE address = $1 AND endpoint_hash = $2",
+                )
+                .bind(address)
+                .bind(hash)
+                .execute(pool)
+                .await
+                .map(drop)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Header lines of a payload-less push to `endpoint`.
@@ -174,10 +254,16 @@ impl WebmailState {
         };
         let state = self.clone();
         tokio::spawn(async move {
-            let contact = format!(
-                "mailto:postmaster@{}",
-                state.authserv.as_deref().unwrap_or("localhost")
-            );
+            let contact = std::env::var("JMAP_PUSH_CONTACT")
+                .ok()
+                .map(|c| c.trim().to_owned())
+                .filter(|c| c.starts_with("mailto:") || c.starts_with("https://"))
+                .unwrap_or_else(|| {
+                    format!(
+                        "mailto:postmaster@{}",
+                        state.authserv.as_deref().unwrap_or("localhost")
+                    )
+                });
             let mut vapid = None;
             let slots = Arc::new(tokio::sync::Semaphore::new(MAX_POSTS));
             // Per address: the INBOX mark last seen (none yet: no push).
@@ -217,18 +303,21 @@ impl WebmailState {
                     if !new_mail {
                         continue;
                     }
-                    // Each POST in its own task (at most MAX_POSTS at once, each
-                    // bounded by post_https's 10 s): a slow push service never
-                    // delays other accounts or the next pass.
+                    // Acquire a slot before claiming/spawning so slow push services
+                    // never queue unbounded tasks past the cooldown.
+                    if slots.available_permits() == 0 {
+                        continue;
+                    }
                     for endpoint in claim(&pool, &address).await.unwrap_or_default() {
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            break;
+                        };
                         let Some(headers) = push_headers(vapid, &contact, &endpoint) else {
                             continue;
                         };
-                        let (pool, address, slots) = (pool.clone(), address.clone(), slots.clone());
+                        let (pool, address) = (pool.clone(), address.clone());
                         tokio::spawn(async move {
-                            let Ok(_slot) = slots.acquire_owned().await else {
-                                return;
-                            };
+                            let _slot = slot;
                             let answer =
                                 crate::alerting::post_https(&endpoint, &headers, b"").await;
                             let _ = record(&pool, &address, &endpoint, outcome(&answer)).await;
@@ -276,10 +365,10 @@ pub async fn registered(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM rmail.webmail_push_subscriptions \
-         WHERE address = $1 AND endpoint = $2)",
+         WHERE address = $1 AND endpoint_hash = $2)",
     )
     .bind(address)
-    .bind(endpoint)
+    .bind(endpoint_hash(endpoint))
     .fetch_one(pool)
     .await
 }
@@ -361,6 +450,18 @@ mod tests {
         assert_eq!(outcome(&Ok(404)), Outcome::Gone);
         assert_eq!(outcome(&Ok(429)), Outcome::Failed);
         assert_eq!(outcome(&Err("timeout".into())), Outcome::Failed);
+    }
+
+    #[test]
+    fn endpoint_hash_is_stable_sha256_hex() {
+        let h = endpoint_hash("https://push.example.net/send/0");
+        assert_eq!(h.len(), 64);
+        assert!(
+            h.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert_eq!(h, endpoint_hash("https://push.example.net/send/0"));
+        assert_ne!(h, endpoint_hash("https://push.example.net/send/1"));
     }
 
     #[tokio::test]

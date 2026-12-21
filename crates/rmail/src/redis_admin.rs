@@ -191,10 +191,11 @@ const DEL_BATCH: usize = 500;
 const SCAN_COUNT: usize = 500;
 
 /// Concrete RESP adapter reusing the bounded stats client conventions: one TCP
-/// connection per flush, no AUTH (matching the local stats exporter), no shell.
+/// connection per flush, optional AUTH (`REDIS_ADMIN_PASSWORD`), no shell.
 pub struct RedisFlushClient {
     address: SocketAddr,
     timeout: Duration,
+    password: Option<String>,
 }
 
 impl RedisFlushClient {
@@ -213,37 +214,49 @@ impl RedisFlushClient {
             .into_iter()
             .next()
             .ok_or(RedisAdminError::Unavailable)?;
-        Ok(Self { address, timeout })
+        Ok(Self {
+            address,
+            timeout,
+            password: None,
+        })
+    }
+
+    pub fn with_password(mut self, password: Option<String>) -> Self {
+        self.password = password.filter(|p| !p.is_empty());
+        self
     }
 
     pub fn address(&self) -> SocketAddr {
         self.address
     }
 
-    async fn connect(&self) -> Result<TcpStream, RedisAdminError> {
-        let stream = timeout_at(
-            Instant::now() + self.timeout,
-            TcpStream::connect(self.address),
-        )
-        .await
-        .map_err(|_| RedisAdminError::Timeout)?
-        .map_err(|_| RedisAdminError::Unavailable)?;
+    async fn connect(&self, deadline: Instant) -> Result<TcpStream, RedisAdminError> {
+        let mut stream = timeout_at(deadline, TcpStream::connect(self.address))
+            .await
+            .map_err(|_| RedisAdminError::Timeout)?
+            .map_err(|_| RedisAdminError::Unavailable)?;
         if stream.set_nodelay(true).is_err() {
             return Err(RedisAdminError::Unavailable);
+        }
+        if let Some(password) = &self.password {
+            match Self::command(&mut stream, &[b"AUTH", password.as_bytes()], deadline).await? {
+                Resp::Ok => {}
+                _ => return Err(RedisAdminError::Unavailable),
+            }
         }
         Ok(stream)
     }
 
     async fn command(
         stream: &mut TcpStream,
-        parts: &[&str],
+        parts: &[&[u8]],
         deadline: Instant,
     ) -> Result<Resp, RedisAdminError> {
         let mut out = Vec::with_capacity(128);
         out.extend_from_slice(format!("*{}\r\n", parts.len()).as_bytes());
         for part in parts {
             out.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
-            out.extend_from_slice(part.as_bytes());
+            out.extend_from_slice(part);
             out.extend_from_slice(b"\r\n");
         }
         match timeout_at(deadline, stream.write_all(&out)).await {
@@ -261,7 +274,8 @@ impl RedisFlushClient {
         deadline: Instant,
     ) -> Result<u64, RedisAdminError> {
         let pattern = format!("{prefix}*");
-        let mut cursor = "0".to_owned();
+        let count = SCAN_COUNT.to_string();
+        let mut cursor = b"0".to_vec();
         let mut pages = 0usize;
         let mut removed = 0u64;
         loop {
@@ -272,12 +286,12 @@ impl RedisFlushClient {
             let reply = Self::command(
                 stream,
                 &[
-                    "SCAN",
+                    b"SCAN",
                     &cursor,
-                    "MATCH",
-                    &pattern,
-                    "COUNT",
-                    &SCAN_COUNT.to_string(),
+                    b"MATCH",
+                    pattern.as_bytes(),
+                    b"COUNT",
+                    count.as_bytes(),
                 ],
                 deadline,
             )
@@ -293,22 +307,19 @@ impl RedisFlushClient {
                 _ => return Err(RedisAdminError::Unavailable),
             };
             cursor = match items.pop() {
-                Some(Resp::Bulk(bytes)) => {
-                    String::from_utf8(bytes).map_err(|_| RedisAdminError::Unavailable)?
-                }
+                Some(Resp::Bulk(bytes)) => bytes,
                 _ => return Err(RedisAdminError::Unavailable),
             };
             if !keys.is_empty() {
                 if removed as usize + keys.len() > MAX_KEYS {
                     return Err(RedisAdminError::Unavailable);
                 }
-                let mut batch: Vec<String> = Vec::with_capacity(keys.len().min(DEL_BATCH));
+                let mut batch: Vec<Vec<u8>> = Vec::with_capacity(keys.len().min(DEL_BATCH));
                 for key in keys {
                     let Resp::Bulk(bytes) = key else {
                         return Err(RedisAdminError::Unavailable);
                     };
-                    let key = String::from_utf8(bytes).map_err(|_| RedisAdminError::Unavailable)?;
-                    batch.push(key);
+                    batch.push(bytes);
                     if batch.len() == DEL_BATCH {
                         removed += del_batch(stream, &batch, deadline).await?;
                         batch.clear();
@@ -318,7 +329,7 @@ impl RedisFlushClient {
                     removed += del_batch(stream, &batch, deadline).await?;
                 }
             }
-            if cursor == "0" {
+            if cursor == b"0" {
                 break;
             }
         }
@@ -328,13 +339,13 @@ impl RedisFlushClient {
 
 async fn del_batch(
     stream: &mut TcpStream,
-    batch: &[String],
+    batch: &[Vec<u8>],
     deadline: Instant,
 ) -> Result<u64, RedisAdminError> {
-    let mut parts: Vec<&str> = Vec::with_capacity(batch.len() + 1);
-    parts.push("DEL");
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(batch.len() + 1);
+    parts.push(b"DEL");
     for key in batch {
-        parts.push(key);
+        parts.push(key.as_slice());
     }
     match RedisFlushClient::command(stream, &parts, deadline).await? {
         Resp::Integer(n) if n >= 0 => Ok(n as u64),
@@ -348,10 +359,10 @@ impl RedisAdmin for RedisFlushClient {
             let deadline = Instant::now()
                 .checked_add(self.timeout)
                 .ok_or(RedisAdminError::Timeout)?;
-            let mut stream = self.connect().await?;
+            let mut stream = self.connect(deadline).await?;
             match scope {
                 FlushScope::All => {
-                    match RedisFlushClient::command(&mut stream, &["FLUSHDB"], deadline).await? {
+                    match RedisFlushClient::command(&mut stream, &[b"FLUSHDB"], deadline).await? {
                         Resp::Ok => Ok(1),
                         _ => Err(RedisAdminError::Unavailable),
                     }
@@ -630,7 +641,7 @@ mod tests {
             stream.read_exact(&mut bytes).await.unwrap();
             let mut crlf = [0u8; 2];
             stream.read_exact(&mut crlf).await.unwrap();
-            parts.push(String::from_utf8(bytes).unwrap());
+            parts.push(String::from_utf8_lossy(&bytes).into_owned());
         }
         parts.join(" ")
     }
@@ -783,5 +794,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn adapter_supports_auth_and_binary_keys() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let auth = read_command(&mut stream).await;
+            stream.write_all(b"+OK\r\n").await.unwrap();
+            let scan = read_command(&mut stream).await;
+            stream
+                .write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$4\r\nk\xff\xfe!\r\n")
+                .await
+                .unwrap();
+            let del = read_command(&mut stream).await;
+            stream.write_all(b":1\r\n").await.unwrap();
+            (auth, scan, del)
+        });
+        let client = connect_client(address, Duration::from_secs(1))
+            .await
+            .with_password(Some("secret".into()));
+        assert_eq!(client.flush(FlushScope::Prefix("k".into())).await, Ok(1));
+        let (auth, scan, del) = server.await.unwrap();
+        assert_eq!(auth, "AUTH secret");
+        assert_eq!(scan, "SCAN 0 MATCH k* COUNT 500");
+        assert!(del.starts_with("DEL "));
     }
 }

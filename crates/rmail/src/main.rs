@@ -980,7 +980,8 @@ async fn serve() -> Result<(), String> {
                             Duration::from_secs(10),
                         )
                         .await
-                        .map_err(|_| "cannot resolve REDIS_ADMIN_URL")?;
+                        .map_err(|_| "cannot resolve REDIS_ADMIN_URL")?
+                        .with_password(std::env::var("REDIS_ADMIN_PASSWORD").ok());
                         Some(std::sync::Arc::new(client))
                     }
                     Err(_) => None,
@@ -1264,6 +1265,7 @@ async fn serve() -> Result<(), String> {
             // Optional scheduled file backups into BACKUP_DIR (BACKUP_KEEP retention).
             let backup_interval = match std::env::var("BACKUP_INTERVAL_HOURS") {
                 Err(_) => None,
+                Ok(hours) if hours.trim().is_empty() => None,
                 Ok(hours) => match hours.trim().parse::<u64>() {
                     Ok(hours @ 1..=720) if std::env::var_os("BACKUP_DIR").is_some() => {
                         Some(Duration::from_secs(hours * 3600))

@@ -780,6 +780,23 @@ fn create_one(
     let expires = session_capped(context, expires);
     let types = types_arg(item.get("types")).map_err(|text| bad(text, "types"))?;
     let unavailable = || set_error("forbidden", "the database is unavailable", &[]);
+    // Check the per-account cap before burning create quota or doing DNS lookups.
+    let existing: i64 = block_on(
+        sqlx::query_scalar(
+            "SELECT count(*) FROM rmail.jmap_push_subscriptions \
+             WHERE address = $1 AND expires_at > clock_timestamp()",
+        )
+        .bind(&context.address)
+        .fetch_one(pool),
+    )
+    .map_err(|_| unavailable())?;
+    if existing >= MAX_PER_ADDRESS {
+        return Err(set_error(
+            "overQuota",
+            "too many push subscriptions for this account",
+            &[],
+        ));
+    }
     // Counted in PostgreSQL (every instance), in fixed hourly windows.
     let creates: i32 = block_on(
         sqlx::query_scalar(
@@ -821,8 +838,10 @@ fn create_one(
         .map(|(_, text)| crate::secret_box::seal(SECRET_CONTEXT, text))
         .transpose()
         .map_err(|_| unavailable())?;
-    let stored = block_on(
-        sqlx::query(
+    let stored = block_on(async {
+        let mut tx = pool.begin().await?;
+        crate::mailbox_admin::lock_address(&mut tx, &context.address.to_ascii_lowercase()).await?;
+        let result = sqlx::query(
             "INSERT INTO rmail.jmap_push_subscriptions
                 (id, address, device_client_id, url, keys, verification_code, types,
                  expires_at, credential)
@@ -840,8 +859,11 @@ fn create_one(
         .bind(expires as f64)
         .bind(MAX_PER_ADDRESS)
         .bind(credential)
-        .execute(pool),
-    )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(result)
+    })
     .map_err(|_| unavailable())?;
     if stored.rows_affected() != 1 {
         return Err(set_error(
@@ -1030,6 +1052,21 @@ impl JmapState {
         }
         lock(&self.push.seen).retain(|address, _| by_address.contains_key(address));
         for (address, subscriptions) in by_address {
+            let Some((user, domain)) = address.split_once('@') else {
+                continue;
+            };
+            let Ok(path) = crate::user_mailbox::user_maildir_path(
+                &self.webmail.mail_root,
+                &crate::imap::AuthenticatedUser {
+                    username: user.to_owned(),
+                    domain: Some(domain.to_owned()),
+                },
+            ) else {
+                continue;
+            };
+            if !path.is_dir() {
+                continue;
+            }
             let Ok(mailbox) = self.webmail.open_address(&address) else {
                 continue;
             };

@@ -612,7 +612,7 @@ mod tests {
     }
 
     fn client() -> HttpsClient {
-        super::super::https_client(None).unwrap()
+        super::super::http_or_https_client(None).unwrap()
     }
 
     fn seen(log: &Arc<Mutex<Vec<Seen>>>) -> Vec<Seen> {
