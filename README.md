@@ -207,6 +207,8 @@ Every variable is documented in
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+node scripts/check-webmail-i18n.js
+node scripts/check-adm-i18n.js
 sh scripts/test-ui.sh          # Playwright browser tests in the device lab
 ```
 

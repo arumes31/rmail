@@ -137,10 +137,11 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   other peer with `554` at connect. It is required unless `LMTP_BIND` is a
   loopback address (startup fails without it): LMTP mail skips the spam and
   virus scanners, sender lists and mail rules.
-- **`SRS_HASH_MIN`** (4 to 8, default 4): the shortest hash accepted in a
+- **`SRS_HASH_MIN`** (4 to 8, default 8): the shortest hash accepted in a
   bounce to one of our SRS addresses. New addresses are signed with 8
-  characters; releases before this one signed with 4. Set it to 8 once
-  21 days (the SRS lifetime) have passed since the upgrade.
+  characters; releases before this one signed with 4. Set it to 4 temporarily
+  for 21 days (the SRS lifetime) if upgrading directly from a release that
+  signed with 4.
 - **Connection limits per client** apply per address; an IPv6 /64 together may use 4 times the per-address limit.
 - **Admin-wide allow entries**: an IP or network entry lowers the spam score
   and skips greylisting. A sender or domain entry matches the envelope
