@@ -716,7 +716,7 @@ async fn serve() -> Result<(), String> {
             &config.mail_hostname,
             std::sync::Arc::new(rmail::passkeys::PgPasskeys::new(pool.clone())),
         ) {
-            Ok(service) => Some(std::sync::Arc::new(service)),
+            Ok(service) => Some(std::sync::Arc::new(service.with_pool(pool.clone()))),
             Err(error) => {
                 eprintln!("rmail: passkey sign-in disabled: {error}");
                 None
@@ -1331,15 +1331,46 @@ async fn serve() -> Result<(), String> {
                             backups.router()
                         })
                         .unwrap_or_default(),
-                )
-                .merge(
-                    std::sync::Arc::new(rmail::relay_admin::RelayAdmin::new(
-                        pool.clone(),
-                        smtp_routes.clone(),
-                        gate_authorizer.clone(),
-                    ))
-                    .router(),
                 );
+            let admin_router = admin_router.merge(
+                std::sync::Arc::new(rmail::relay_admin::RelayAdmin::new(
+                    pool.clone(),
+                    smtp_routes.clone(),
+                    gate_authorizer.clone(),
+                ))
+                .router(),
+            );
+            // Keep runtime admin settings synced across instances sharing Postgres.
+            services.spawn({
+                let pool = pool.clone();
+                let maintenance = maintenance.clone();
+                let checks = connection_checks.clone();
+                let greylist = greylist.clone();
+                let url_policy = url_policy.clone();
+                let remote_domains = remote_domains.clone();
+                let smtp_routes = smtp_routes.clone();
+                let mut stop = stop.subscribe();
+                async move {
+                    loop {
+                        tokio::select! {
+                            changed = stop.changed() => {
+                                if changed.is_err() || *stop.borrow() {
+                                    return Ok(());
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                        }
+                        rmail::admin_ops::load(&pool, &maintenance).await;
+                        rmail::admin_settings::load_karma(&pool, &checks).await;
+                        greylist.load().await;
+                        url_policy.load().await;
+                        remote_domains.load().await;
+                        if let Err(error) = rmail::relay_admin::load(&pool, &smtp_routes).await {
+                            eprintln!("rmail: periodic relay route reload failed: {error}");
+                        }
+                    }
+                }
+            });
             let admin_router = admin_router.merge(
                 std::sync::Arc::new(rmail::admin_audit::AuditAdminState::new(
                     pool.clone(),

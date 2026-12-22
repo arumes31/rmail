@@ -56,15 +56,55 @@ struct SprayHit {
 }
 
 /// Recent login failures and recent successful clients.
+/// shortcut: spray counts are per instance (multi-instance threshold scales by replica count).
 #[derive(Debug, Default)]
 struct Spray {
     /// (at, client, account), oldest first.
     failures: VecDeque<(u64, IpAddr, String)>,
+    /// client -> (account -> live failure count in `failures`).
+    client_accounts: std::collections::HashMap<IpAddr, std::collections::HashMap<String, u32>>,
+    /// account -> live failure count in `failures`.
+    account_counts: std::collections::HashMap<String, u32>,
     /// Client -> (last successful login, last time that was written to the database).
     known: std::collections::HashMap<IpAddr, (u64, u64)>,
 }
 
 impl Spray {
+    fn dec(&mut self, ip: IpAddr, account: &str) {
+        if let Some(accounts) = self.client_accounts.get_mut(&ip) {
+            if let Some(count) = accounts.get_mut(account) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    accounts.remove(account);
+                }
+            }
+            if accounts.is_empty() {
+                self.client_accounts.remove(&ip);
+            }
+        }
+        if let Some(count) = self.account_counts.get_mut(account) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.account_counts.remove(account);
+            }
+        }
+    }
+
+    fn remove_clients(&mut self, clients: &std::collections::HashSet<IpAddr>) {
+        let mut removed = Vec::new();
+        self.failures.retain(|(_, ip, account)| {
+            if clients.contains(ip) {
+                removed.push((*ip, account.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (ip, account) in removed {
+            self.dec(ip, &account);
+        }
+    }
+
     fn known(&self, client: IpAddr, now: u64) -> bool {
         self.known
             .get(&client)
@@ -75,7 +115,10 @@ impl Spray {
     /// stored last success is older than [`KNOWN_WRITE_SECS`] (or was never
     /// confirmed), so the persisted 30 days start at most that much early.
     fn success(&mut self, client: IpAddr, now: u64) -> bool {
-        self.failures.retain(|(_, ip, _)| *ip != client);
+        if self.client_accounts.contains_key(&client) {
+            let set = std::collections::HashSet::from([client]);
+            self.remove_clients(&set);
+        }
         let written = self.known.get(&client).map_or(0, |(_, written)| *written);
         let write = written == 0 || now.saturating_sub(written) >= KNOWN_WRITE_SECS;
         if self.known.len() >= KNOWN_CLIENTS && !self.known.contains_key(&client) {
@@ -108,50 +151,56 @@ impl Spray {
             .is_some_and(|(at, _, _)| now.saturating_sub(*at) >= SPRAY_WINDOW_SECS)
             || self.failures.len() >= SPRAY_FAILURES
         {
-            self.failures.pop_front();
+            if let Some((_, old_ip, old_account)) = self.failures.pop_front() {
+                self.dec(old_ip, &old_account);
+            }
         }
         self.failures.push_back((now, client, account.to_owned()));
-        let mut own = std::collections::HashSet::new();
-        let mut accounts = std::collections::HashSet::new();
-        let mut clients = std::collections::HashSet::new();
-        for (_, ip, account) in &self.failures {
-            if *ip == client {
-                own.insert(account.as_str());
-            }
-            accounts.insert(account.as_str());
-            clients.insert(*ip);
-        }
+        *self
+            .client_accounts
+            .entry(client)
+            .or_default()
+            .entry(account.to_owned())
+            .or_insert(0) += 1;
+        *self.account_counts.entry(account.to_owned()).or_insert(0) += 1;
+        let own_len = self.client_accounts.get(&client).map_or(0, |m| m.len());
+        let accounts_len = self.account_counts.len();
+        let clients_len = self.client_accounts.len();
         let minutes = SPRAY_WINDOW_SECS / 60;
-        let hit = if own.len() >= SPRAY_ACCOUNTS_PER_CLIENT {
+        let hit = if own_len >= SPRAY_ACCOUNTS_PER_CLIENT {
             SprayHit {
                 reason: format!(
-                    "{client} failed to sign in to {} different accounts within {minutes} minutes",
-                    own.len()
+                    "{client} failed to sign in to {own_len} different accounts within {minutes} minutes"
                 ),
                 clients: vec![client],
             }
-        } else if accounts.len() >= SPRAY_BURST_ACCOUNTS && clients.len() >= SPRAY_BURST_CLIENTS {
+        } else if accounts_len >= SPRAY_BURST_ACCOUNTS && clients_len >= SPRAY_BURST_CLIENTS {
             SprayHit {
                 reason: format!(
-                    "{} different accounts failed to sign in from {} addresses within {minutes} minutes",
-                    accounts.len(),
-                    clients.len()
+                    "{accounts_len} different accounts failed to sign in from {clients_len} addresses within {minutes} minutes"
                 ),
-                clients: clients.into_iter().collect(),
+                clients: self.client_accounts.keys().copied().collect(),
             }
         } else {
             return None;
         };
         let hit_set: std::collections::HashSet<IpAddr> = hit.clients.iter().copied().collect();
-        self.failures.retain(|(_, ip, _)| !hit_set.contains(ip));
+        self.remove_clients(&hit_set);
         Some(hit)
     }
 }
 
-/// IPv4-mapped IPv6 addresses count as their IPv4 address.
+/// IPv4-mapped IPv6 addresses count as their IPv4 address; non-loopback IPv6
+/// addresses are grouped by /64 since hosts control the low 64 bits.
 pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V6(v6) if v6.is_loopback() => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(std::net::Ipv6Addr::from(
+                u128::from(v6) & !((1u128 << 64) - 1),
+            )),
+        },
         IpAddr::V4(_) => ip,
     }
 }
@@ -490,12 +539,19 @@ impl LoginAuditor {
                 entry.0 += 1;
                 if entry.0 >= block_after {
                     failures.remove(&peer);
+                    // When shared bans are active, cap the local interim ban so
+                    // a lift on another instance cannot leave this one stuck for days.
+                    let local_secs = if self.shared.get().is_some() {
+                        block_secs.min(300)
+                    } else {
+                        block_secs
+                    };
                     if let Ok(mut blocked) = self.local_blocked.lock() {
                         if blocked.len() >= MAX_TRACKED {
                             blocked.retain(|_, until| *until > now);
                         }
                         if blocked.len() < MAX_TRACKED {
-                            blocked.insert(peer, now + block_secs);
+                            blocked.insert(peer, now + local_secs);
                         }
                     }
                 }
@@ -517,7 +573,11 @@ impl LoginAuditor {
         let Some((pool, runtime)) = self.shared.get() else {
             return;
         };
-        let (pool, blocked) = (pool.clone(), self.blocked.clone());
+        let (pool, blocked, local_blocked) = (
+            pool.clone(),
+            self.blocked.clone(),
+            self.local_blocked.clone(),
+        );
         let clamp = |n: u64| i32::try_from(n).unwrap_or(i32::MAX);
         runtime.spawn(async move {
             let until = tokio::time::timeout(
@@ -532,11 +592,16 @@ impl LoginAuditor {
                 .fetch_one(&pool),
             )
             .await;
-            if let Ok(Ok(Some(until))) = until
-                && let Ok(mut blocked) = blocked.lock()
-                && (blocked.len() < MAX_TRACKED || blocked.contains_key(&peer))
-            {
-                blocked.insert(peer, u64::try_from(until).unwrap_or(0));
+            if let Ok(Ok(Some(until))) = until {
+                if let Ok(mut blocked) = blocked.lock()
+                    && (blocked.len() < MAX_TRACKED || blocked.contains_key(&peer))
+                {
+                    blocked.insert(peer, u64::try_from(until).unwrap_or(0));
+                }
+                // Database now owns the ban record so a lift on any instance clears it.
+                if let Ok(mut local) = local_blocked.lock() {
+                    local.remove(&peer);
+                }
             }
         });
     }
@@ -1360,5 +1425,26 @@ mod admin_tests {
         }
         assert!(auditor.is_blocked_at(peer, 12));
         assert!(!auditor.is_blocked_at(peer, 11 + 120));
+    }
+
+    #[test]
+    fn ipv6_addresses_in_same_64_share_bans_and_spray_counts() {
+        let auditor = LoginAuditor::default();
+        auditor.set_limits(2, 60, 120);
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2::2".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        auditor.record(LoginService::Imap, LoginOutcome::Failure, "u", a, true, 10);
+        auditor.record(LoginService::Imap, LoginOutcome::Failure, "u", b, true, 11);
+        assert!(auditor.is_blocked_at(a, 12));
+        assert!(auditor.is_blocked_at(b, 12));
+        assert!(!auditor.is_blocked_at(other, 12));
+        assert_eq!(canonical("::1".parse().unwrap()), "::1".parse::<IpAddr>().unwrap());
+        let mut spray = Spray::default();
+        let prefix = canonical(a);
+        for i in 0..SPRAY_ACCOUNTS_PER_CLIENT - 1 {
+            assert!(spray.failure(prefix, &format!("u{i}@ex.test"), 10).is_none());
+        }
+        assert!(spray.failure(canonical(b), "last@ex.test", 11).is_some());
     }
 }

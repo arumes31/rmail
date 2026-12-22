@@ -429,6 +429,8 @@ pub struct PasskeyService {
     admin_logins: ChallengeStore<Pending>,
     mailbox_logins: ChallengeStore<Pending>,
     store: Arc<dyn PasskeyStore>,
+    /// Optional shared DB pool for cross-instance pending challenges.
+    pool: Option<PgPool>,
 }
 
 impl PasskeyService {
@@ -445,7 +447,108 @@ impl PasskeyService {
             admin_logins: ChallengeStore::new(MAX_PENDING, CHALLENGE_TTL),
             mailbox_logins: ChallengeStore::new(MAX_PENDING, CHALLENGE_TTL),
             store,
+            pool: None,
         })
+    }
+
+    /// Share pending passkey ceremonies across instances via PostgreSQL.
+    pub fn with_pool(mut self, pool: PgPool) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
+    async fn db_store_challenge(
+        &self,
+        pool: &PgPool,
+        db_kind: &str,
+        owner: &str,
+        payload: &[u8],
+    ) -> Result<String, PasskeyError> {
+        use sha2::{Digest, Sha256};
+        let id = crate::util::random_hex(16).ok_or(PasskeyError::Unavailable)?;
+        let hash = Sha256::digest(id.as_bytes()).to_vec();
+        let ttl_secs = i64::try_from(CHALLENGE_TTL.as_secs()).unwrap_or(300);
+        let cap = if owner.is_empty() {
+            MAX_PENDING as i64
+        } else {
+            MAX_PENDING_PER_CLIENT as i64
+        };
+        let stored = tokio::time::timeout(DB_TIMEOUT, async {
+            let mut tx = pool.begin().await?;
+            sqlx::query("DELETE FROM rmail.passkey_challenges WHERE expires_at <= now()")
+                .execute(&mut *tx)
+                .await?;
+            // Keep at most `cap - 1` existing entries for this (kind, owner).
+            if !owner.is_empty() {
+                sqlx::query(
+                    "DELETE FROM rmail.passkey_challenges WHERE token_hash IN ( \
+                         SELECT token_hash FROM rmail.passkey_challenges \
+                          WHERE kind = $1 AND owner = $2 \
+                          ORDER BY expires_at DESC OFFSET $3 \
+                     )",
+                )
+                .bind(db_kind)
+                .bind(owner)
+                .bind((cap - 1).max(0))
+                .execute(&mut *tx)
+                .await?;
+            }
+            // Enforce total cap per kind.
+            sqlx::query(
+                "DELETE FROM rmail.passkey_challenges WHERE token_hash IN ( \
+                     SELECT token_hash FROM rmail.passkey_challenges \
+                      WHERE kind = $1 \
+                      ORDER BY expires_at DESC OFFSET $2 \
+                 )",
+            )
+            .bind(db_kind)
+            .bind((MAX_PENDING - 1) as i64)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO rmail.passkey_challenges(token_hash, kind, owner, payload, expires_at) \
+                 VALUES($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5))",
+            )
+            .bind(hash)
+            .bind(db_kind)
+            .bind(owner)
+            .bind(payload)
+            .bind(ttl_secs)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await
+        })
+        .await;
+        match stored {
+            Ok(Ok(())) => Ok(id),
+            _ => Err(PasskeyError::Unavailable),
+        }
+    }
+
+    async fn db_take_challenge(
+        &self,
+        pool: &PgPool,
+        db_kind: &str,
+        id: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, PasskeyError> {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(id.as_bytes()).to_vec();
+        let taken = tokio::time::timeout(
+            DB_TIMEOUT,
+            sqlx::query_as::<_, (String, Vec<u8>)>(
+                "DELETE FROM rmail.passkey_challenges \
+                 WHERE token_hash = $1 AND kind = $2 AND expires_at > now() \
+                 RETURNING owner, payload",
+            )
+            .bind(hash)
+            .bind(db_kind)
+            .fetch_optional(pool),
+        )
+        .await;
+        match taken {
+            Ok(Ok(row)) => Ok(row),
+            _ => Err(PasskeyError::Unavailable),
+        }
     }
 
     fn logins(&self, kind: Kind) -> &ChallengeStore<Pending> {
@@ -498,16 +601,29 @@ impl PasskeyService {
             selection.insert("residentKey".into(), json!("required"));
             selection.insert("requireResidentKey".into(), json!(true));
         }
-        let pending = Pending::Register {
-            kind,
-            owner: owner.to_owned(),
-            handle,
-            state,
+        let id = if let Some(pool) = &self.pool {
+            let kind_tag = match kind {
+                Kind::Admin => "admin",
+                Kind::Mailbox => "mail",
+            };
+            let payload = serde_json::to_vec(&json!({
+                "kind": kind_tag,
+                "handle": handle,
+                "state": state,
+            }))
+            .map_err(|_| PasskeyError::Unavailable)?;
+            self.db_store_challenge(pool, "reg", owner, &payload).await?
+        } else {
+            let pending = Pending::Register {
+                kind,
+                owner: owner.to_owned(),
+                handle,
+                state,
+            };
+            self.registrations
+                .insert(pending, now_ms)
+                .ok_or(PasskeyError::Unavailable)?
         };
-        let id = self
-            .registrations
-            .insert(pending, now_ms)
-            .ok_or(PasskeyError::Unavailable)?;
         Ok((id, options))
     }
 
@@ -522,18 +638,43 @@ impl PasskeyService {
         now_ms: u64,
     ) -> Result<(), PasskeyError> {
         let name = clean_name(name)?;
-        let Some(Pending::Register {
-            kind: pending_kind,
-            owner: pending_owner,
-            handle,
-            state,
-        }) = self.registrations.take(request, now_ms)
-        else {
-            return Err(PasskeyError::Expired);
+        let (handle, state) = if let Some(pool) = &self.pool {
+            let Some((pending_owner, payload)) =
+                self.db_take_challenge(pool, "reg", request).await?
+            else {
+                return Err(PasskeyError::Expired);
+            };
+            let kind_tag = match kind {
+                Kind::Admin => "admin",
+                Kind::Mailbox => "mail",
+            };
+            let parsed: Value =
+                serde_json::from_slice(&payload).map_err(|_| PasskeyError::Unavailable)?;
+            if parsed.get("kind").and_then(Value::as_str) != Some(kind_tag)
+                || pending_owner != owner
+            {
+                return Err(PasskeyError::Expired);
+            }
+            let handle: Uuid = serde_json::from_value(parsed["handle"].clone())
+                .map_err(|_| PasskeyError::Unavailable)?;
+            let state: PasskeyRegistration = serde_json::from_value(parsed["state"].clone())
+                .map_err(|_| PasskeyError::Unavailable)?;
+            (handle, state)
+        } else {
+            let Some(Pending::Register {
+                kind: pending_kind,
+                owner: pending_owner,
+                handle,
+                state,
+            }) = self.registrations.take(request, now_ms)
+            else {
+                return Err(PasskeyError::Expired);
+            };
+            if pending_kind != kind || pending_owner != owner {
+                return Err(PasskeyError::Expired);
+            }
+            (handle, state)
         };
-        if pending_kind != kind || pending_owner != owner {
-            return Err(PasskeyError::Expired);
-        }
         let passkey = self
             .webauthn
             .finish_passkey_registration(credential, &state)
@@ -592,6 +733,39 @@ impl PasskeyService {
         Ok((id, options))
     }
 
+    /// Async variant of [`Self::login_start_from`] that stores pending
+    /// ceremonies in PostgreSQL when [`Self::with_pool`] is configured.
+    pub async fn login_start_async(
+        &self,
+        kind: Kind,
+        client: Option<std::net::IpAddr>,
+        now_ms: u64,
+    ) -> Result<(String, Value), PasskeyError> {
+        let Some(pool) = &self.pool else {
+            return self.login_start_from(kind, client, now_ms);
+        };
+        let owner = client
+            .map(crate::failure_throttle::client_bucket)
+            .unwrap_or_default();
+        let (options, state) = self
+            .webauthn
+            .start_discoverable_authentication()
+            .map_err(|_| PasskeyError::Unavailable)?;
+        let mut options = serde_json::to_value(&options).map_err(|_| PasskeyError::Unavailable)?;
+        if let Some(options) = options.as_object_mut() {
+            options.remove("mediation");
+        }
+        let db_kind = match kind {
+            Kind::Admin => "admin",
+            Kind::Mailbox => "mail",
+        };
+        let payload = serde_json::to_vec(&state).map_err(|_| PasskeyError::Unavailable)?;
+        let id = self
+            .db_store_challenge(pool, db_kind, &owner, &payload)
+            .await?;
+        Ok((id, options))
+    }
+
     /// Verify a sign-in and return the owner. The stored counter only grows:
     /// a cloned authenticator replaying an old counter is refused.
     pub async fn login_finish(
@@ -601,17 +775,29 @@ impl PasskeyService {
         credential: &PublicKeyCredential,
         now_ms: u64,
     ) -> Result<String, PasskeyError> {
-        let Some(Pending::Login {
-            kind: pending_kind,
-            state,
-            ..
-        }) = self.logins(kind).take(request, now_ms)
-        else {
-            return Err(PasskeyError::Expired);
+        let state = if let Some(pool) = &self.pool {
+            let db_kind = match kind {
+                Kind::Admin => "admin",
+                Kind::Mailbox => "mail",
+            };
+            let Some((_, payload)) = self.db_take_challenge(pool, db_kind, request).await? else {
+                return Err(PasskeyError::Expired);
+            };
+            serde_json::from_slice(&payload).map_err(|_| PasskeyError::Unavailable)?
+        } else {
+            let Some(Pending::Login {
+                kind: pending_kind,
+                state,
+                ..
+            }) = self.logins(kind).take(request, now_ms)
+            else {
+                return Err(PasskeyError::Expired);
+            };
+            if pending_kind != kind {
+                return Err(PasskeyError::Expired);
+            }
+            state
         };
-        if pending_kind != kind {
-            return Err(PasskeyError::Expired);
-        }
         let (handle, credential_id) = self
             .webauthn
             .identify_discoverable_authentication(credential)
@@ -928,11 +1114,16 @@ async fn admin_delete(
 }
 
 async fn admin_login_start(State(state): State<Arc<AdminPasskeys>>, client: Client) -> Response {
-    options_reply(state.service.login_start_from(
-        Kind::Admin,
-        client_ip(client),
-        crate::failure_throttle::now_ms(),
-    ))
+    options_reply(
+        state
+            .service
+            .login_start_async(
+                Kind::Admin,
+                client_ip(client),
+                crate::failure_throttle::now_ms(),
+            )
+            .await,
+    )
 }
 
 async fn admin_login_finish(
@@ -1160,19 +1351,35 @@ async fn mail_rename(
 
 async fn mail_delete(
     State(state): State<Arc<MailPasskeys>>,
+    client: Client,
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Response {
     let owner = owner_or_return!(state, headers);
-    changed_reply(state.service.delete(Kind::Mailbox, &owner, id).await)
+    let result = state.service.delete(Kind::Mailbox, &owner, id).await;
+    if result == Ok(true) {
+        crate::admin_audit::spawn_record_as_global(
+            format!("user:{owner}"),
+            client_ip(client),
+            "user.passkey.delete",
+            &owner,
+            json!({ "id": id }),
+        );
+    }
+    changed_reply(result)
 }
 
 async fn mail_login_start(State(state): State<Arc<MailPasskeys>>, client: Client) -> Response {
-    options_reply(state.service.login_start_from(
-        Kind::Mailbox,
-        client_ip(client),
-        crate::failure_throttle::now_ms(),
-    ))
+    options_reply(
+        state
+            .service
+            .login_start_async(
+                Kind::Mailbox,
+                client_ip(client),
+                crate::failure_throttle::now_ms(),
+            )
+            .await,
+    )
 }
 
 async fn mail_login_finish(

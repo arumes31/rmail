@@ -862,16 +862,15 @@ async fn delete_admin(
         .await
     {
         Ok(true) => {
-            state.reload_tokens().await;
-            crate::admin_audit::record_global(
+            crate::admin_audit::spawn_record_global(
                 &headers,
                 client_addr(client),
                 "admin.delete",
                 &username.to_ascii_lowercase(),
                 serde_json::json!({}),
-            )
-            .await;
+            );
             state.drop_sessions(&username.to_ascii_lowercase(), &headers, None);
+            state.reload_tokens().await;
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => web_reply(StatusCode::NOT_FOUND, "no such admin"),
@@ -1206,14 +1205,13 @@ async fn create_token(
     {
         Ok(_) => {
             tokens.reload().await;
-            crate::admin_audit::record_global(
+            crate::admin_audit::spawn_record_global(
                 &headers,
                 client_addr(client),
                 "token.create",
                 name,
                 serde_json::json!({ "owner": owner, "days": days, "scope": scope }),
-            )
-            .await;
+            );
             (
                 axum::http::StatusCode::CREATED,
                 axum::Json(serde_json::json!({ "token": token })),
@@ -1245,14 +1243,13 @@ async fn delete_token(
             // Effective now, even if the reload below fails.
             tokens.forget(&hash);
             tokens.reload().await;
-            crate::admin_audit::record_global(
+            crate::admin_audit::spawn_record_global(
                 &headers,
                 client_addr(client),
                 "token.delete",
                 &id.to_string(),
                 serde_json::json!({}),
-            )
-            .await;
+            );
             axum::http::StatusCode::NO_CONTENT.into_response()
         }
         Ok(None) => web_reply(axum::http::StatusCode::NOT_FOUND, "no such token"),

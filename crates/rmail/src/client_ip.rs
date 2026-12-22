@@ -91,26 +91,43 @@ pub fn resolve(
             from_forwarded_header: false,
         });
     };
-    let mut hops: Vec<IpAddr> = Vec::new();
-    for token in header.split(',') {
+    let mut count = 0usize;
+    let mut untrusted: Option<(IpAddr, bool)> = None;
+    for token in header.rsplit(',') {
+        count += 1;
+        if count > policy.max_hops {
+            return Err(ClientIpError::InvalidHeader);
+        }
         let token = token.trim();
         if token.is_empty() || token.len() > MAX_HOP_BYTES {
             return Err(ClientIpError::InvalidHeader);
         }
-        hops.push(parse_hop(token)?);
+        if token.eq_ignore_ascii_case("unknown") {
+            if untrusted.is_some() {
+                continue;
+            }
+            return Err(ClientIpError::InvalidHeader);
+        }
+        let ip = parse_hop(token)?;
+        if untrusted.is_none() && !policy.trusted.contains(ip) {
+            untrusted = Some((ip, true));
+        }
     }
-    if hops.len() > policy.max_hops {
-        return Err(ClientIpError::InvalidHeader);
+    if let Some((address, from_forwarded_header)) = untrusted {
+        return Ok(ClientIp {
+            address,
+            from_forwarded_header,
+        });
     }
-    hops.push(peer);
-    let mut index = hops.len() - 1;
-    while index > 0 && policy.trusted.contains(hops[index]) {
-        index -= 1;
-    }
-    let address = hops[index];
+    // Every forwarded hop was trusted: use the leftmost valid hop if any.
+    let leftmost = header
+        .split(',')
+        .map(str::trim)
+        .find(|t| !t.eq_ignore_ascii_case("unknown"))
+        .ok_or(ClientIpError::InvalidHeader)?;
     Ok(ClientIp {
-        address,
-        from_forwarded_header: index < hops.len() - 1,
+        address: parse_hop(leftmost)?,
+        from_forwarded_header: true,
     })
 }
 

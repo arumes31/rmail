@@ -164,7 +164,14 @@ fn write_atomic_all_before_rename(
     // The old files, kept until every rename is done.
     for (path, _, _) in files {
         let backup = if path.exists() {
-            let backup = temp_path(path, "bak")?;
+            let backup = match temp_path(path, "bak") {
+                Ok(backup) => backup,
+                Err(error) => {
+                    cleanup(&staged);
+                    cleanup(&backups.iter().flatten().cloned().collect::<Vec<_>>());
+                    return Err(error);
+                }
+            };
             if let Err(error) =
                 fs::hard_link(path, &backup).or_else(|_| fs::copy(path, &backup).map(drop))
             {

@@ -237,8 +237,9 @@ pub fn with_security_headers(router: Router, tls: bool) -> Router {
     router.layer(axum::middleware::from_fn(
         move |request: Request, next: axum::middleware::Next| async move {
             let path = request.uri().path();
-            let sensitive =
-                path.starts_with("/api/") || path == "/dav" || path.starts_with("/dav/");
+            let sensitive = (path.starts_with("/api/") && path != "/api/v1/branding")
+                || path == "/dav"
+                || path.starts_with("/dav/");
             let mut response = next.run(request).await;
             security_headers(response.headers_mut(), tls, sensitive);
             response
@@ -549,10 +550,18 @@ async fn collect_report(state: &AppState) -> Value {
     let overall_status = overall_service_status(&services);
     let summary = service_summary(&services);
     let queue = queue_report(state.settings.queue.clone()).await;
-    let storage = storage_report(&state.settings.storage_path);
-    let certificate = certificate_report(state.settings.certificate_file.as_deref());
+    let storage_path = state.settings.storage_path.clone();
+    let certificate_file = state.settings.certificate_file.clone();
+    let (storage, certificate, instance_id) = tokio::task::spawn_blocking(move || {
+        (
+            storage_report(&storage_path),
+            certificate_report(certificate_file.as_deref()),
+            instance_id(&storage_path),
+        )
+    })
+    .await
+    .unwrap_or((Value::Null, Value::Null, None));
     let inventory = inventory_report(&state.pool).await;
-    let instance_id = instance_id(&state.settings.storage_path);
     let version = state.settings.version.clone();
     // Separate from `status` (which stays ok/warning/critical for existing
     // consumers): serving, but an operator must act.
@@ -747,7 +756,9 @@ fn instance_id(storage_path: &Path) -> Option<String> {
     {
         if let Ok(value) = fs::read_to_string("/proc/sys/kernel/random/uuid") {
             let value = value.trim();
-            if valid_instance_id(value) && fs::write(&path, format!("{value}\n")).is_ok() {
+            if valid_instance_id(value)
+                && crate::util::write_atomic(&path, format!("{value}\n").as_bytes(), 0o600).is_ok()
+            {
                 return Some(value.to_owned());
             }
         }

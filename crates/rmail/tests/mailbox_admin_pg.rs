@@ -2343,8 +2343,8 @@ async fn mailbox_lifecycle_postgres_contract() {
     );
 
     // An imported mailbox stored in mixed case, whose address was deleted
-    // once: a password change by its lower-case address is refused and
-    // forgets nothing of it (it is no new mailbox).
+    // once: editing by its lower-case address updates it in place (200 OK)
+    // without creating a second row or forgetting its records.
     sqlx::raw_sql(
         "UPDATE rmail.identity_users SET address='Old@life.test' WHERE address='old@life.test';
          INSERT INTO rmail.mailbox_deleted(address) VALUES('old@life.test')",
@@ -2359,8 +2359,16 @@ async fn mailbox_lifecycle_postgres_contract() {
         .await
         .unwrap();
     let reset = r#"{"address":"old@life.test","password":"another horse battery"}"#;
-    let (status, refused) = call(&router, "POST", mailboxes, Some(reset)).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let (status, updated) = call(&router, "POST", mailboxes, Some(reset)).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["created"], false, "{updated}");
+    let row_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rmail.identity_users WHERE lower(address) = 'old@life.test'",
+    )
+    .fetch_one(&mut owner)
+    .await
+    .unwrap();
+    assert_eq!(row_count, 1);
     let kept: Option<String> = sqlx::query_scalar(kept_prefs)
         .bind("user-prefs:old@life.test")
         .fetch_optional(&app)
@@ -2378,4 +2386,24 @@ async fn mailbox_lifecycle_postgres_contract() {
     std::fs::write(&message, b"Subject: live\r\n\r\nmail\r\n").unwrap();
     assert_eq!(state.retry_cleanups().await.unwrap(), 0);
     assert!(message.is_file());
+    // Deleting by its lower-case address removes the mixed-case mailbox too.
+    sqlx::query("DELETE FROM rmail.mailbox_pending_cleanup WHERE address = 'old@life.test'")
+        .execute(&mut owner)
+        .await
+        .unwrap();
+    let (status, deleted) = call(
+        &router,
+        "DELETE",
+        "/api/v1/admin/mailboxes/old@life.test",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{deleted}");
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rmail.identity_users WHERE lower(address) = 'old@life.test'",
+    )
+    .fetch_one(&mut owner)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
 }

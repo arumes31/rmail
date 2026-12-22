@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use axum::http::{HeaderMap, header};
+use axum::http::HeaderMap;
 
 pub const MIN_TOKEN_BYTES: usize = 16;
 /// Floor for the operator-set `ADMIN_API_TOKEN` (checked at startup).
@@ -56,16 +56,7 @@ impl std::fmt::Debug for StaticToken {
 
 impl AdminAuthorizer for StaticToken {
     fn authorize(&self, headers: &HeaderMap) -> bool {
-        let Some(value) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        else {
-            return false;
-        };
-        let provided = value
-            .strip_prefix("Bearer ")
-            .or_else(|| value.strip_prefix("bearer "));
-        provided
+        crate::util::bearer_token(headers)
             .is_some_and(|provided| constant_time_eq(self.token.as_bytes(), provided.as_bytes()))
     }
 }
@@ -103,7 +94,7 @@ pub(crate) fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
+    use axum::http::{HeaderValue, header};
 
     const TOKEN: &str = "rmail-admin-token-0123456789";
 
