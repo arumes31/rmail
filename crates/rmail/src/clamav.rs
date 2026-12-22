@@ -13,7 +13,7 @@
 use std::{fmt, net::IpAddr, time::Duration};
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::TcpStream,
     time::timeout,
 };
@@ -452,24 +452,32 @@ impl std::error::Error for UnavailableReason {}
 /// terminator. EOF before any byte means the daemon closed without a verdict;
 /// EOF after partial bytes is a malformed reply.
 async fn read_reply(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>, ScanResult> {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    let mut reader = BufReader::new(stream);
     let mut reply = Vec::with_capacity(limit.min(256));
-    let mut byte = [0u8; 1];
     loop {
-        match stream.read(&mut byte).await {
-            Ok(0) if reply.is_empty() => {
+        let available = match reader.fill_buf().await {
+            Ok([]) if reply.is_empty() => {
                 return Err(ScanResult::Unavailable(UnavailableReason::Closed));
             }
-            Ok(0) => return Err(ScanResult::Error(ScanError::MalformedReply)),
-            Ok(_) => (),
+            Ok([]) => return Err(ScanResult::Error(ScanError::MalformedReply)),
+            Ok(buf) => buf,
             Err(_) => return Err(ScanResult::Unavailable(UnavailableReason::ReadFailed)),
-        }
-        if byte[0] == b'\n' || byte[0] == 0 {
+        };
+        if let Some(pos) = available.iter().position(|&b| b == b'\n' || b == 0) {
+            if reply.len() + pos > limit {
+                return Err(ScanResult::Error(ScanError::ResponseTooLarge));
+            }
+            reply.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
             return Ok(reply);
         }
-        if reply.len() == limit {
+        let len = available.len();
+        if reply.len() + len > limit {
             return Err(ScanResult::Error(ScanError::ResponseTooLarge));
         }
-        reply.push(byte[0]);
+        reply.extend_from_slice(available);
+        reader.consume(len);
     }
 }
 
@@ -568,6 +576,7 @@ fn valid_host(host: &str) -> bool {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
 
     /// A fake clamd: answers VERSION with `version` (empty: closes) and
     /// INSTREAM with FOUND for "EICAR", ERROR for "BROKEN", else OK; keeps

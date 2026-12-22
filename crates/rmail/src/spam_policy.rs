@@ -90,17 +90,21 @@ impl SpamThresholds {
     }
 }
 
+const ERROR_BACKOFF: Duration = Duration::from_secs(5);
+
 /// Admin-set thresholds in `rmail.antispam_settings`, cached briefly. When the
 /// database is unreachable the last known (or default) thresholds apply, so a
 /// database outage never turns spam filtering off.
 pub struct SpamSettings {
     pool: PgPool,
     cache: Mutex<(Option<Instant>, SpamThresholds)>,
+    loader: tokio::sync::Mutex<()>,
     /// Per recipient domain overrides (`server_settings` key below).
     overrides: Mutex<(
         Option<Instant>,
         std::collections::HashMap<String, SpamThresholds>,
     )>,
+    overrides_loader: tokio::sync::Mutex<()>,
 }
 
 /// `rmail.server_settings` key of the per-domain overrides.
@@ -151,44 +155,61 @@ impl SpamSettings {
         Arc::new(Self {
             pool,
             cache: Mutex::new((None, SpamThresholds::default())),
+            loader: tokio::sync::Mutex::new(()),
             overrides: Mutex::new((None, std::collections::HashMap::new())),
+            overrides_loader: tokio::sync::Mutex::new(()),
         })
     }
 
-    /// Per-domain overrides (cached like the base tiers).
+    /// Per-domain overrides (cached like the base tiers, single-flight with backoff).
     pub async fn overrides(&self) -> std::collections::HashMap<String, SpamThresholds> {
-        if let Ok(cache) = self.overrides.lock()
-            && let (Some(at), map) = &*cache
-            && at.elapsed() < CACHE_TTL
-        {
-            return map.clone();
+        let fresh = || {
+            self.overrides.lock().ok().and_then(|cache| {
+                cache
+                    .0
+                    .filter(|until| Instant::now() < *until)
+                    .map(|_| cache.1.clone())
+            })
+        };
+        if let Some(map) = fresh() {
+            return map;
         }
-        let loaded: Option<serde_json::Value> =
-            match sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
-                .bind(DOMAIN_OVERRIDES_KEY)
-                .fetch_optional(&self.pool)
-                .await
-            {
-                Ok(loaded) => loaded,
-                // Database unreachable: keep the last known overrides (like
-                // the base tiers) instead of caching none for a while.
-                Err(_) => {
-                    return self
-                        .overrides
-                        .lock()
-                        .map(|cache| cache.1.clone())
-                        .unwrap_or_default();
-                }
-            };
-        let map: std::collections::HashMap<String, SpamThresholds> = loaded
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
-        let map: std::collections::HashMap<String, SpamThresholds> =
-            map.into_iter().filter(|(_, t)| t.is_valid()).collect();
-        if let Ok(mut cache) = self.overrides.lock() {
-            *cache = (Some(Instant::now()), map.clone());
+        let Ok(_loading) = self.overrides_loader.try_lock() else {
+            return self
+                .overrides
+                .lock()
+                .map(|cache| cache.1.clone())
+                .unwrap_or_default();
+        };
+        if let Some(map) = fresh() {
+            return map;
         }
-        map
+        let loaded: Result<Option<serde_json::Value>, _> = sqlx::query_scalar(
+            "SELECT value FROM rmail.server_settings WHERE key = $1",
+        )
+        .bind(DOMAIN_OVERRIDES_KEY)
+        .fetch_optional(&self.pool)
+        .await;
+        let mut cache = match self.overrides.lock() {
+            Ok(cache) => cache,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match loaded {
+            Ok(loaded) => {
+                let map: std::collections::HashMap<String, SpamThresholds> = loaded
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .unwrap_or_default();
+                let map: std::collections::HashMap<String, SpamThresholds> =
+                    map.into_iter().filter(|(_, t)| t.is_valid()).collect();
+                *cache = (Some(Instant::now() + CACHE_TTL), map.clone());
+                map
+            }
+            // Database unreachable: keep last known overrides and back off briefly.
+            Err(_) => {
+                cache.0 = Some(Instant::now() + ERROR_BACKOFF);
+                cache.1.clone()
+            }
+        }
     }
 
     /// Tiers for a message to `recipients` (base tiers plus overrides).
@@ -202,10 +223,25 @@ impl SpamSettings {
     }
 
     pub async fn current(&self) -> SpamThresholds {
-        if let Ok(cache) = self.cache.lock()
-            && let (Some(at), thresholds) = *cache
-            && at.elapsed() < CACHE_TTL
-        {
+        let fresh = || {
+            self.cache.lock().ok().and_then(|cache| {
+                cache
+                    .0
+                    .filter(|until| Instant::now() < *until)
+                    .map(|_| cache.1)
+            })
+        };
+        if let Some(thresholds) = fresh() {
+            return thresholds;
+        }
+        let Ok(_loading) = self.loader.try_lock() else {
+            return self
+                .cache
+                .lock()
+                .map(|cache| cache.1)
+                .unwrap_or_default();
+        };
+        if let Some(thresholds) = fresh() {
             return thresholds;
         }
         let loaded = load(&self.pool).await.ok().filter(SpamThresholds::is_valid);
@@ -213,8 +249,9 @@ impl SpamSettings {
             Ok(cache) => cache,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(thresholds) = loaded {
-            *cache = (Some(Instant::now()), thresholds);
+        match loaded {
+            Some(thresholds) => *cache = (Some(Instant::now() + CACHE_TTL), thresholds),
+            None => cache.0 = Some(Instant::now() + ERROR_BACKOFF),
         }
         cache.1
     }
@@ -258,6 +295,67 @@ fn is_spam_header(name: &str) -> bool {
 /// from the header section; the body is left untouched.
 pub fn strip_spam_headers(message: &[u8]) -> Vec<u8> {
     strip_headers(message, |name, _| is_spam_header(name))
+}
+
+/// Remove every `X-Spam*` / `X-Rmail-*` header field and any
+/// `Authentication-Results` claiming `authserv_id` in one pass, borrowing
+/// `message` when nothing matched.
+pub(crate) fn strip_spam_and_own_auth<'a>(
+    message: &'a [u8],
+    authserv_id: &str,
+) -> std::borrow::Cow<'a, [u8]> {
+    let head = crate::mime::split(message).0.len();
+    let rest = &message[head..];
+    let head_end = head
+        + match () {
+            _ if rest.starts_with(b"\r\n") => 2,
+            _ if rest.starts_with(b"\n") => 1,
+            _ => 0,
+        };
+    let should_drop = |field: &[u8]| {
+        let fields = crate::mime::header_fields(field);
+        fields.first().is_some_and(|(name, value)| {
+            is_spam_header(name)
+                || (!authserv_id.is_empty()
+                    && crate::mx::is_own_authentication_results(name, value, authserv_id))
+        })
+    };
+    let mut dropped_any = false;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut field_start: Option<usize> = None;
+    let mut at = 0;
+    for line in message[..head_end].split_inclusive(|b| *b == b'\n') {
+        let starts = !line.starts_with(b" ") && !line.starts_with(b"\t") && line.contains(&b':');
+        if starts {
+            if let Some(from) = field_start {
+                if should_drop(&message[from..at]) {
+                    dropped_any = true;
+                } else {
+                    ranges.push((from, at));
+                }
+            }
+            field_start = Some(at);
+        } else if field_start.is_none() {
+            ranges.push((at, at + line.len()));
+        }
+        at += line.len();
+    }
+    if let Some(from) = field_start {
+        if should_drop(&message[from..head_end]) {
+            dropped_any = true;
+        } else {
+            ranges.push((from, head_end));
+        }
+    }
+    if !dropped_any {
+        return std::borrow::Cow::Borrowed(message);
+    }
+    let mut out = Vec::with_capacity(message.len());
+    for (from, to) in ranges {
+        out.extend_from_slice(&message[from..to]);
+    }
+    out.extend_from_slice(&message[head_end..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Remove each header field (with its folded lines) for which

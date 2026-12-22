@@ -21,10 +21,7 @@ use std::time::Duration;
 
 use crate::lmtp::Failure;
 use crate::reputation_store::{KarmaStore, ReputationLimits};
-use crate::smtp_checks::{
-    DnsResolver as SyncResolver, FcrdnsLimits, HeloVerdict, ResolveFailure, assess_helo,
-    check_fcrdns,
-};
+use crate::smtp_checks::{FcrdnsLimits, HeloVerdict, assess_helo};
 use crate::smtp_hook_planner::{Action, Condition, Observations, Policy, decide};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -160,9 +157,7 @@ impl ConnectionChecks {
             .iter()
             .map(|(ip, score, updated)| format!("{ip} {score} {updated}\n"))
             .collect();
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(tmp, path)
+        crate::util::write_atomic(path, text.as_bytes(), 0o600)
     }
 
     /// Load a table written by [`Self::save_karma`]; a missing file is empty.
@@ -194,9 +189,25 @@ impl ConnectionChecks {
     pub async fn persist_karma_loop(
         self: Arc<Self>,
         path: std::path::PathBuf,
-        stop: tokio::sync::watch::Receiver<bool>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
-        crate::reputation_store::persist_loop("karma", stop, || self.save_karma(&path)).await
+        loop {
+            let stopping = tokio::select! {
+                changed = stop.changed() => changed.is_err() || *stop.borrow(),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => false,
+            };
+            let checks = self.clone();
+            let target = path.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || checks.save_karma(&target)).await,
+                Ok(Ok(()))
+            ) {
+                eprintln!("karma state could not be saved");
+            }
+            if stopping {
+                return Ok(());
+            }
+        }
     }
 
     /// Evaluate HELO, DNSBL and FCrDNS for one connection (async DNS). On
@@ -214,17 +225,7 @@ impl ConnectionChecks {
             .await
         };
         let fcrdns = match &self.resolver {
-            Some(resolver) => {
-                let resolver = resolver.clone();
-                let handle = tokio::runtime::Handle::current();
-                tokio::task::spawn_blocking(move || {
-                    let mut adapter = Adapter { resolver, handle };
-                    check_fcrdns(ip, &mut adapter, FcrdnsLimits::default()).ok()
-                })
-                .await
-                .ok()
-                .flatten()
-            }
+            Some(resolver) => fcrdns_async(resolver.as_ref(), ip).await,
             None => None,
         };
         let helo: HeloVerdict = assess_helo(helo, ip);
@@ -268,68 +269,60 @@ impl ConnectionChecks {
     }
 }
 
-/// Blocking PTR/forward lookups for FCrDNS over the async resolver.
-struct Adapter {
-    resolver: Arc<dyn crate::dns::DnsResolver>,
-    handle: tokio::runtime::Handle,
-}
-
-impl SyncResolver for Adapter {
-    fn reverse(&mut self, address: IpAddr) -> Result<Vec<String>, ResolveFailure> {
-        let suffix = if address.is_ipv4() {
-            "in-addr.arpa"
-        } else {
-            "ip6.arpa"
-        };
-        let name = format!("{}.{suffix}", crate::ops_checks::reverse_name(address));
-        let records = self.lookup(&name, crate::dns::RecordType::Ptr)?;
-        Ok(records
-            .into_iter()
-            .filter_map(|r| match r {
-                crate::dns::Record::Ptr(name) => Some(name),
-                _ => None,
-            })
-            .collect())
+/// Async forward-confirmed reverse DNS without hopping onto a blocking thread.
+async fn fcrdns_async(
+    resolver: &dyn crate::dns::DnsResolver,
+    ip: IpAddr,
+) -> Option<crate::smtp_checks::FcrdnsVerdict> {
+    let suffix = if ip.is_ipv4() {
+        "in-addr.arpa"
+    } else {
+        "ip6.arpa"
+    };
+    let ptr_name = format!("{}.{suffix}", crate::ops_checks::reverse_name(ip));
+    let ptr_records = tokio::time::timeout(
+        DNS_TIMEOUT,
+        resolver.lookup(&ptr_name, crate::dns::RecordType::Ptr),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let mut names = Vec::new();
+    for record in ptr_records {
+        if let crate::dns::Record::Ptr(name) = record {
+            names.push(name);
+            if names.len() >= FcrdnsLimits::default().max_ptr_names {
+                break;
+            }
+        }
     }
-
-    fn forward(&mut self, name: &str) -> Result<Vec<IpAddr>, ResolveFailure> {
-        let mut addresses = Vec::new();
+    if names.is_empty() {
+        return Some(crate::smtp_checks::FcrdnsVerdict::NoPtr);
+    }
+    for name in names {
+        let mut matched = false;
         for record_type in [crate::dns::RecordType::A, crate::dns::RecordType::Aaaa] {
-            match self.lookup(name, record_type) {
-                Ok(records) => addresses.extend(records.into_iter().filter_map(|r| match r {
-                    crate::dns::Record::A(ip) => Some(IpAddr::V4(ip)),
-                    crate::dns::Record::Aaaa(ip) => Some(IpAddr::V6(ip)),
-                    _ => None,
-                })),
-                Err(ResolveFailure::NotFound) => {}
-                Err(failure) => return Err(failure),
+            if let Ok(Ok(records)) =
+                tokio::time::timeout(DNS_TIMEOUT, resolver.lookup(&name, record_type)).await
+            {
+                for record in records {
+                    let addr = match record {
+                        crate::dns::Record::A(v4) => IpAddr::V4(v4),
+                        crate::dns::Record::Aaaa(v6) => IpAddr::V6(v6),
+                        _ => continue,
+                    };
+                    if addr == ip {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                return Some(crate::smtp_checks::FcrdnsVerdict::Confirmed(name));
             }
         }
-        if addresses.is_empty() {
-            return Err(ResolveFailure::NotFound);
-        }
-        Ok(addresses)
     }
-}
-
-impl Adapter {
-    fn lookup(
-        &self,
-        name: &str,
-        record_type: crate::dns::RecordType,
-    ) -> Result<Vec<crate::dns::Record>, ResolveFailure> {
-        let resolver = self.resolver.clone();
-        let result = self.handle.block_on(async move {
-            tokio::time::timeout(DNS_TIMEOUT, resolver.lookup(name, record_type)).await
-        });
-        match result {
-            Ok(Ok(records)) => Ok(records),
-            Ok(Err(crate::dns::DnsError::NxDomain | crate::dns::DnsError::NoData)) => {
-                Err(ResolveFailure::NotFound)
-            }
-            _ => Err(ResolveFailure::Failed),
-        }
-    }
+    Some(crate::smtp_checks::FcrdnsVerdict::ForwardMismatch)
 }
 
 #[cfg(test)]

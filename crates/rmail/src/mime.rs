@@ -318,6 +318,87 @@ pub fn parts_checked(message: &[u8]) -> (Vec<Part>, bool) {
     parts_decoding(message, |_| true, false)
 }
 
+/// [`parts_checked`] without decoding non-text leaf bodies (keeps metadata
+/// and `text/*` bodies; `Part::body` is empty for non-text leaves).
+pub fn parts_checked_text(message: &[u8]) -> (Vec<Part>, bool) {
+    parts_decoding(
+        message,
+        |media| media.is_empty() || media.starts_with("text/"),
+        false,
+    )
+}
+
+/// Decoded byte length estimate for a transfer-encoded body without allocating.
+pub(crate) fn encoded_body_len(body: &[u8], encoding: &str) -> usize {
+    if encoding.trim().eq_ignore_ascii_case("base64") {
+        let mut chars = 0usize;
+        let mut pad = 0usize;
+        for &b in body {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if b == b'=' {
+                pad += 1;
+            }
+            chars += 1;
+        }
+        return (chars / 4).saturating_mul(3).saturating_sub(pad.min(2));
+    }
+    body.len()
+}
+
+/// Like [`parts_checked_text`], paired with each leaf's estimated decoded byte length.
+pub(crate) fn parts_meta_text(message: &[u8]) -> (Vec<(Part, u64)>, bool) {
+    let (head, body) = split(message);
+    let mut out = Vec::new();
+    let mut truncated = false;
+    walk_meta(&header_fields(head), body, 0, &mut out, &mut truncated);
+    (out, truncated)
+}
+
+fn walk_meta(
+    headers: &[(String, String)],
+    body: &[u8],
+    depth: usize,
+    out: &mut Vec<(Part, u64)>,
+    truncated: &mut bool,
+) {
+    if out.len() >= MAX_PARTS {
+        *truncated = true;
+        return;
+    }
+    let content_type = header(headers, "content-type").unwrap_or("");
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media_type.starts_with("multipart/") {
+        if depth >= MAX_DEPTH {
+            *truncated = true;
+            return;
+        }
+        let Some(boundary) = parameter(content_type, "boundary") else {
+            return;
+        };
+        for child in split_multipart(body, &boundary) {
+            let (child_head, child_body) = split(child);
+            walk_meta(&header_fields(child_head), child_body, depth + 1, out, truncated);
+        }
+        return;
+    }
+    let encoding = header(headers, "content-transfer-encoding").unwrap_or("");
+    let decode_body = media_type.is_empty() || media_type.starts_with("text/");
+    let part = leaf(headers, media_type, if decode_body { body } else { &[] });
+    let size = if decode_body {
+        part.body.len()
+    } else {
+        encoded_body_len(body, encoding)
+    };
+    out.push((part, size as u64));
+}
+
 /// The text leaves a reader may be shown as body: [`text_parts`], but a named
 /// `text/*` part counts as an attachment only with an explicit
 /// `Content-Disposition: attachment` (clients show the others inline).

@@ -193,11 +193,14 @@ pub trait PolicySource: Send + Sync {
 /// redirects.
 pub struct HttpsPolicySource {
     resolver: Arc<dyn DnsResolver>,
+    tls: Arc<rustls::ClientConfig>,
 }
 
 impl HttpsPolicySource {
     pub fn new(resolver: Arc<dyn DnsResolver>) -> Result<Self, String> {
-        Ok(Self { resolver })
+        let tls = crate::outbound_smtp::SmtpClient::webpki_tls()
+            .map_err(|_| "cannot build webpki TLS config".to_owned())?;
+        Ok(Self { resolver, tls })
     }
 }
 
@@ -215,18 +218,32 @@ impl PolicySource for HttpsPolicySource {
 
     fn fetch<'a>(&'a self, domain: &'a str) -> StsFuture<'a, Option<String>> {
         Box::pin(async move {
-            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            use tokio::io::AsyncWriteExt as _;
             let host = format!("mta-sts.{domain}");
             let fetch = async {
-                let addresses = crate::imap_migration::vetted_addresses(&host, 443, false)
-                    .await
-                    .ok()?;
+                let mut addresses = Vec::new();
+                for record_type in [crate::dns::RecordType::A, crate::dns::RecordType::Aaaa] {
+                    if let Ok(records) = self.resolver.lookup(&host, record_type).await {
+                        for record in records {
+                            let ip = match record {
+                                crate::dns::Record::A(ip) => std::net::IpAddr::V4(ip),
+                                crate::dns::Record::Aaaa(ip) => std::net::IpAddr::V6(ip),
+                                _ => continue,
+                            };
+                            if !crate::util::forbidden_ip(ip) {
+                                addresses.push(std::net::SocketAddr::new(ip, 443));
+                            }
+                        }
+                    }
+                }
+                if addresses.is_empty() {
+                    return None;
+                }
                 let tcp = tokio::net::TcpStream::connect(addresses.as_slice())
                     .await
                     .ok()?;
-                let config = crate::outbound_smtp::SmtpClient::webpki_tls().ok()?;
                 let name = rustls::pki_types::ServerName::try_from(host.clone()).ok()?;
-                let mut tls = tokio_rustls::TlsConnector::from(config)
+                let mut tls = tokio_rustls::TlsConnector::from(self.tls.clone())
                     .connect(name, tcp)
                     .await
                     .ok()?;
@@ -237,23 +254,129 @@ impl PolicySource for HttpsPolicySource {
                 );
                 tls.write_all(req.as_bytes()).await.ok()?;
                 tls.flush().await.ok()?;
-                let max_total = MAX_POLICY_BYTES + 16 * 1024;
-                let mut raw = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    let read = tls.read(&mut chunk).await.ok()?;
-                    if read == 0 {
-                        break;
-                    }
-                    if raw.len() + read > max_total {
-                        return None;
-                    }
-                    raw.extend_from_slice(&chunk[..read]);
-                }
-                parse_http_200_body(&raw, MAX_POLICY_BYTES)
+                read_http_200_body(&mut tls, MAX_POLICY_BYTES).await
             };
             tokio::time::timeout(FETCH_TIMEOUT, fetch).await.ok()?
         })
+    }
+}
+
+/// Read an HTTP/1.1 200 body incrementally, stopping as soon as
+/// `Content-Length` bytes or a chunked terminator arrives, and treating TLS
+/// `UnexpectedEof` as clean EOF when framing is complete or absent.
+async fn read_http_200_body<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    max_bytes: usize,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt as _;
+    let max_total = max_bytes + 16 * 1024;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(read) => {
+                if raw.len().checked_add(read)? > max_total {
+                    return None;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+            }
+            // Some CDNs close TCP without TLS close_notify after sending the body.
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                header_end?;
+                if let Some(len) = content_length
+                    && raw.len() < header_end.unwrap() + len
+                {
+                    return None;
+                }
+                if chunked && !chunked_complete(&raw[header_end.unwrap()..]) {
+                    return None;
+                }
+                break;
+            }
+            Err(_) => return None,
+        }
+        if header_end.is_none()
+            && let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let head = std::str::from_utf8(&raw[..split]).ok()?;
+            let mut lines = head.split("\r\n");
+            if lines.next()?.split_whitespace().nth(1)? != "200" {
+                return None;
+            }
+            for line in lines {
+                let Some((k, v)) = line.split_once(':') else {
+                    continue;
+                };
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                } else if key.eq_ignore_ascii_case("content-length") {
+                    let parsed = val.parse::<usize>().ok()?;
+                    if parsed > max_bytes {
+                        return None;
+                    }
+                    content_length = Some(parsed);
+                }
+            }
+            header_end = Some(split + 4);
+        }
+        if let Some(start) = header_end {
+            let body = &raw[start..];
+            if let Some(len) = content_length {
+                if body.len() >= len {
+                    return String::from_utf8(body[..len].to_vec()).ok();
+                }
+            } else if chunked && chunked_complete(body) {
+                return parse_http_200_body(&raw, max_bytes);
+            }
+        }
+    }
+    if let Some(start) = header_end
+        && let Some(len) = content_length
+    {
+        let body = &raw[start..];
+        if body.len() < len {
+            return None;
+        }
+        return String::from_utf8(body[..len].to_vec()).ok();
+    }
+    parse_http_200_body(&raw, max_bytes)
+}
+
+fn chunked_complete(rest: &[u8]) -> bool {
+    let mut at = 0;
+    loop {
+        let Some(line_end) = rest[at..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(size_str) = std::str::from_utf8(&rest[at..at + line_end]) else {
+            return false;
+        };
+        let Some(size_str) = size_str.split(';').next() else {
+            return false;
+        };
+        let Ok(size) = usize::from_str_radix(size_str.trim(), 16) else {
+            return false;
+        };
+        at += line_end + 2;
+        if size == 0 {
+            return rest[at..].starts_with(b"\r\n")
+                || rest[at..].windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        let Some(next) = at.checked_add(size).and_then(|n| n.checked_add(2)) else {
+            return false;
+        };
+        if next > rest.len() {
+            return false;
+        }
+        at = next;
     }
 }
 
@@ -316,6 +439,8 @@ struct Cached {
 pub struct MtaSts {
     source: Arc<dyn PolicySource>,
     cache: Mutex<HashMap<String, Cached>>,
+    /// Per-domain single-flight lock so concurrent misses fetch once.
+    in_flight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Where the cache is kept across restarts.
     file: Option<PathBuf>,
     write_lock: tokio::sync::Mutex<()>,
@@ -332,6 +457,7 @@ impl MtaSts {
         Self {
             source,
             cache: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
             file: None,
             write_lock: tokio::sync::Mutex::new(()),
         }
@@ -381,14 +507,35 @@ impl MtaSts {
             }
             (None, None) => return None,
             (_, Some(id)) => {
+                let gate = self
+                    .in_flight
+                    .lock()
+                    .ok()
+                    .map(|mut map| {
+                        map.retain(|_, lock| Arc::strong_count(lock) > 1);
+                        map.entry(domain.clone())
+                            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                            .clone()
+                    });
+                let _guard = match &gate {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                if let Some((cached_id, policy)) = self.cached(&domain, crate::util::unix_now())
+                    && cached_id == id
+                {
+                    return Some(policy);
+                }
                 if let Some(policy) = self
                     .source
                     .fetch(&domain)
                     .await
                     .and_then(|text| parse_policy(&text))
                 {
-                    self.store(domain, id, policy.clone(), now);
-                    self.save().await;
+                    if policy.max_age > 0 {
+                        self.store(domain, id, policy.clone(), crate::util::unix_now());
+                        self.save().await;
+                    }
                     return Some(policy);
                 }
             }
@@ -767,5 +914,62 @@ pub(crate) mod tests {
                 .is_none()
         );
         assert!(parse_http_200_body(b"HTTP/1.1 200 OK\r\n\r\ntoolong", 3).is_none());
+    }
+
+    struct EofAfterBody {
+        data: &'static [u8],
+        sent: bool,
+        eof_err: bool,
+    }
+    impl tokio::io::AsyncRead for EofAfterBody {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if !self.sent {
+                self.sent = true;
+                buf.put_slice(self.data);
+                return std::task::Poll::Ready(Ok(()));
+            }
+            if self.eof_err {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "no close_notify",
+                )));
+            }
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn read_http_200_body_handles_unexpected_eof_content_length_and_chunked() {
+        let mut eof = EofAfterBody {
+            data: b"HTTP/1.1 200 OK\r\n\r\nversion: STSv1\n",
+            sent: false,
+            eof_err: true,
+        };
+        assert_eq!(
+            read_http_200_body(&mut eof, 128).await.as_deref(),
+            Some("version: STSv1\n")
+        );
+        let mut cl = EofAfterBody {
+            data: b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            sent: false,
+            eof_err: false,
+        };
+        assert_eq!(read_http_200_body(&mut cl, 128).await.as_deref(), Some("hello"));
+        let mut ch = EofAfterBody {
+            data: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\n\r\n",
+            sent: false,
+            eof_err: false,
+        };
+        assert_eq!(read_http_200_body(&mut ch, 128).await.as_deref(), Some("world"));
+        let mut trunc = EofAfterBody {
+            data: b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhi",
+            sent: false,
+            eof_err: true,
+        };
+        assert!(read_http_200_body(&mut trunc, 128).await.is_none());
     }
 }

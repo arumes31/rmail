@@ -215,7 +215,7 @@ pub fn signature_header(
 ) -> Result<String, DkimError> {
     let (headers, body) = split_message(message).ok_or(DkimError::InvalidMessage)?;
     let body_hash =
-        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(relaxed_body(body)));
+        base64::engine::general_purpose::STANDARD.encode(relaxed_body_hash(body));
     let count = |name: &str| {
         headers
             .iter()
@@ -343,7 +343,62 @@ pub(crate) fn relaxed_header(field: &str) -> String {
     out
 }
 
+/// Streaming RFC 6376 3.4.4 relaxed body SHA-256 without copying the body.
+pub(crate) fn relaxed_body_hash(body: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let mut empty_lines = 0usize;
+    let mut line_buf = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (raw_line, next) = match memchr::memchr(b'\n', rest) {
+            Some(at) => (&rest[..at], &rest[at + 1..]),
+            None => (rest, &[][..]),
+        };
+        rest = next;
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        line_buf.clear();
+        let mut space = false;
+        for &b in line {
+            if b == b' ' || b == b'\t' {
+                space = true;
+            } else {
+                if space {
+                    line_buf.push(b' ');
+                    space = false;
+                }
+                line_buf.push(b);
+            }
+        }
+        if line_buf.is_empty() {
+            empty_lines += 1;
+        } else {
+            for _ in 0..empty_lines {
+                hasher.update(b"\r\n");
+            }
+            empty_lines = 0;
+            hasher.update(&line_buf);
+            hasher.update(b"\r\n");
+        }
+    }
+    hasher.finalize().into()
+}
+
+/// Streaming RFC 6376 3.4.3 simple body SHA-256 without copying the body.
+fn simple_body_hash(body: &[u8]) -> [u8; 32] {
+    let mut trimmed = body;
+    while trimmed.ends_with(b"\r\n\r\n") {
+        trimmed = &trimmed[..trimmed.len() - 2];
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(trimmed);
+    if !trimmed.ends_with(b"\r\n") {
+        hasher.update(b"\r\n");
+    }
+    hasher.finalize().into()
+}
+
 /// RFC 6376 3.4.4 relaxed body canonicalization.
+#[cfg(test)]
 pub(crate) fn relaxed_body(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len());
     let mut lines: Vec<&[u8]> = body.split(|&b| b == b'\n').collect();
@@ -405,6 +460,7 @@ pub(crate) fn verify_with_record(message: &[u8], record: &str) -> Result<(), &'s
 }
 
 /// RFC 6376 3.4.3 simple body canonicalization.
+#[cfg(test)]
 fn simple_body(body: &[u8]) -> Vec<u8> {
     let mut out = body.to_vec();
     while out.ends_with(b"\r\n\r\n") {
@@ -459,13 +515,12 @@ pub(crate) fn verify_field(message: &[u8], at: usize, record: &str) -> Result<()
         "simple" => false,
         _ => return Err("unsupported canonicalization"),
     };
-    let canonical_body = match body_c {
-        "relaxed" => relaxed_body(body),
-        "simple" => simple_body(body),
+    let body_hash_bytes = match body_c {
+        "relaxed" => relaxed_body_hash(body),
+        "simple" => simple_body_hash(body),
         _ => return Err("unsupported canonicalization"),
     };
-    let body_hash =
-        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(canonical_body));
+    let body_hash = base64::engine::general_purpose::STANDARD.encode(body_hash_bytes);
     if tag("bh").as_deref() != Some(body_hash.as_str()) {
         return Err("the body hash does not match");
     }
@@ -1125,5 +1180,22 @@ UMcr+7/oitm31SUBNNE8n7//mZIVbOpwtqVAQkT9Yo6IpH68MeOTullABupYiHFh
         assert_eq!(relaxed_body(b"\r\n\r\n"), b"");
         assert_eq!(relaxed_body(b" a \t b \r\n\r\n"), b" a b\r\n");
         assert_eq!(relaxed_body(b"no newline"), b"no newline\r\n");
+        for sample in [
+            &b""[..],
+            b"\r\n\r\n",
+            b" a \t b \r\n\r\n",
+            b" a \t b \r\n\r\nc \t\r\n\r\n",
+            b"no newline",
+            b"  \t  \r\nline\r\n\r\n",
+        ] {
+            assert_eq!(
+                relaxed_body_hash(sample),
+                <[u8; 32]>::from(Sha256::digest(relaxed_body(sample)))
+            );
+            assert_eq!(
+                simple_body_hash(sample),
+                <[u8; 32]>::from(Sha256::digest(simple_body(sample)))
+            );
+        }
     }
 }

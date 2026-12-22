@@ -142,12 +142,15 @@ fn matches(pattern: &Pattern, ip: Option<IpAddr>, senders: &[String]) -> bool {
 /// Parsed entries: owner, kind and pattern.
 type Entries = Arc<Vec<(String, ListKind, Pattern)>>;
 
+const ERROR_BACKOFF: Duration = Duration::from_secs(5);
+
 /// Cached view of `rmail.sender_lists`. Blocking lookups (called from the
 /// blocking pool) use the runtime handle captured at construction.
 pub struct SenderLists {
     pool: PgPool,
     runtime: tokio::runtime::Handle,
     cache: Mutex<(Option<Instant>, Entries)>,
+    loader: Mutex<()>,
 }
 
 impl SenderLists {
@@ -157,14 +160,36 @@ impl SenderLists {
             pool,
             runtime: tokio::runtime::Handle::current(),
             cache: Mutex::new((None, Arc::new(Vec::new()))),
+            loader: Mutex::new(()),
         })
     }
 
     fn entries(&self) -> Entries {
-        if let Ok(cache) = self.cache.lock()
-            && cache.0.is_some_and(|at| at.elapsed() < CACHE_TTL)
-        {
-            return cache.1.clone();
+        let fresh = || {
+            self.cache.lock().ok().and_then(|cache| {
+                cache
+                    .0
+                    .filter(|until| Instant::now() < *until)
+                    .map(|_| cache.1.clone())
+            })
+        };
+        if let Some(entries) = fresh() {
+            return entries;
+        }
+        // Single flight with error backoff (matches mail_rules.rs).
+        let _loading = match self.loader.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return self
+                    .cache
+                    .lock()
+                    .map(|cache| cache.1.clone())
+                    .unwrap_or_default();
+            }
+        };
+        if let Some(entries) = fresh() {
+            return entries;
         }
         let loaded = self.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), load(&self.pool, None)).await
@@ -173,13 +198,16 @@ impl SenderLists {
             Ok(cache) => cache,
             Err(poisoned) => poisoned.into_inner(),
         };
-        // On a database error keep the last good lists (fail to known state).
-        if let Ok(Ok(rows)) = loaded {
-            let parsed = rows
-                .into_iter()
-                .filter_map(|e| parse_pattern(&e.pattern).map(|(_, p)| (e.owner, e.kind, p)))
-                .collect();
-            *cache = (Some(Instant::now()), Arc::new(parsed));
+        // On a database error keep the last good lists and back off briefly.
+        match loaded {
+            Ok(Ok(rows)) => {
+                let parsed = rows
+                    .into_iter()
+                    .filter_map(|e| parse_pattern(&e.pattern).map(|(_, p)| (e.owner, e.kind, p)))
+                    .collect();
+                *cache = (Some(Instant::now() + CACHE_TTL), Arc::new(parsed));
+            }
+            _ => cache.0 = Some(Instant::now() + ERROR_BACKOFF),
         }
         cache.1.clone()
     }

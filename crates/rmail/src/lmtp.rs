@@ -357,9 +357,10 @@ struct DataState {
     line_too_long: bool,
     /// The process-wide DATA budget ran out while buffering.
     over_budget: bool,
-    /// Bytes of `message` charged to [`INFLIGHT_DATA_BYTES`] (and to `peer`
-    /// in [`INFLIGHT_PEER_BYTES`]); released on drop.
+    /// Bytes already charged to global [`INFLIGHT_DATA_BYTES`] / [`INFLIGHT_PEER_BYTES`].
     charged: usize,
+    /// Unflushed bytes since the last 64 KiB batch charge.
+    pending_charge: usize,
     /// Process budget this session may fill: [`Session::data_budget`].
     budget: usize,
     /// Unauthenticated SMTP client: its address and, for IPv6, its /64,
@@ -397,6 +398,7 @@ impl DataState {
             }
         }
         self.charged = 0;
+        self.pending_charge = 0;
     }
 
     fn new(budget: usize, peers: Vec<(String, usize)>) -> Self {
@@ -409,6 +411,7 @@ impl DataState {
             line_too_long: false,
             over_budget: false,
             charged: 0,
+            pending_charge: 0,
             budget,
             peers,
             window: std::time::Instant::now(),
@@ -416,6 +419,39 @@ impl DataState {
             started: std::time::Instant::now(),
             deadline: DATA_DEADLINE,
         }
+    }
+
+    fn flush_charge(&mut self, extra: usize) -> bool {
+        let bytes = self.pending_charge + extra;
+        if bytes == 0 {
+            return true;
+        }
+        if INFLIGHT_DATA_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes > self.budget {
+            INFLIGHT_DATA_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+            return false;
+        }
+        if !self.peers.is_empty() {
+            let mut held = peer_bytes();
+            let full = self
+                .peers
+                .iter()
+                .any(|(peer, cap)| held.get(peer).copied().unwrap_or(0) + bytes > *cap);
+            if full {
+                drop(held);
+                INFLIGHT_DATA_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                return false;
+            }
+            for (peer, _) in &self.peers {
+                if let Some(used) = held.get_mut(peer) {
+                    *used += bytes;
+                } else {
+                    held.insert(peer.clone(), bytes);
+                }
+            }
+        }
+        self.charged += bytes;
+        self.pending_charge = 0;
+        true
     }
 
     fn append_line(&mut self, line: &[u8], limits: Limits) {
@@ -437,28 +473,14 @@ impl DataState {
             return self.release();
         }
         let bytes = line.len() + 2;
-        if INFLIGHT_DATA_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes > self.budget {
-            INFLIGHT_DATA_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-            self.over_budget = true;
-            return self.release();
-        }
-        if !self.peers.is_empty() {
-            let mut held = peer_bytes();
-            let full = self
-                .peers
-                .iter()
-                .any(|(peer, cap)| held.get(peer).copied().unwrap_or(0) + bytes > *cap);
-            if full {
-                drop(held);
-                INFLIGHT_DATA_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        if self.pending_charge + bytes >= 64 * 1024 {
+            if !self.flush_charge(bytes) {
                 self.over_budget = true;
                 return self.release();
             }
-            for (peer, _) in &self.peers {
-                *held.entry(peer.clone()).or_default() += bytes;
-            }
+        } else {
+            self.pending_charge += bytes;
         }
-        self.charged += bytes;
         self.message.extend_from_slice(line);
         self.message.extend_from_slice(b"\r\n");
     }
@@ -482,6 +504,7 @@ pub struct Session<S> {
     tls: bool,
     starttls_pending: bool,
     authenticated: bool,
+    auth_account: Option<String>,
     auth_step: Option<AuthStep>,
     auth_failures: u8,
     /// SMTP: rejected (5xx) recipients and unknown commands so far.
@@ -528,6 +551,7 @@ where
             tls: false,
             starttls_pending: false,
             authenticated: false,
+            auth_account: None,
             auth_step: None,
             auth_failures: 0,
             errors: 0,
@@ -559,6 +583,11 @@ where
         self.starttls_pending
     }
 
+    /// True while inside DATA body accumulation (used to avoid per-chunk blocking hops).
+    pub(crate) fn in_data_body(&self) -> bool {
+        self.data.is_some()
+    }
+
     /// TLS is active (implicit or after STARTTLS); RFC 3207 resets the state.
     pub fn tls_started(&mut self) {
         self.starttls_pending = false;
@@ -566,6 +595,7 @@ where
         self.count(crate::stats::Counter::TlsSessions);
         self.saw_lhlo = false;
         self.authenticated = false;
+        self.auth_account = None;
         self.auth_step = None;
         self.transaction = Transaction::default();
         self.line.clear();
@@ -629,6 +659,16 @@ where
             } else {
                 self.consume_command_byte(byte, &mut out);
             }
+        }
+        // Flush any remaining sub-batch bytes once per read chunk (exact accounting, low lock contention).
+        if let Some(data) = self.data.as_mut()
+            && !data.over_budget
+            && !data.too_large
+            && !data.line_too_long
+            && !data.flush_charge(0)
+        {
+            data.over_budget = true;
+            data.release();
         }
         out
     }
@@ -912,6 +952,7 @@ where
         match self.sink.authenticate(login, password) {
             AuthResult::Accepted => {
                 self.authenticated = true;
+                self.auth_account = Some(login.to_ascii_lowercase());
                 self.count(crate::stats::Counter::AuthSuccess);
                 reply(out, 235, "2.7.0", "Authentication successful");
             }
@@ -985,7 +1026,11 @@ where
             .sink
             .check_mail(Some(parsed.address.as_str()).filter(|a| !a.is_empty()))
         {
-            return reply(out, failure.code, &failure.status, &failure.text);
+            reply(out, failure.code, &failure.status, &failure.text);
+            if (500..600).contains(&failure.code) {
+                self.session_error(out);
+            }
+            return;
         }
         self.transaction.mail_from = Some(parsed.address);
         self.transaction.declared_size = parsed.declared_size;
@@ -1080,14 +1125,30 @@ where
             .max(self.config.limits.max_message_bytes)
     }
 
-    /// The DATA caps of an unauthenticated SMTP client: its address, and for
-    /// IPv6 also its /64 with [`PREFIX_SHARE`] times the room.
+    /// The DATA caps of an SMTP client: unauthenticated clients are capped
+    /// per IP (and IPv6 /64); signed-in accounts are capped to two maximum-size
+    /// messages so one account cannot exhaust the process-wide DATA budget.
     fn data_peers(&self) -> Vec<(String, usize)> {
+        if !self.config.smtp {
+            return Vec::new();
+        }
+        if self.authenticated {
+            return self
+                .auth_account
+                .as_deref()
+                .map(|account| {
+                    let cap = self
+                        .config
+                        .limits
+                        .max_message_bytes
+                        .saturating_mul(2)
+                        .min(self.data_budget());
+                    vec![(format!("user:{account}"), cap)]
+                })
+                .unwrap_or_default();
+        }
         let cap = PEER_DATA_MESSAGES.saturating_mul(self.config.limits.max_message_bytes);
-        let Some(ip) = self
-            .peer
-            .filter(|_| self.config.smtp && !self.authenticated)
-        else {
+        let Some(ip) = self.peer else {
             return Vec::new();
         };
         let ip = ip.to_canonical();
@@ -1249,11 +1310,22 @@ where
         self.count(counter);
     }
 
-    fn finish_smtp_transaction(&mut self, data: DataState, out: &mut Vec<u8>) {
+    fn finish_smtp_transaction(&mut self, mut data: DataState, out: &mut Vec<u8>) {
         let recipients = std::mem::take(&mut self.transaction.recipients);
         self.transaction.mail_from = None;
         if data.bare_line_ending {
             return reply(out, 550, "5.5.2", "Message content contains bare CR or LF");
+        }
+        if !data.over_budget
+            && !data.too_large
+            && !data.line_too_long
+            && !data.flush_charge(0)
+        {
+            data.over_budget = true;
+            data.release();
+        }
+        if data.over_budget {
+            return reply(out, 451, "4.3.2", "System busy, try again later");
         }
         let mut message = self.received_header().into_bytes();
         if data.too_large
@@ -1269,16 +1341,21 @@ where
         if data.line_too_long {
             return reply(out, 550, "5.5.2", "Message line too long");
         }
-        if data.over_budget {
-            return reply(out, 451, "4.3.2", "System busy, try again later");
-        }
         // Checked again: sessions that passed MAIL together may have used it up.
         // shortcut: concurrent publishes can still race past this by a few
         // messages; move the check into the spool's publish under a lock if not enough.
         if self.storage_low() {
             return reply(out, 452, "4.3.1", "Insufficient system storage");
         }
-        message.extend_from_slice(&data.message);
+        let mut body = std::mem::take(&mut data.message);
+        // Move the body out before splice so we don't keep two 50 MiB copies live during accept.
+        if message.is_empty() {
+            message = body;
+        } else {
+            body.splice(0..0, message);
+            message = body;
+        }
+        drop(data);
         match self.sink.accept(&recipients, &message) {
             DeliveryResult::Delivered => reply(out, 250, "2.0.0", "Ok: queued"),
             DeliveryResult::Failed(failure) => {
@@ -1861,5 +1938,38 @@ mod session_limit_tests {
             "451 4.3.2 System busy, try again later\r\n"
         );
         assert!(text(big.feed(b".\r\n")).starts_with("250 "));
+    }
+
+    #[test]
+    fn signed_in_user_has_bounded_inflight_data_budget() {
+        let _serial = BUDGET
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = Config {
+            limits: Limits {
+                max_message_bytes: 1_000,
+                ..Limits::default()
+            },
+            max_inflight_data_bytes: 10_000,
+            ..Config::smtp("submit.test", false)
+        };
+        let mut sessions = Vec::new();
+        for _ in 0..3 {
+            let mut s = Session::new(cfg.clone(), InMemorySink::new(["a@x.test"])).unwrap();
+            s.authenticated = true;
+            s.auth_account = Some("alice@x.test".into());
+            s.saw_lhlo = true;
+            s.transaction.mail_from = Some("alice@x.test".into());
+            s.transaction.recipients = vec!["a@x.test".into()];
+            assert!(text(s.feed(b"DATA\r\n")).starts_with("354 "));
+            s.feed(format!("{}\r\n", "x".repeat(990)).as_bytes());
+            sessions.push(s);
+        }
+        assert!(!sessions[0].data.as_ref().unwrap().over_budget);
+        assert!(!sessions[1].data.as_ref().unwrap().over_budget);
+        assert!(sessions[2].data.as_ref().unwrap().over_budget);
+        assert_eq!(peer_bytes().get("user:alice@x.test"), Some(&1_984));
+        drop(sessions);
+        assert!(peer_bytes().get("user:alice@x.test").is_none());
     }
 }

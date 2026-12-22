@@ -29,7 +29,7 @@ const MAX_DOMAINS: usize = 1000;
 /// memory stays bounded; no budget can be used up by filler first.
 const WINDOW: usize = 1024 * 1024;
 const WINDOW_OVERLAP: usize = 8 * 1024;
-/// Longest authority (`user@host:port`) read after a scheme.
+/// Longest authority (`user@host:port`) host slice kept after stripping userinfo.
 const MAX_AUTHORITY: usize = 2048;
 /// Hosts [`link_hosts`] collects (a listing helper; the verdict checks every
 /// host as it is found).
@@ -85,21 +85,22 @@ fn for_each_host(text: &str, mut visit: impl FnMut(&str) -> bool) -> bool {
             let after = &lower[start..];
             let slashes = after.len() - after.trim_start_matches(['/', '\\']).len();
             let rest = &after[slashes..];
-            let mut length = rest
+            let length = rest
                 .find(|c: char| {
                     matches!(
                         c,
                         '/' | '\\' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | ',' | ';'
                     ) || c.is_whitespace()
                 })
-                .unwrap_or(rest.len())
-                .min(MAX_AUTHORITY);
-            while !rest.is_char_boundary(length) {
-                length -= 1;
-            }
+                .unwrap_or(rest.len());
             let authority = &rest[..length];
             from = start + slashes + length;
             let host = authority.rsplit('@').next().unwrap_or("");
+            let mut host_len = host.len().min(MAX_AUTHORITY);
+            while !host.is_char_boundary(host_len) {
+                host_len -= 1;
+            }
+            let host = &host[..host_len];
             let host = host.split(':').next().unwrap_or("");
             // A browser percent-decodes the host once it is split off;
             // decoding before the split would move the `/` or `@`.
@@ -361,7 +362,7 @@ impl UrlPolicy {
         // Both views, the webmail/ActiveSync one and the deeper IMAP one, so
         // content any client shows is scanned; every text part in full.
         // Named text parts count too: clients show a lone one as the body.
-        let (parts, truncated) = crate::mime::parts_checked(message);
+        let (parts, truncated) = crate::mime::parts_checked_text(message);
         for part in &parts {
             if part.media_type.starts_with("text/")
                 && let Some(domain) = listed_link(&part.text(), &listed)
@@ -710,5 +711,11 @@ aHR0cHM6Ly9iYWQuZXhhbXBsZS8=\r\n--b-- x\r\n";
             None
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Long userinfo before `@` must not hide the real host.
+        let padded = format!("Subject: x\r\n\r\nhttps://{}@1.2.3.4/phish\r\n", "a".repeat(3000));
+        assert_eq!(
+            policy.verdict(padded.as_bytes()),
+            Some((UrlAction::Reject, "1.2.3.4".to_owned()))
+        );
     }
 }
