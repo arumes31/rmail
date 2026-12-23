@@ -2388,12 +2388,13 @@ fn archived_at(name: &str) -> Option<u64> {
         .or_else(|| name.strip_suffix("-emptied"))
         .unwrap_or(name);
     let (rest, tail) = name.rsplit_once('-')?;
-    tail.parse().ok().or_else(|| {
-        // New emptied archives carry an 8-hex-char suffix before `-emptied`.
-        (tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| rest.rsplit_once('-')?.1.parse().ok())
-            .flatten()
-    })
+    // New emptied archives carry an 8-hex-char suffix before `-emptied`. Check
+    // it first: an all-digit suffix would otherwise parse as a 1970 time and
+    // the archive would be swept at once (timestamps are 10 digits).
+    (tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| rest.rsplit_once('-')?.1.parse().ok())
+        .flatten()
+        .or_else(|| tail.parse().ok())
 }
 
 /// Daily sweep of `deleted-mail/` beside `mail_root` (see [`purge_deleted_mail`]).
@@ -3011,6 +3012,9 @@ mod tests {
         // Both legacy and random-suffix emptied archives are swept like deleted mailboxes.
         assert_eq!(super::archived_at(&archive_name), Some(1000));
         assert_eq!(super::archived_at("bob-1000-emptied"), Some(1000));
+        // An all-digit random suffix is still the suffix, not the time.
+        assert_eq!(super::archived_at("bob-1000-12345639-emptied"), Some(1000));
+        assert_eq!(super::archived_at("bob-1000-0000abcd-emptied"), Some(1000));
         // Missing mailbox: nothing to do; path tricks are refused.
         assert_eq!(
             super::empty_maildir(&root, "nobody@example.test", 1000).unwrap(),
