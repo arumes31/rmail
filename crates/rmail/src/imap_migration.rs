@@ -100,6 +100,13 @@ pub struct MigrationState {
     /// Allow remote hosts on loopback/private/link-local addresses
     /// (`MIGRATION_ALLOW_PRIVATE=true`); off by default against SSRF.
     allow_private: bool,
+    instance_lock: tokio::sync::Mutex<Option<crate::instance_lock::InstanceLock>>,
+    disk_stamp: Mutex<Option<(u64, Option<std::time::SystemTime>)>>,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 impl MigrationState {
@@ -154,14 +161,21 @@ impl MigrationState {
             authorizer,
             wake: tokio::sync::Notify::new(),
             allow_private,
+            instance_lock: tokio::sync::Mutex::new(None),
+            disk_stamp: Mutex::new(None),
         });
         state.save();
         Ok(state)
     }
 
+    pub async fn set_instance_lock(&self, lock: crate::instance_lock::InstanceLock) {
+        *self.instance_lock.lock().await = Some(lock);
+    }
+
     /// Blocking (writes and renames a file): [`Self::save_async`] on the runtime.
     fn save(&self) {
         let _writing = self.writing.lock().unwrap_or_else(|p| p.into_inner());
+        let _flock = crate::util::lock_file(&self.file.with_extension("json.lock")).ok();
         let Ok(bytes) = self
             .jobs
             .lock()
@@ -172,21 +186,51 @@ impl MigrationState {
         };
         if crate::util::write_atomic(&self.file, &bytes, 0o600).is_err() {
             eprintln!("migration: cannot save {}", self.file.display());
+        } else if let Ok(mut stamp) = self.disk_stamp.lock() {
+            *stamp = file_stamp(&self.file);
         }
     }
 
-    async fn save_async(self: &Arc<Self>) {
-        let state = self.clone();
-        let _ = tokio::task::spawn_blocking(move || state.save()).await;
-    }
-
-    async fn update(self: &Arc<Self>, id: &str, change: impl FnOnce(&mut Job)) {
-        if let Ok(mut jobs) = self.jobs.lock()
-            && let Some(job) = jobs.iter_mut().find(|j| j.id == id)
+    /// Reload `jobs.json` under a cross-process flock when another process
+    /// changed it on disk, apply `change`, and save.
+    fn mutate<R>(&self, change: impl FnOnce(&mut Vec<Job>) -> R) -> Option<R> {
+        let _writing = self.writing.lock().unwrap_or_else(|p| p.into_inner());
+        let _flock = crate::util::lock_file(&self.file.with_extension("json.lock")).ok()?;
+        let mut jobs = self.jobs.lock().ok()?;
+        let current_stamp = file_stamp(&self.file);
+        let changed_on_disk = self
+            .disk_stamp
+            .lock()
+            .ok()
+            .is_some_and(|last| current_stamp.is_some() && current_stamp != *last);
+        if changed_on_disk
+            && let Ok(bytes) = std::fs::read(&self.file)
+            && let Ok(disk_jobs) = serde_json::from_slice::<Vec<Job>>(&bytes)
         {
-            change(job);
+            *jobs = disk_jobs;
         }
-        self.save_async().await;
+        let out = change(&mut jobs);
+        if let Ok(bytes) = serde_json::to_vec_pretty(&*jobs) {
+            if crate::util::write_atomic(&self.file, &bytes, 0o600).is_err() {
+                eprintln!("migration: cannot save {}", self.file.display());
+            } else if let Ok(mut stamp) = self.disk_stamp.lock() {
+                *stamp = file_stamp(&self.file);
+            }
+        }
+        Some(out)
+    }
+
+    async fn update(self: &Arc<Self>, id: &str, change: impl FnOnce(&mut Job) + Send + 'static) {
+        let state = self.clone();
+        let id = id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            state.mutate(|jobs| {
+                if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
+                    change(job);
+                }
+            });
+        })
+        .await;
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -220,28 +264,43 @@ impl MigrationState {
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
         loop {
-            // Claimed under one lock: a job deleted while queued never starts.
-            let next = self.jobs.lock().ok().and_then(|mut jobs| {
-                let job = jobs.iter_mut().find(|j| j.state == "queued")?;
-                job.state = "running".into();
-                job.error = None;
-                Some(job.clone())
-            });
-            if let Some(job) = next {
-                self.save_async().await;
-                let result = tokio::select! {
-                    result = migrate(&self, &job) => result,
-                    // Deleted while running: nothing is left to record.
-                    () = self.deleted(&job.id) => continue,
-                };
-                self.update(&job.id, |j| {
-                    j.state = if result.is_ok() { "done" } else { "failed" }.into();
-                    j.error = result.err();
-                    j.password = None;
-                    j.finished_at = Some(crate::util::unix_now());
+            let held = {
+                let mut lock = self.instance_lock.lock().await;
+                crate::instance_lock::try_acquire(&mut lock).await
+            };
+            if held {
+                // Claimed under one cross-process lock: a job deleted elsewhere never starts.
+                let claim_state = self.clone();
+                let next = tokio::task::spawn_blocking(move || {
+                    claim_state
+                        .mutate(|jobs| {
+                            let job = jobs.iter_mut().find(|j| j.state == "queued")?;
+                            job.state = "running".into();
+                            job.error = None;
+                            Some(job.clone())
+                        })
+                        .flatten()
                 })
-                .await;
-                continue;
+                .await
+                .ok()
+                .flatten();
+                if let Some(job) = next {
+                    let result = tokio::select! {
+                        result = migrate(&self, &job) => result,
+                        // Deleted while running: nothing is left to record.
+                        () = self.deleted(&job.id) => continue,
+                    };
+                    let err = result.err();
+                    let ok = err.is_none();
+                    self.update(&job.id, move |j| {
+                        j.state = if ok { "done" } else { "failed" }.into();
+                        j.error = err;
+                        j.password = None;
+                        j.finished_at = Some(crate::util::unix_now());
+                    })
+                    .await;
+                    continue;
+                }
             }
             tokio::select! {
                 changed = stop.changed() => {
@@ -623,10 +682,12 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
             Err(_) => return Err("mailbox list unavailable".into()),
         }
     }
-    let password = job
+    let stored_password = job
         .password
         .clone()
         .ok_or("the remote password is needed to run this job")?;
+    let password = crate::secret_box::open("imap-migration-password", &stored_password)
+        .map_err(|_| "cannot decrypt the stored migration password".to_string())?;
     let (user, domain) = job.mailbox.split_once('@').ok_or("invalid local mailbox")?;
     let mut local = UserMailbox::new(&state.mail_root, MaildirMailboxLimits::default())
         .map_err(|_| "local mail storage unavailable")?;
@@ -685,7 +746,8 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
             _ => 0,
         };
         if last == u32::MAX {
-            return Ok(());
+            done_folders += 1;
+            continue;
         }
         let mut uids: Vec<u32> = client
             .command(&format!("UID SEARCH UID {}:*", last + 1))
@@ -715,13 +777,24 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
             .map_err(|_| "local task failed")??;
         }
         let mut highest = last;
+        let mut since_save = 0usize;
+        let mut last_save = tokio::time::Instant::now();
+        let mut folder_error = None;
         for uid in uids {
             if let Some(error) = overdue() {
-                return Err(error);
+                folder_error = Some(error);
+                break;
             }
-            let replies = client
+            let replies = match client
                 .command(&format!("UID FETCH {uid} (FLAGS INTERNALDATE BODY.PEEK[])"))
-                .await?;
+                .await
+            {
+                Ok(replies) => replies,
+                Err(error) => {
+                    folder_error = Some(error);
+                    break;
+                }
+            };
             let Some(reply) = replies.into_iter().find(|r| !r.literals.is_empty()) else {
                 continue; // expunged meanwhile
             };
@@ -733,7 +806,7 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
                 .and_then(|(value, _)| crate::imap::parse_internal_date(value));
             let message = reply.literals.into_iter().next().unwrap_or_default();
             let (target, local) = (target.clone(), local.clone());
-            tokio::task::spawn_blocking(move || {
+            let stored = tokio::task::spawn_blocking(move || {
                 let mut mailbox = local.lock().map_err(|_| "lock")?;
                 let stored =
                     mailbox
@@ -751,24 +824,46 @@ async fn migrate(state: &Arc<MigrationState>, job: &Job) -> Result<(), String> {
                 Ok::<u32, &'static str>(stored)
             })
             .await
-            .map_err(|_| "local task failed")??;
+            .map_err(|_| "local task failed".to_owned())
+            .and_then(|res| res.map_err(str::to_owned));
+            if let Err(error) = stored {
+                folder_error = Some(error);
+                break;
+            }
             copied += 1;
             highest = uid;
             progress.insert(remote.clone(), (validity, highest));
-            // Saved after every message: a failure or restart must never copy it again.
-            let (p, c) = (progress.clone(), copied);
-            state
-                .update(&job.id, |j| {
-                    j.progress = p;
-                    j.copied = c;
-                })
-                .await;
+            since_save += 1;
+            // Batch progress saves (every 50 messages or 5s, plus folder end / error / finish).
+            if since_save >= 50 || last_save.elapsed() >= Duration::from_secs(5) {
+                let (p, c) = (progress.clone(), copied);
+                state
+                    .update(&job.id, move |j| {
+                        j.progress = p;
+                        j.copied = c;
+                    })
+                    .await;
+                since_save = 0;
+                last_save = tokio::time::Instant::now();
+            }
+        }
+        if let Some(error) = folder_error {
+            if since_save > 0 {
+                let (p, c) = (progress.clone(), copied);
+                state
+                    .update(&job.id, move |j| {
+                        j.progress = p;
+                        j.copied = c;
+                    })
+                    .await;
+            }
+            return Err(error);
         }
         progress.insert(remote.clone(), (validity, highest));
         done_folders += 1;
         let (p, c) = (progress.clone(), copied);
         state
-            .update(&job.id, |j| {
+            .update(&job.id, move |j| {
                 j.progress = p;
                 j.copied = c;
                 j.folders = done_folders;
@@ -871,6 +966,10 @@ async fn create(
         Security::Tls => 993,
         _ => 143,
     });
+    let sealed_password = match crate::secret_box::seal("imap-migration-password", &request.password) {
+        Ok(value) => value,
+        Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, "cannot protect migration password"),
+    };
     let job = Job {
         id: crate::queue_publish::generate_job_id(std::time::SystemTime::now()),
         mailbox,
@@ -878,7 +977,7 @@ async fn create(
         port,
         security: request.security,
         username: request.username,
-        password: Some(request.password),
+        password: Some(sealed_password),
         insecure: request.insecure,
         state: "queued".into(),
         copied: 0,
@@ -889,19 +988,29 @@ async fn create(
         progress: BTreeMap::new(),
     };
     let body = view(&job);
-    {
-        let Ok(mut jobs) = state.jobs.lock() else {
-            return reply(StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
-        };
-        if jobs.len() >= MAX_JOBS {
+    let save_state = state.clone();
+    let pushed = tokio::task::spawn_blocking(move || {
+        save_state.mutate(|jobs| {
+            if jobs.len() >= MAX_JOBS {
+                return false;
+            }
+            jobs.push(job);
+            true
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+    match pushed {
+        Some(true) => {}
+        Some(false) => {
             return reply(
                 StatusCode::BAD_REQUEST,
                 "too many jobs; delete finished ones first",
             );
         }
-        jobs.push(job);
+        None => return reply(StatusCode::INTERNAL_SERVER_ERROR, "unavailable"),
     }
-    state.save_async().await;
     state.wake.notify_one();
     crate::admin_audit::record_global(
         &headers,
@@ -929,36 +1038,44 @@ async fn rerun(
         .password
         .filter(|p| !p.is_empty() && p.len() <= 1024 && !p.chars().any(char::is_control));
     let new_password = password.is_some();
-    let outcome = {
-        let Ok(mut jobs) = state.jobs.lock() else {
-            return reply(StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
-        };
-        match jobs.iter_mut().find(|j| j.id == id) {
-            None => Err(reply(StatusCode::NOT_FOUND, "no such job")),
-            Some(job) if job.state == "running" || job.state == "queued" => Err(reply(
-                StatusCode::CONFLICT,
-                "the job is already waiting or running",
-            )),
-            Some(job) => {
-                if let Some(p) = password {
-                    job.password = Some(p);
-                }
-                if job.password.is_none() {
-                    Err(reply(
-                        StatusCode::BAD_REQUEST,
-                        "enter the remote password to run the job again",
-                    ))
-                } else {
-                    job.state = "queued".into();
-                    job.error = None;
-                    Ok(view(job))
-                }
-            }
-        }
+    let sealed_password = match password {
+        Some(p) => match crate::secret_box::seal("imap-migration-password", &p) {
+            Ok(value) => Some(value),
+            Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, "cannot protect migration password"),
+        },
+        None => None,
     };
+    let save_state = state.clone();
+    let run_id = id.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        save_state
+            .mutate(|jobs| match jobs.iter_mut().find(|j| j.id == run_id) {
+                None => Err((StatusCode::NOT_FOUND, "no such job")),
+                Some(job) if job.state == "running" || job.state == "queued" => {
+                    Err((StatusCode::CONFLICT, "the job is already waiting or running"))
+                }
+                Some(job) => {
+                    if let Some(p) = sealed_password {
+                        job.password = Some(p);
+                    }
+                    if job.password.is_none() {
+                        Err((
+                            StatusCode::BAD_REQUEST,
+                            "enter the remote password to run the job again",
+                        ))
+                    } else {
+                        job.state = "queued".into();
+                        job.error = None;
+                        Ok(view(job))
+                    }
+                }
+            })
+            .unwrap_or(Err((StatusCode::INTERNAL_SERVER_ERROR, "unavailable")))
+    })
+    .await
+    .unwrap_or(Err((StatusCode::INTERNAL_SERVER_ERROR, "unavailable")));
     match outcome {
         Ok(body) => {
-            state.save_async().await;
             state.wake.notify_one();
             crate::admin_audit::record_global(
                 &headers,
@@ -970,7 +1087,7 @@ async fn rerun(
             .await;
             Json(body).into_response()
         }
-        Err(response) => response,
+        Err((status, message)) => reply(status, message),
     }
 }
 
@@ -983,20 +1100,23 @@ async fn remove(
     if !state.authorizer.authorize(&headers) {
         return reply(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let removed = state
-        .jobs
-        .lock()
-        .map(|mut jobs| {
-            let before = jobs.len();
-            // A running job stops within a second (`MigrationState::deleted`).
-            jobs.retain(|j| j.id != id);
-            before != jobs.len()
-        })
-        .unwrap_or(false);
+    let save_state = state.clone();
+    let del_id = id.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        save_state
+            .mutate(|jobs| {
+                let before = jobs.len();
+                // A running job stops within a second (`MigrationState::deleted`).
+                jobs.retain(|j| j.id != del_id);
+                before != jobs.len()
+            })
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
     if !removed {
         return reply(StatusCode::NOT_FOUND, "no such job");
     }
-    state.save_async().await;
     crate::admin_audit::record_global(
         &headers,
         client_ip(client),
@@ -1229,7 +1349,7 @@ mod tests {
         let writing = state.writing.lock().unwrap();
         let save = tokio::spawn({
             let state = state.clone();
-            async move { state.save_async().await }
+            async move { tokio::task::spawn_blocking(move || state.save()).await.unwrap() }
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!save.is_finished());

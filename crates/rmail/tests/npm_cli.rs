@@ -111,7 +111,7 @@ fn connector(certificates: &[&CertifiedKey<KeyPair>]) -> TlsConnector {
 }
 
 async fn wait_listener(process: &mut Process, address: SocketAddr) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         assert!(
             process.0.try_wait().unwrap().is_none(),

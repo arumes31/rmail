@@ -219,13 +219,13 @@ pub fn report(
         return Err(QuotaError::InvalidRoot);
     }
     let mut report = QuotaReport::default();
-    let mut seen_users: Vec<String> = Vec::new();
-    let mut seen_domains: Vec<String> = Vec::new();
+    let mut seen_users = std::collections::HashSet::new();
+    let mut seen_domains = std::collections::HashSet::new();
 
     // Configured users first so missing mailboxes are visible.
     for (address, limit) in &config.users {
         let address = address.to_ascii_lowercase();
-        seen_users.push(address.clone());
+        seen_users.insert(address.clone());
         let (user, domain) = address.split_once('@').ok_or(QuotaError::InvalidName)?;
         // An entry delivery cannot resolve (".." would be the whole domain) has no mailbox.
         let usage = match crate::quota_store::deliverable(&address) {
@@ -271,13 +271,12 @@ pub fn report(
                 continue;
             }
             let address = format!("{user_name}@{}", domain_name.to_ascii_lowercase());
-            if seen_users.iter().any(|known| known == &address) {
+            if !seen_users.insert(address.clone()) {
                 continue;
             }
             let Some(summary) = scan(&user.path(), limits)? else {
                 continue;
             };
-            seen_users.push(address.clone());
             report.total_bytes = report.total_bytes.saturating_add(summary.bytes);
             report.users.push(UserUsage {
                 address,
@@ -293,11 +292,26 @@ pub fn report(
         }
     }
 
-    // Configured domains first, then aggregate the rest.
+    // Configured domains first, then aggregate the rest — both from `report.users`
+    // so every domain directory is scanned at most once.
+    let mut by_domain: std::collections::HashMap<String, (u64, usize, bool)> =
+        std::collections::HashMap::new();
+    for user in &report.users {
+        let Some((_, domain)) = user.address.split_once('@') else {
+            continue;
+        };
+        if user.state == QuotaState::Missing {
+            continue;
+        }
+        let entry = by_domain.entry(domain.to_owned()).or_insert((0, 0, false));
+        entry.0 = entry.0.saturating_add(user.used_bytes);
+        entry.1 = entry.1.saturating_add(1);
+        entry.2 |= user.truncated;
+    }
     for (domain, limit) in &config.domains {
         let domain = domain.to_ascii_lowercase();
-        seen_domains.push(domain.clone());
-        let (used, users, truncated) = aggregate_domain(mail_root, &domain, limits)?;
+        seen_domains.insert(domain.clone());
+        let (used, users, truncated) = by_domain.get(&domain).copied().unwrap_or((0, 0, false));
         report.domains.push(DomainUsage {
             domain,
             used_bytes: used,
@@ -310,38 +324,21 @@ pub fn report(
             users,
         });
     }
-    for user in &report.users {
-        let Some((_, domain)) = user.address.split_once('@') else {
-            continue;
-        };
-        if seen_domains.iter().any(|known| known == domain)
-            || config
-                .domains
-                .iter()
-                .any(|(configured, _)| configured.eq_ignore_ascii_case(domain))
-        {
+    for (domain, (used, users, truncated)) in by_domain {
+        if !seen_domains.insert(domain.clone()) {
             continue;
         }
-        let entry = report
-            .domains
-            .iter_mut()
-            .find(|entry| entry.domain == domain);
-        match entry {
-            Some(entry) => {
-                entry.used_bytes = entry.used_bytes.saturating_add(user.used_bytes);
-                entry.users = entry.users.saturating_add(1);
-            }
-            None => {
-                seen_domains.push(domain.to_owned());
-                report.domains.push(DomainUsage {
-                    domain: domain.to_owned(),
-                    used_bytes: user.used_bytes,
-                    limit_bytes: None,
-                    state: QuotaState::Unlimited,
-                    users: 1,
-                });
-            }
-        }
+        report.domains.push(DomainUsage {
+            domain,
+            used_bytes: used,
+            limit_bytes: None,
+            state: if truncated {
+                QuotaState::Truncated
+            } else {
+                QuotaState::Unlimited
+            },
+            users,
+        });
     }
     report.users.sort_by(|a, b| a.address.cmp(&b.address));
     report.domains.sort_by(|a, b| a.domain.cmp(&b.domain));
@@ -355,35 +352,6 @@ fn scan(path: &Path, limits: ReportLimits) -> Result<Option<UsageSummary>, Quota
     directory_usage(path, limits.usage_limits())
         .map(Some)
         .map_err(|_| QuotaError::Io)
-}
-
-fn aggregate_domain(
-    mail_root: &Path,
-    domain: &str,
-    limits: ReportLimits,
-) -> Result<(u64, usize, bool), QuotaError> {
-    let directory = mail_root.join(domain);
-    if !directory.is_dir() {
-        return Ok((0, 0, false));
-    }
-    let users = std::fs::read_dir(&directory).map_err(|_| QuotaError::Io)?;
-    let mut used = 0u64;
-    let mut count = 0usize;
-    let mut truncated = false;
-    for user in users {
-        let Ok(user) = user else {
-            continue;
-        };
-        if !user.path().is_dir() {
-            continue;
-        }
-        if let Some(summary) = scan(&user.path(), limits)? {
-            used = used.saturating_add(summary.bytes);
-            truncated |= summary.truncated;
-            count = count.saturating_add(1);
-        }
-    }
-    Ok((used, count, truncated))
 }
 
 fn state_for(used: u64, limit: u64, warn_percent: u8) -> QuotaState {

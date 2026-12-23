@@ -862,12 +862,24 @@ async fn run(
         }
     };
     if request.inbound {
-        // Only to this server's own domains: the probe goes to the domain's MX.
-        let hosted = match &state.pool {
-            Some(pool) => crate::doctor::hosted_domains(pool).await.ok(),
-            None => None,
+        // Only to this server's own domains: query directly without the doctor cap.
+        let exists = match &state.pool {
+            Some(pool) => tokio::time::timeout(
+                Duration::from_secs(3),
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM rmail.admin_domain_list()
+                     WHERE lower(name) = lower($1) AND NOT coalesce(disabled, false))",
+                )
+                .bind(&domain)
+                .fetch_one(pool),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false),
+            None => false,
         };
-        if !hosted.is_some_and(|domains| domains.contains(&domain)) {
+        if !exists {
             return error(
                 StatusCode::BAD_REQUEST,
                 "the inbound test needs a domain of this server",

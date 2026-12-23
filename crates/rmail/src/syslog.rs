@@ -139,11 +139,11 @@ impl fmt::Display for SyslogError {
 
 impl std::error::Error for SyslogError {}
 
-/// Resolve once and send one datagram/stream per message.
+/// Send one datagram/stream per message, resolving the target lazily on each
+/// send so rotated container IPs work and startup never blocks on DNS.
 pub struct SyslogEmitter {
     target: SyslogTarget,
     settings: SyslogSettings,
-    addresses: Vec<SocketAddr>,
     timeout: Duration,
 }
 
@@ -157,21 +157,9 @@ impl SyslogEmitter {
         if timeout.is_zero() || timeout > Duration::from_secs(30) {
             return Err(SyslogError::InvalidSettings);
         }
-        let lookup = tokio::time::timeout(
-            timeout,
-            tokio::net::lookup_host((target.host.as_str(), target.port)),
-        )
-        .await
-        .map_err(|_| SyslogError::Timeout)?
-        .map_err(|_| SyslogError::Connect)?;
-        let addresses: Vec<SocketAddr> = lookup.collect();
-        if addresses.is_empty() {
-            return Err(SyslogError::Connect);
-        }
         Ok(Self {
             target,
             settings,
-            addresses,
             timeout,
         })
     }
@@ -200,11 +188,27 @@ impl SyslogEmitter {
         self.dispatch(payload.as_bytes()).await
     }
 
+    async fn resolve(&self) -> Result<Vec<SocketAddr>, SyslogError> {
+        let lookup = tokio::time::timeout(
+            self.timeout,
+            tokio::net::lookup_host((self.target.host.as_str(), self.target.port)),
+        )
+        .await
+        .map_err(|_| SyslogError::Timeout)?
+        .map_err(|_| SyslogError::Connect)?;
+        let addresses: Vec<SocketAddr> = lookup.collect();
+        if addresses.is_empty() {
+            return Err(SyslogError::Connect);
+        }
+        Ok(addresses)
+    }
+
     async fn dispatch(&self, payload: &[u8]) -> Result<(), SyslogError> {
+        let addresses = self.resolve().await?;
         match self.target.transport {
             SyslogTransport::Udp => {
                 let mut last = SyslogError::Io;
-                for address in &self.addresses {
+                for address in &addresses {
                     let socket = match tokio::net::UdpSocket::bind(udp_bind_addr(address)).await {
                         Ok(socket) => socket,
                         Err(_) => {
@@ -223,7 +227,7 @@ impl SyslogEmitter {
             }
             SyslogTransport::Tcp => {
                 let mut last = SyslogError::Connect;
-                for address in &self.addresses {
+                for address in &addresses {
                     let connect =
                         tokio::time::timeout(self.timeout, tokio::net::TcpStream::connect(address))
                             .await;
@@ -397,15 +401,19 @@ fn facility_from_name(name: &str) -> Option<u8> {
     })
 }
 
-/// `rmail healthcheck syslog`: require SYSLOG_TARGET and send one test
-/// message. No vendor target exists.
-pub async fn healthcheck() -> Result<(), String> {
-    let target = std::env::var("SYSLOG_TARGET")
-        .map_err(|_| "SYSLOG_TARGET is required (udp://host:port or tcp://host:port)")?;
-    let target = SyslogTarget::parse(&target).map_err(|error| error.to_string())?;
+/// Build a [`SyslogEmitter`] from `SYSLOG_*` environment variables when
+/// `SYSLOG_TARGET` is configured and non-empty.
+pub async fn from_env(default_hostname: &str) -> Result<Option<SyslogEmitter>, String> {
+    let Some(raw) = std::env::var("SYSLOG_TARGET")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let target = SyslogTarget::parse(raw.trim()).map_err(|error| error.to_string())?;
     let hostname = std::env::var("SYSLOG_HOSTNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "localhost".into());
+        .unwrap_or_else(|_| default_hostname.to_owned());
     let format = match std::env::var("SYSLOG_FORMAT")
         .unwrap_or_else(|_| "rfc5424".into())
         .as_str()
@@ -430,6 +438,36 @@ pub async fn healthcheck() -> Result<(), String> {
     let emitter = SyslogEmitter::new(target, settings, Duration::from_secs(5))
         .await
         .map_err(|error| error.to_string())?;
+    Ok(Some(emitter))
+}
+
+/// Forward queued log lines to `emitter` until the channel closes or `stop` fires.
+pub async fn run_shipper(
+    emitter: SyslogEmitter,
+    mut rx: tokio::sync::mpsc::Receiver<String>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            line = rx.recv() => {
+                let Some(line) = line else { break };
+                let _ = emitter.send(&line).await;
+            }
+        }
+    }
+}
+
+/// `rmail healthcheck syslog`: require SYSLOG_TARGET and send one test
+/// message. No vendor target exists.
+pub async fn healthcheck() -> Result<(), String> {
+    let emitter = from_env("localhost")
+        .await?
+        .ok_or("SYSLOG_TARGET is required (udp://host:port or tcp://host:port)")?;
     emitter
         .send("rmail syslog test")
         .await

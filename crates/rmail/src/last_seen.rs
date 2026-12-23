@@ -97,13 +97,16 @@ pub async fn flush(pool: &sqlx::PgPool) {
 }
 
 /// Flush every minute until `stop`, and once more on the way out.
-pub async fn flush_loop(pool: sqlx::PgPool, mut stop: tokio::sync::watch::Receiver<bool>) {
+pub async fn flush_loop(
+    pool: sqlx::PgPool,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), &'static str> {
     loop {
         tokio::select! {
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
                     flush(&pool).await;
-                    return;
+                    return Ok(());
                 }
             }
             _ = tokio::time::sleep(FLUSH_EVERY) => flush(&pool).await,

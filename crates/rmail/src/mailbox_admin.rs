@@ -1467,7 +1467,7 @@ async fn impersonate(
             "the audit log is unavailable, not signed in",
         );
     }
-    let Some(code) = users.impersonation_code(&address, &admin) else {
+    let Some(code) = users.impersonation_code(&address, &admin).await else {
         return reply(StatusCode::SERVICE_UNAVAILABLE, "try again in a minute");
     };
     Json(json!({ "code": code })).into_response()
@@ -2399,6 +2399,7 @@ fn archived_at(name: &str) -> Option<u64> {
 /// Daily sweep of `deleted-mail/` beside `mail_root` (see [`purge_deleted_mail`]).
 pub async fn purge_deleted_mail_loop(
     mail_root: std::path::PathBuf,
+    mut lock: Option<crate::instance_lock::InstanceLock>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     let archive_root = mail_root
@@ -2406,13 +2407,15 @@ pub async fn purge_deleted_mail_loop(
         .ok_or("mail root has no parent directory")?
         .join("deleted-mail");
     loop {
-        let root = archive_root.clone();
-        let swept = tokio::task::spawn_blocking(move || {
-            purge_deleted_mail(&root, DELETED_MAIL_RETENTION, crate::util::unix_now())
-        })
-        .await;
-        if !matches!(swept, Ok(Ok(_))) {
-            eprintln!("rmail: deleted-mail purge failed");
+        if crate::instance_lock::try_acquire(&mut lock).await {
+            let root = archive_root.clone();
+            let swept = tokio::task::spawn_blocking(move || {
+                purge_deleted_mail(&root, DELETED_MAIL_RETENTION, crate::util::unix_now())
+            })
+            .await;
+            if !matches!(swept, Ok(Ok(_))) {
+                eprintln!("rmail: deleted-mail purge failed");
+            }
         }
         tokio::select! {
             changed = stop.changed() => {

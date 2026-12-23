@@ -57,7 +57,7 @@ seal() {
   fi
 }
 
-CID=$(dc ps -q rmail)
+CID=$(dc ps -q rmail | head -n 1)
 [ -n "$CID" ] || { echo "rmail is not running" >&2; exit 1; }
 # The image name from the compose file (rmail:latest in compose.yaml).
 IMAGE=$(docker inspect -f '{{.Config.Image}}' "$CID")

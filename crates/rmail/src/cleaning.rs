@@ -347,15 +347,6 @@ fn delete_file(path: &Path, size: u64, limits: CleaningLimits, summary: &mut Cle
         Ok(()) => {
             summary.files_deleted = summary.files_deleted.saturating_add(1);
             summary.bytes_deleted = summary.bytes_deleted.saturating_add(size);
-            // Maildir message (<folder>/cur|new/<file>): drop its UID list entry.
-            if let (Some(name), Some(folder)) = (
-                path.file_name().and_then(|n| n.to_str()),
-                path.parent()
-                    .filter(|dir| dir.ends_with("cur") || dir.ends_with("new"))
-                    .and_then(Path::parent),
-            ) {
-                let _ = crate::uidlist::forget(folder, &[name]);
-            }
         }
         Err(_) => summary.errors = summary.errors.saturating_add(1),
     }
@@ -510,6 +501,7 @@ pub async fn run(
     interval: Duration,
     policy: CleaningPolicy,
     rotation: RotationPolicy,
+    mut lock: Option<crate::instance_lock::InstanceLock>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     if interval < Duration::from_secs(60) || interval > Duration::from_secs(86_400) {
@@ -524,33 +516,38 @@ pub async fn run(
         if *stop.borrow() {
             return Ok(());
         }
-        let task_root = root.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let now = SystemTime::now();
-            let rotation = rotate_logs(&task_root.join("log"), rotation, limits, now);
-            let cleaning = clean_logs(&task_root, policy, limits, now);
-            (rotation, cleaning)
-        })
-        .await
-        .map_err(|_| "log cleaning task failed")?;
-        if let Ok(rotation) = &result.0
-            && (rotation.errors > 0 || rotation.truncated)
-        {
-            eprintln!(
-                "log rotation incomplete: scanned={} rotated={} errors={} truncated={}",
-                rotation.entries_scanned,
-                rotation.files_rotated,
-                rotation.errors,
-                rotation.truncated
-            );
-        }
-        match result.1 {
-            Ok(summary) if summary.errors > 0 || summary.truncated => eprintln!(
-                "log cleaning incomplete: scanned={} deleted={} errors={} truncated={}",
-                summary.entries_scanned, summary.files_deleted, summary.errors, summary.truncated
-            ),
-            Ok(_) => {}
-            Err(_) => eprintln!("log cleaning failed: invalid configuration"),
+        if crate::instance_lock::try_acquire(&mut lock).await {
+            let task_root = root.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let now = SystemTime::now();
+                let rotation = rotate_logs(&task_root.join("log"), rotation, limits, now);
+                let cleaning = clean_logs(&task_root, policy, limits, now);
+                (rotation, cleaning)
+            })
+            .await
+            .map_err(|_| "log cleaning task failed")?;
+            if let Ok(rotation) = &result.0
+                && (rotation.errors > 0 || rotation.truncated)
+            {
+                eprintln!(
+                    "log rotation incomplete: scanned={} rotated={} errors={} truncated={}",
+                    rotation.entries_scanned,
+                    rotation.files_rotated,
+                    rotation.errors,
+                    rotation.truncated
+                );
+            }
+            match result.1 {
+                Ok(summary) if summary.errors > 0 || summary.truncated => eprintln!(
+                    "log cleaning incomplete: scanned={} deleted={} errors={} truncated={}",
+                    summary.entries_scanned,
+                    summary.files_deleted,
+                    summary.errors,
+                    summary.truncated
+                ),
+                Ok(_) => {}
+                Err(_) => eprintln!("log cleaning failed: invalid configuration"),
+            }
         }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}

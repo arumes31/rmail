@@ -400,8 +400,9 @@ impl fmt::Display for QueueError {
 
 impl std::error::Error for QueueError {}
 
-/// Serializes job rewrites in this process, so [`QueueSpool::reschedule`]'s
-/// read-modify-write cannot interleave with a worker's [`QueueSpool::save`].
+/// Serializes job rewrites in this process, paired with a cross-process
+/// flock on `<root>/.lock`, so [`QueueSpool::reschedule`] cannot interleave
+/// with a worker's [`QueueSpool::save`] on another instance.
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Debug)]
@@ -412,6 +413,8 @@ pub struct QueueSpool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueueListing {
     pub jobs: Vec<(PathBuf, QueueJob)>,
+    /// Recorded payload size of each job in `jobs`, read from its header.
+    pub payload_bytes: std::collections::HashMap<String, u64>,
     pub truncated: bool,
     pub skipped: u64,
 }
@@ -455,6 +458,7 @@ impl QueueSpool {
         let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _flock = crate::util::lock_file(&self.root.join(".lock")).map_err(|_| QueueError::Io)?;
         self.save_locked(job)
     }
 
@@ -471,6 +475,7 @@ impl QueueSpool {
         let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _flock = crate::util::lock_file(&self.root.join(".lock")).map_err(|_| QueueError::Io)?;
         let mut job = self.load(id)?;
         if !eligible(&job) {
             return Ok(None);
@@ -602,13 +607,14 @@ impl QueueSpool {
             }
             // A damaged file is skipped, not fatal: it must not stall the
             // whole queue or quarantine; `load` still reports it as Corrupt.
-            let job = match read_head(&path).map(|head| parse_with(&head, false)) {
-                Ok(Ok(job)) if job.id == id => job,
-                _ => {
-                    listing.skipped = listing.skipped.saturating_add(1);
-                    continue;
-                }
-            };
+            let (job, payload_len) =
+                match read_head(&path).map(|head| parse_with_size(&head, false)) {
+                    Ok(Ok((job, size))) if job.id == id => (job, size),
+                    _ => {
+                        listing.skipped = listing.skipped.saturating_add(1);
+                        continue;
+                    }
+                };
             if !keep(&job) {
                 continue;
             }
@@ -623,25 +629,29 @@ impl QueueSpool {
             } else {
                 job
             };
+            listing.payload_bytes.insert(job.id.clone(), payload_len);
             listing.jobs.push((path, job));
         }
         listing.jobs.sort_by(|a, b| a.1.id.cmp(&b.1.id));
         Ok(listing)
     }
 
-    /// Payload size of job `id` as its header records it, without reading
-    /// the payload (the jobs of [`Self::list_heads`] hold only a prefix).
-    pub fn payload_bytes(&self, id: &str) -> Option<u64> {
-        validate_id(id).ok()?;
-        let head = read_head(&self.job_path(id)).ok()?;
-        let end = head.windows(2).position(|window| window == b"\n\n")?;
-        let header = std::str::from_utf8(&head[..end]).ok()?;
-        header
-            .lines()
-            .last()?
-            .strip_prefix("payload ")?
-            .parse()
-            .ok()
+    /// Read only the queue metadata header (4 KiB prefix, falling back to full
+    /// head when many recipients push `\n\n` past 4 KiB).
+    pub fn read_meta(&self, id: &str) -> Result<QueueJob, QueueError> {
+        use std::io::Read as _;
+        validate_id(id)?;
+        let path = self.job_path(id);
+        let mut buf = Vec::new();
+        File::open(&path)
+            .map_err(|_| QueueError::Io)?
+            .take(4096)
+            .read_to_end(&mut buf)
+            .map_err(|_| QueueError::Io)?;
+        if !buf.windows(2).any(|w| w == b"\n\n") {
+            buf = read_head(&path).map_err(|_| QueueError::Io)?;
+        }
+        parse_with_size(&buf, false).map(|(job, _)| job)
     }
 
     fn job_path(&self, id: &str) -> PathBuf {
@@ -802,12 +812,12 @@ fn read_head(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 fn parse(bytes: &[u8]) -> Result<QueueJob, QueueError> {
-    parse_with(bytes, true)
+    parse_with_size(bytes, true).map(|(job, _)| job)
 }
 
 /// With `whole == false`, `bytes` may be a prefix of the file: the payload is
 /// the part present and may be shorter than its recorded length.
-fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
+fn parse_with_size(bytes: &[u8], whole: bool) -> Result<(QueueJob, u64), QueueError> {
     if bytes.len() > MAX_JOB_BYTES {
         return Err(QueueError::TooLarge);
     }
@@ -836,6 +846,7 @@ fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
     let mut recipients: Vec<RecipientState> = Vec::new();
     let mut delay_warned = false;
     let mut owner = None;
+    let expected_payload;
     loop {
         let Some(line) = lines.next() else {
             return Err(QueueError::Corrupt);
@@ -849,6 +860,7 @@ fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
             if lines.next().is_some() {
                 return Err(QueueError::Corrupt);
             }
+            expected_payload = expected;
             break;
         }
         if let Some(rest) = line.strip_prefix("owner ") {
@@ -918,7 +930,7 @@ fn parse_with(bytes: &[u8], whole: bool) -> Result<QueueJob, QueueError> {
     if job.expires_at < job.created_at {
         return Err(QueueError::InvalidJob);
     }
-    Ok(job)
+    Ok((job, expected_payload))
 }
 
 fn field<'a>(line: Option<&'a str>, prefix: &str) -> Result<&'a str, QueueError> {
@@ -1540,7 +1552,7 @@ mod tests {
         // A head claiming more payload than the file holds is still corrupt.
         let truncated = &fs::read(spool.root().join("jobs").join("big.job")).unwrap()[..1000];
         assert_eq!(parse(truncated), Err(QueueError::Corrupt));
-        assert!(parse_with(truncated, false).is_ok());
+        assert!(parse_with_size(truncated, false).is_ok());
     }
 
     #[test]

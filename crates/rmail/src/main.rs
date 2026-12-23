@@ -179,16 +179,17 @@ async fn serve() -> Result<(), String> {
         .map_err(|_| "invalid PostgreSQL connection configuration")?;
     // Lazy pool: say once, with the fix, when the database is not usable.
     tokio::spawn(rmail::startup_hint::check_database(pool.clone()));
-    // Background loops over the shared spools run in one instance at a time.
-    let instance_lock = |key| {
+    // Background loops over the shared spools run in one instance at a time,
+    // sharing one dedicated PostgreSQL connection for advisory locks.
+    let lock_hub = rmail::instance_lock::InstanceLockHub::new(
         config
             .database_url
             .parse::<PgConnectOptions>()
-            .map(|options| {
-                let key = rmail::instance_lock::spool_key(key, std::path::Path::new(&data_root));
-                rmail::instance_lock::InstanceLock::new(options, key)
-            })
-            .map_err(|_| "invalid PostgreSQL connection configuration")
+            .map_err(|_| "invalid PostgreSQL connection configuration")?,
+    );
+    let instance_lock = |key| {
+        let key = rmail::instance_lock::spool_key(key, std::path::Path::new(&data_root));
+        lock_hub.lock(key)
     };
     let mut dovecot_pool: Option<sqlx::PgPool> = None;
     let passdb = match &config.dovecot_database_url {
@@ -454,6 +455,13 @@ async fn serve() -> Result<(), String> {
                 stop.subscribe(),
             ));
         }
+        // Optional live SYSLOG_TARGET shipping (bounded mpsc, drops on backpressure).
+        if let Some(emitter) = rmail::syslog::from_env(&config.mail_hostname).await? {
+            let (tx, rx) = tokio::sync::mpsc::channel(1024);
+            log_ring.set_syslog(tx);
+            let syslog_stop = stop.subscribe();
+            tokio::spawn(rmail::syslog::run_shipper(emitter, rx, syslog_stop));
+        }
         if let Some(cleaning) = config.cleaning {
             services.spawn(rmail::cleaning::run(
                 layout.root.clone(),
@@ -471,6 +479,7 @@ async fn serve() -> Result<(), String> {
                     max_age: Duration::from_secs(cleaning.log_max_age_days.saturating_mul(86_400)),
                     generations: cleaning.log_generations,
                 },
+                Some(instance_lock(rmail::instance_lock::CLEANING)),
                 stop.subscribe(),
             ));
         }
@@ -541,16 +550,19 @@ async fn serve() -> Result<(), String> {
         }
         services.spawn(rmail::mailbox_admin::purge_deleted_mail_loop(
             layout.mail.clone(),
+            Some(instance_lock(rmail::instance_lock::PURGE_DELETED)),
             stop.subscribe(),
         ));
         // Webmail folder policies: archive and delete old mail hourly.
         services.spawn(rmail::folder_policy::run(
             pool.clone(),
             layout.mail.clone(),
+            Some(instance_lock(rmail::instance_lock::FOLDER_POLICY)),
             stop.subscribe(),
         ));
         services.spawn(rmail::quarantine_store::expire_loop(
             quarantine_store.clone(),
+            Some(instance_lock(rmail::instance_lock::QUARANTINE_EXPIRE)),
             stop.subscribe(),
         ));
         // IMAP moves into / out of Junk train rspamd through its controller.
@@ -580,6 +592,7 @@ async fn serve() -> Result<(), String> {
                 ),
                 config.mail_hostname.clone(),
                 interval,
+                Some(instance_lock(rmail::instance_lock::QUARANTINE_DIGEST)),
                 stop.subscribe(),
             ));
         }
@@ -614,6 +627,7 @@ async fn serve() -> Result<(), String> {
             .map_err(|_| "invalid quarantine sign-in configuration")?,
             auth_throttle.clone(),
         ));
+        users.set_pool(pool.clone());
         // Webmail (/web/) shares the mailbox sign-in and session.
         // Users' Sieve scripts: one shared, reloadable library for delivery,
         // webmail settings and ManageSieve.
@@ -697,17 +711,19 @@ async fn serve() -> Result<(), String> {
                 .with_pool(pool.clone()),
         );
         // Last activity per mailbox: collected in memory, written once a minute.
-        tokio::spawn(rmail::last_seen::flush_loop(pool.clone(), stop.subscribe()));
+        services.spawn(rmail::last_seen::flush_loop(pool.clone(), stop.subscribe()));
         // To Do reminders arrive as mail from todo@<domain>, also with no browser open.
-        tokio::spawn(rmail::pim::reminder_loop(
+        services.spawn(rmail::pim::reminder_loop(
             layout.root.join("dav"),
             layout.mail.clone(),
             config.mail_hostname.clone(),
+            Some(instance_lock(rmail::instance_lock::PIM_REMINDERS)),
             stop.subscribe(),
         ));
         // Snoozed webmail messages come back to the Inbox when due.
-        tokio::spawn(rmail::webmail::snooze_loop(
+        services.spawn(rmail::webmail::snooze_loop(
             layout.mail.clone(),
+            Some(instance_lock(rmail::instance_lock::SNOOZE)),
             stop.subscribe(),
         ));
         // Passkey sign-in for admins and mailboxes; RP id MAIL_HOSTNAME, origin
@@ -811,6 +827,9 @@ async fn serve() -> Result<(), String> {
                             .map_err(|_| "ACME http-01 listener failed")
                     });
                 }
+                manager
+                    .set_instance_lock(instance_lock(rmail::instance_lock::ACME))
+                    .await;
                 services.spawn(manager.clone().run(stop.subscribe()));
                 Some(manager)
             }
@@ -971,9 +990,12 @@ async fn serve() -> Result<(), String> {
                 .map_err(|_| "cannot open the admin queue spool".to_string())?;
             let daily = daily_stats.clone();
             let redis: Option<std::sync::Arc<dyn rmail::redis_admin::RedisAdmin>> =
-                match std::env::var("REDIS_ADMIN_URL") {
-                    Ok(url) => {
-                        let target = rmail::stats_redis::RedisStatsTarget::parse(&url)
+                match std::env::var("REDIS_ADMIN_URL")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    Some(url) => {
+                        let target = rmail::stats_redis::RedisStatsTarget::parse(url.trim())
                             .map_err(|_| "invalid REDIS_ADMIN_URL")?;
                         let client = rmail::redis_admin::RedisFlushClient::new(
                             target,
@@ -984,7 +1006,7 @@ async fn serve() -> Result<(), String> {
                         .with_password(std::env::var("REDIS_ADMIN_PASSWORD").ok());
                         Some(std::sync::Arc::new(client))
                     }
-                    Err(_) => None,
+                    None => None,
                 };
             // With ACME enabled it is the only certificate writer: no manual upload.
             let tls = match config.tls.as_ref().filter(|_| config.acme.is_none()) {
@@ -1026,6 +1048,42 @@ async fn serve() -> Result<(), String> {
                 services.spawn(monitor.clone().run(stop.subscribe()));
             }
             let dns_health = std::sync::Arc::new(dns_health);
+            let thresholds_state = std::sync::Arc::new(
+                rmail::monitoring_thresholds::ThresholdsWebState::new(
+                    spool.clone(),
+                    daily.clone(),
+                    queue_policy,
+                    rmail::monitoring_snapshot::SnapshotLimits::default(),
+                    rmail::monitoring_thresholds::Thresholds::default(),
+                    gate_authorizer.clone(),
+                )
+                .map_err(|_| "invalid monitoring thresholds configuration")?
+                .with_store(pool.clone()),
+            );
+            // Alerting: rule checks every minute; alert mail goes through the
+            // queue spool and leaves on the next queue poll.
+            let alert_mailer: std::sync::Arc<
+                dyn rmail::alias_forward::AliasForwarder + Send + Sync,
+            > = std::sync::Arc::new(
+                rmail::alias_forward::QueueForwarder::new(spool.clone(), queue_policy)
+                    .map_err(|_| "invalid alert queue policy".to_string())?,
+            );
+            let alerting = std::sync::Arc::new(rmail::alerting::AlertState::new(
+                rmail::alerting::AlertSources {
+                    spool: spool.clone(),
+                    policy: queue_policy,
+                    data_root: Some(http_settings.storage_path.clone()),
+                    certificate_file: http_settings.certificate_file.clone(),
+                    filter: Some(rmail::mx::ContentFilter::from_lookup(|key| {
+                        std::env::var(key).ok()
+                    })?),
+                    health: http_settings.health.clone(),
+                },
+                Some(alert_mailer.clone()),
+                config.mail_hostname.clone(),
+                Some(pool.clone()),
+                gate_authorizer.clone(),
+            ));
             let parts = rmail::admin_api::AdminApiParts {
                 authorizer,
                 quarantine: Some(quarantine_store.clone()),
@@ -1040,6 +1098,7 @@ async fn serve() -> Result<(), String> {
                 connections: Some(connections.clone()),
                 tls,
                 thresholds: Some(rmail::monitoring_thresholds::Thresholds::default()),
+                thresholds_state: Some(thresholds_state.clone()),
                 settings_pool: Some(pool.clone()),
                 ops: Some(rmail::admin_ops::OpsParts {
                     maintenance: maintenance.clone(),
@@ -1063,6 +1122,8 @@ async fn serve() -> Result<(), String> {
                         sieve: sieve_library.clone(),
                         security: security.clone(),
                         dnsbl: dnsbl.clone(),
+                        alerting: alerting.clone(),
+                        thresholds: thresholds_state.clone(),
                     }),
                     dnsbl,
                 }),
@@ -1163,6 +1224,9 @@ async fn serve() -> Result<(), String> {
                 pool.clone(),
             )
             .map_err(|_| "cannot open the migration job store")?;
+            migration
+                .set_instance_lock(instance_lock(rmail::instance_lock::IMAP_MIGRATION))
+                .await;
             services.spawn(migration.clone().run_loop(stop.subscribe()));
             let admin_router = admin_router.merge(migration.router());
             let admin_router = admin_router.merge(
@@ -1205,30 +1269,9 @@ async fn serve() -> Result<(), String> {
                 .merge(dns_health.router())
                 .merge(setup_test.clone().router())
                 .merge(doctor.router());
-            // Alerting: rule checks every minute; alert mail goes through the
-            // queue spool and leaves on the next queue poll.
-            let alert_mailer: std::sync::Arc<
-                dyn rmail::alias_forward::AliasForwarder + Send + Sync,
-            > = std::sync::Arc::new(
-                rmail::alias_forward::QueueForwarder::new(spool.clone(), queue_policy)
-                    .map_err(|_| "invalid alert queue policy".to_string())?,
-            );
-            let alerting = std::sync::Arc::new(rmail::alerting::AlertState::new(
-                rmail::alerting::AlertSources {
-                    spool: spool.clone(),
-                    policy: queue_policy,
-                    data_root: Some(http_settings.storage_path.clone()),
-                    certificate_file: http_settings.certificate_file.clone(),
-                    filter: Some(rmail::mx::ContentFilter::from_lookup(|key| {
-                        std::env::var(key).ok()
-                    })?),
-                    health: http_settings.health.clone(),
-                },
-                Some(alert_mailer.clone()),
-                config.mail_hostname.clone(),
-                Some(pool.clone()),
-                gate_authorizer.clone(),
-            ));
+            alerting
+                .set_instance_lock(instance_lock(rmail::instance_lock::ALERTING))
+                .await;
             services.spawn(alerting.clone().run(stop.subscribe()));
             alerting_state = Some(alerting.clone());
             let admin_router = admin_router.merge(alerting.router());
@@ -1326,8 +1369,15 @@ async fn serve() -> Result<(), String> {
                                 pool: Some(pool.clone()),
                             });
                             let backups = std::sync::Arc::new(backups.with_alert(alert));
-                            services
-                                .spawn(backups.clone().schedule(backup_interval, stop.subscribe()));
+                            let lock = instance_lock(rmail::instance_lock::BACKUP_SCHEDULE);
+                            services.spawn({
+                                let backups = backups.clone();
+                                let stop = stop.subscribe();
+                                async move {
+                                    backups.set_instance_lock(lock).await;
+                                    backups.schedule(backup_interval, stop).await
+                                }
+                            });
                             backups.router()
                         })
                         .unwrap_or_default(),
@@ -1479,9 +1529,16 @@ async fn serve() -> Result<(), String> {
             let layout_mail = layout.mail.clone();
             let stop_rx = stop.subscribe();
             let store_dir = store_dir.to_path_buf();
+            let lock = instance_lock(rmail::instance_lock::QUOTA_REFRESH);
             services.spawn(async move {
-                if let Err(error) =
-                    rmail::quota_cli::refresh_loop(store_dir, layout_mail, interval, stop_rx).await
+                if let Err(error) = rmail::quota_cli::refresh_loop(
+                    store_dir,
+                    layout_mail,
+                    interval,
+                    Some(lock),
+                    stop_rx,
+                )
+                .await
                 {
                     eprintln!("quota state refresh loop stopped: {error}");
                     Err("quota state refresh loop stopped")
@@ -1577,12 +1634,13 @@ async fn serve() -> Result<(), String> {
                 );
             // Quota notice mails at 80 % and 95 % (switched on in the admin center).
             if let Some(store_dir) = std::env::var_os("QUOTA_STORE_DIR") {
-                tokio::spawn(rmail::quota_cli::quota_notice_loop(
+                services.spawn(rmail::quota_cli::quota_notice_loop(
                     store_dir.into(),
                     pool.clone(),
                     forwarder.clone(),
                     queue.wake(),
                     config.mail_hostname.clone(),
+                    Some(instance_lock(rmail::instance_lock::QUOTA_NOTICE)),
                     stop.subscribe(),
                 ));
             }
@@ -1662,7 +1720,7 @@ async fn serve() -> Result<(), String> {
                         mx_filter.clone(),
                         store.clone(),
                         Some(quarantine_store.clone()),
-                        Some(instance_lock(rmail::instance_lock::SCAN_RETRY)?),
+                        Some(instance_lock(rmail::instance_lock::SCAN_RETRY)),
                         stop.subscribe(),
                     ));
                     Some(store)
@@ -1839,7 +1897,7 @@ async fn serve() -> Result<(), String> {
                 service
                     .with_stats(stats_recorder.clone())
                     .with_trace(Some(tracer.clone()))
-                    .with_instance_lock(instance_lock(rmail::instance_lock::QUEUE_WORKER)?)
+                    .with_instance_lock(instance_lock(rmail::instance_lock::QUEUE_WORKER))
                     .serve(stop.subscribe()),
             );
         }
@@ -1953,6 +2011,8 @@ struct ComponentReloads {
     sieve: Option<std::sync::Arc<rmail::sieve_store::SieveLibrary>>,
     security: std::sync::Arc<rmail::admin_security::SecurityState>,
     dnsbl: Option<std::sync::Arc<rmail::dnsbl_monitor::DnsblMonitor>>,
+    alerting: std::sync::Arc<rmail::alerting::AlertState>,
+    thresholds: std::sync::Arc<rmail::monitoring_thresholds::ThresholdsWebState>,
 }
 
 /// rmail-internal components an admin can reload. The DNS resolver and the
@@ -1981,6 +2041,8 @@ fn component_reloads(parts: ComponentReloads) -> Vec<rmail::admin_ops::Reload> {
                 if let Some(dnsbl) = &parts.dnsbl {
                     dnsbl.load_settings().await;
                 }
+                parts.alerting.reload().await;
+                parts.thresholds.load().await;
                 Ok("Settings reloaded from the database.".to_owned())
             })
         }),
@@ -2203,8 +2265,9 @@ async fn check_server() -> Result<(), String> {
         .await
         .map_err(|e| format!("http readiness failed: {e}"))?;
 
+    let has_env = |key: &str| std::env::var(key).ok().is_some_and(|v| !v.trim().is_empty());
     for check in PORT_CHECKS {
-        if check.1.iter().any(|v| std::env::var(v).is_ok()) {
+        if check.1.iter().any(|v| has_env(v)) {
             check_port(check)
                 .await
                 .map_err(|e| format!("{} service probe failed: {e}", check.0))?;
@@ -2214,14 +2277,14 @@ async fn check_server() -> Result<(), String> {
     // the admin center) but keeps the container healthy: mail still flows.
     let mut degraded = false;
     if !rmail::ops_checks::is_truthy("DISABLE_CLAMAV")
-        && (std::env::var("CLAMAV_HOST").is_ok() || std::env::var("CLAMAV_PORT").is_ok())
+        && (has_env("CLAMAV_HOST") || has_env("CLAMAV_PORT"))
         && let Err(e) = rmail::ops_checks::check_clamav().await
     {
         println!("healthcheck: degraded: clamav service probe failed: {e}");
         degraded = true;
     }
     if !rmail::ops_checks::is_truthy("DISABLE_RSPAMD")
-        && (std::env::var("RSPAMD_HOST").is_ok() || std::env::var("RSPAMD_PORT").is_ok())
+        && (has_env("RSPAMD_HOST") || has_env("RSPAMD_PORT"))
         && let Err(e) = rmail::ops_checks::check_rspamd().await
     {
         println!("healthcheck: degraded: rspamd service probe failed: {e}");

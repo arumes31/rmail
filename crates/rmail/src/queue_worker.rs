@@ -265,7 +265,7 @@ where
             summary.skipped += 1;
             if state == QueueState::Delivered {
                 // Leftover from a crash between save and remove.
-                remove_job(spool, &head.id);
+                remove_job_async(spool, &head.id).await;
             } else if state == QueueState::Failed
                 && let Some(dsn) = dsn
             {
@@ -278,12 +278,12 @@ where
                     Ok(generated) => {
                         summary.dsns_enqueued += generated.enqueued;
                         summary.dsn_duplicates += generated.duplicates;
-                        remove_job(spool, &job.id);
+                        remove_job_async(spool, &job.id).await;
                     }
                     Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
                 }
             } else if state == QueueState::Failed && failed_retention_over(&head, now) {
-                remove_job(spool, &head.id);
+                remove_job_async(spool, &head.id).await;
             }
             continue;
         }
@@ -339,10 +339,19 @@ where
                     // Terminal jobs leave the spool: the listing is bounded, so
                     // retained jobs would eventually starve new ones. Nothing
                     // is left to record, so no rewrite that could fail first.
-                    if spool.remove(&job.id).is_err() && spool.contains(&job.id) {
+                    let removed = {
+                        let spool = spool.clone();
+                        let id = job.id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            spool.remove(&id).is_ok() || !spool.contains(&id)
+                        })
+                        .await
+                        .unwrap_or(false)
+                    };
+                    if !removed {
                         // Record the outcomes instead: the next cycle then
                         // removes it as delivered rather than sending it again.
-                        if let Err(error) = save_unless_deleted(spool, &job) {
+                        if let Err(error) = save_unless_deleted_async(spool, &job).await {
                             eprintln!("rmail: delivered queue job {} kept: {error}", job.id);
                         }
                     }
@@ -371,7 +380,7 @@ where
                 Err(error) => eprintln!("rmail: delay DSN for job {} failed: {error}", job.id),
             }
         }
-        match save_unless_deleted(spool, &job) {
+        match save_unless_deleted_async(spool, &job).await {
             Ok(true) => {}
             Ok(false) => {
                 summary.skipped += 1;
@@ -384,7 +393,7 @@ where
             }
         }
         if job.all_delivered() {
-            remove_job(spool, &job.id);
+            remove_job_async(spool, &job.id).await;
             summary.delivered += 1;
         } else if scheduled {
             summary.deferred += 1;
@@ -402,7 +411,7 @@ where
                         summary.dsns_enqueued += generated.enqueued;
                         summary.dsn_duplicates += generated.duplicates;
                         job.recipients.retain(|recipient| !failed(recipient));
-                        if let Err(error) = save_unless_deleted(spool, &job) {
+                        if let Err(error) = save_unless_deleted_async(spool, &job).await {
                             eprintln!("rmail: queue job {} not saved: {error}", job.id);
                         }
                     }
@@ -416,7 +425,7 @@ where
                     Ok(generated) => {
                         summary.dsns_enqueued += generated.enqueued;
                         summary.dsn_duplicates += generated.duplicates;
-                        remove_job(spool, &job.id);
+                        remove_job_async(spool, &job.id).await;
                     }
                     Err(error) => eprintln!("rmail: DSN for job {} failed: {error}", job.id),
                 }
@@ -465,12 +474,16 @@ async fn publish_dsns(
 
 /// Save a job unless an admin deleted it while it was being delivered: that
 /// save is refused on purpose and must not abort the rest of the cycle.
-fn save_unless_deleted(spool: &QueueSpool, job: &QueueJob) -> Result<bool, QueueError> {
-    match spool.save(job) {
+async fn save_unless_deleted_async(spool: &QueueSpool, job: &QueueJob) -> Result<bool, QueueError> {
+    let spool = spool.clone();
+    let job = job.clone();
+    tokio::task::spawn_blocking(move || match spool.save(&job) {
         Ok(()) => Ok(true),
         Err(_) if !spool.contains(&job.id) => Ok(false),
         Err(error) => Err(error),
-    }
+    })
+    .await
+    .unwrap_or(Err(QueueError::Io))
 }
 
 /// The full job `id`, read off the async workers. `None` (logged unless an
@@ -491,10 +504,15 @@ async fn load_job(spool: QueueSpool, id: String) -> Option<QueueJob> {
 
 /// Remove a finished job. Already gone (an admin delete) is fine; any other
 /// failure is logged and retried next cycle without stopping this one.
-fn remove_job(spool: &QueueSpool, id: &str) {
-    if spool.remove(id).is_err() && spool.contains(id) {
-        eprintln!("rmail: queue job {id} could not be removed");
-    }
+async fn remove_job_async(spool: &QueueSpool, id: &str) {
+    let spool = spool.clone();
+    let id = id.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        if spool.remove(&id).is_err() && spool.contains(&id) {
+            eprintln!("rmail: queue job {id} could not be removed");
+        }
+    })
+    .await;
 }
 
 /// How long a failed job stays visible (without DSNs) after its expiry.

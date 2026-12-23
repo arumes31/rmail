@@ -348,16 +348,61 @@ pub async fn check_dnsbl(
     futures_util::future::join_all(lookups).await
 }
 
+/// Parse `nameserver <ip>` lines from `/etc/resolv.conf` text (bounded).
+fn parse_resolv_nameservers(text: &str) -> Vec<std::net::SocketAddr> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.split(['#', ';']).next()?.trim();
+            let rest = line.strip_prefix("nameserver")?.trim();
+            let ip: IpAddr = rest.split_whitespace().next()?.parse().ok()?;
+            (!ip.is_unspecified()).then_some(std::net::SocketAddr::new(ip, 53))
+        })
+        .take(4)
+        .collect()
+}
+
+fn system_dns_resolver() -> Option<std::sync::Arc<dyn crate::dns::DnsResolver>> {
+    let text = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+    let servers = parse_resolv_nameservers(&text);
+    if servers.is_empty() {
+        return None;
+    }
+    let resolvers: Vec<std::sync::Arc<dyn crate::dns::DnsResolver>> = servers
+        .into_iter()
+        .filter_map(|server| {
+            let config = crate::dns::ResolverConfig {
+                server,
+                ..crate::dns::ResolverConfig::default()
+            };
+            crate::dns::UdpTcpResolver::new(config)
+                .ok()
+                .map(|r| std::sync::Arc::new(r) as std::sync::Arc<dyn crate::dns::DnsResolver>)
+        })
+        .collect();
+    if resolvers.is_empty() {
+        None
+    } else if resolvers.len() == 1 {
+        resolvers.into_iter().next()
+    } else {
+        Some(std::sync::Arc::new(crate::dns::FailoverResolver::new(
+            resolvers,
+        )))
+    }
+}
+
 /// A records of one DNSBL name; NXDOMAIN or no data is "not listed".
 async fn dnsbl_addresses(
     host: &str,
     resolver: Option<&dyn crate::dns::DnsResolver>,
 ) -> Result<Vec<IpAddr>, ()> {
-    let Some(resolver) = resolver else {
-        return match tokio::net::lookup_host((host, 0)).await {
-            Ok(addresses) => Ok(addresses.map(|socket| socket.ip()).collect()),
-            Err(_) => Err(()),
-        };
+    let owned = match resolver {
+        Some(_) => None,
+        None => system_dns_resolver(),
+    };
+    let resolver = match (resolver, owned.as_deref()) {
+        (Some(r), _) => r,
+        (None, Some(r)) => r,
+        (None, None) => return Err(()),
     };
     match resolver.lookup(host, crate::dns::RecordType::A).await {
         Ok(records) => Ok(records
@@ -452,7 +497,9 @@ pub fn disk_report(root: &Path, minimum: u64) -> Result<DiskReport, OpsError> {
 
 /// `rmail healthcheck disk`. Uses RMAIL_DATA_DIR and MIN_FREE_BYTES.
 pub fn healthcheck_disk() -> Result<(), String> {
-    let root = std::env::var("RMAIL_DATA_DIR").unwrap_or_else(|_| "/data".into());
+    let root = std::env::var("RMAIL_DATA_DIR")
+        .or_else(|_| std::env::var("DATA_DIR"))
+        .unwrap_or_else(|_| "/data".into());
     let minimum = min_free_bytes()?;
     let report = disk_report(Path::new(&root), minimum).map_err(|error| error.to_string())?;
     let (free, status) = (report.free, report.status);
@@ -481,7 +528,9 @@ pub fn healthcheck_disk() -> Result<(), String> {
 /// `rmail healthcheck quota`. Scans mail/<domain>/<user> against
 /// USER_QUOTA_BYTES; a missing quota is an explicit error, not a default.
 pub fn healthcheck_quota() -> Result<(), String> {
-    let root = std::env::var("RMAIL_DATA_DIR").unwrap_or_else(|_| "/data".into());
+    let root = std::env::var("RMAIL_DATA_DIR")
+        .or_else(|_| std::env::var("DATA_DIR"))
+        .unwrap_or_else(|_| "/data".into());
     let quota: u64 = std::env::var("USER_QUOTA_BYTES")
         .map_err(|_| "USER_QUOTA_BYTES is required")?
         .parse()
@@ -489,7 +538,10 @@ pub fn healthcheck_quota() -> Result<(), String> {
     if quota == 0 {
         return Err("USER_QUOTA_BYTES must be positive".into());
     }
-    let mail_root = Path::new(&root).join("mail");
+    let mail_root = std::env::var_os("RMAIL_MAIL_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(&root).join("mail"));
     let users = user_usages(&mail_root, UsageLimits::default(), 10_000)
         .map_err(|error| error.to_string())?;
     let mut worst = CheckStatus::Ok;
@@ -538,7 +590,7 @@ pub fn is_truthy(var: &str) -> bool {
     }
 }
 
-pub fn resolve_probe_addr(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+pub async fn resolve_probe_addr(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         let mut addr = std::net::SocketAddr::new(ip, port);
         normalize_loopback(&mut addr);
@@ -549,11 +601,8 @@ pub fn resolve_probe_addr(host: &str, port: u16) -> Result<std::net::SocketAddr,
     }
     // Service names such as `clamav` or `rspamd` (Compose DNS).
     if crate::smtp_checks::valid_hostname(host) {
-        use std::net::ToSocketAddrs as _;
-        if let Some(addr) = (host, port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut a| a.next())
+        if let Ok(mut addrs) = tokio::net::lookup_host((host, port)).await
+            && let Some(addr) = addrs.next()
         {
             return Ok(addr);
         }
@@ -628,12 +677,27 @@ async fn probe_http_ping(
         .map_err(|_| format!("{service} probe to {addr} timed out"))?
 }
 
-async fn probe_redis_ping(addr: std::net::SocketAddr) -> Result<(), String> {
+async fn probe_redis_ping(addr: std::net::SocketAddr, password: Option<&str>) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let probe = async {
         let mut stream = tokio::net::TcpStream::connect(addr)
             .await
             .map_err(|e| format!("redis connection to {addr} failed: {e}"))?;
+        if let Some(pw) = password.filter(|p| !p.is_empty()) {
+            let auth = format!("*2\r\n$4\r\nAUTH\r\n${}\r\n{pw}\r\n", pw.len());
+            stream
+                .write_all(auth.as_bytes())
+                .await
+                .map_err(|e| format!("redis auth write failed: {e}"))?;
+            let mut reply = [0u8; 32];
+            let n = stream
+                .read(&mut reply)
+                .await
+                .map_err(|e| format!("redis auth read failed: {e}"))?;
+            if !reply[..n].starts_with(b"+OK") {
+                return Err("redis auth rejected".to_owned());
+            }
+        }
         stream
             .write_all(b"PING\r\n")
             .await
@@ -667,7 +731,7 @@ pub async fn check_clamav() -> Result<(), String> {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(3310);
-    let addr = resolve_probe_addr(&host, port)?;
+    let addr = resolve_probe_addr(&host, port).await?;
     probe_clamav_ping(addr).await
 }
 
@@ -681,7 +745,7 @@ pub async fn check_rspamd() -> Result<(), String> {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(11333);
-    let addr = resolve_probe_addr(&host, port)?;
+    let addr = resolve_probe_addr(&host, port).await?;
     probe_http_ping(addr, "/ping", "rspamd").await
 }
 
@@ -691,31 +755,76 @@ pub async fn check_redis() -> Result<(), String> {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(6379);
-    let addr = resolve_probe_addr(&host, port)?;
-    probe_redis_ping(addr).await
+    let password = std::env::var("REDIS_PASSWORD")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            std::env::var("REDIS_ADMIN_PASSWORD")
+                .ok()
+                .filter(|p| !p.is_empty())
+        });
+    let addr = resolve_probe_addr(&host, port).await?;
+    probe_redis_ping(addr, password.as_deref()).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn probe_hosts_accept_ips_and_service_names() {
+    #[tokio::test]
+    async fn probe_hosts_accept_ips_and_service_names() {
         assert_eq!(
-            resolve_probe_addr("192.0.2.7", 3310).unwrap(),
+            resolve_probe_addr("192.0.2.7", 3310).await.unwrap(),
             "192.0.2.7:3310".parse().unwrap()
         );
         assert_eq!(
-            resolve_probe_addr("localhost", 11333).unwrap().port(),
+            resolve_probe_addr("localhost", 11333).await.unwrap().port(),
             11333
         );
         // A Compose service name is resolved, not rejected as before.
-        let unknown = resolve_probe_addr("clamav.invalid", 3310).unwrap_err();
+        let unknown = resolve_probe_addr("clamav.invalid", 3310).await.unwrap_err();
         assert!(unknown.contains("does not resolve"), "{unknown}");
         assert!(
             resolve_probe_addr("bad host!", 3310)
+                .await
                 .unwrap_err()
                 .contains("invalid")
+        );
+    }
+
+    #[tokio::test]
+    async fn dnsbl_resolv_conf_parsing_and_nxdomain_handling() {
+        let parsed = parse_resolv_nameservers(
+            "# comment\nsearch lan\nnameserver 10.0.0.53 # primary\nnameserver 0.0.0.0\nnameserver 2001:db8::53\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "10.0.0.53:53".parse().unwrap(),
+                "[2001:db8::53]:53".parse().unwrap(),
+            ]
+        );
+        let mut nx = crate::dns::MemoryResolver::new();
+        nx.insert_error(
+            "1.2.0.192.zen.test",
+            crate::dns::RecordType::A,
+            crate::dns::DnsError::NxDomain,
+        )
+        .unwrap();
+        assert_eq!(
+            dnsbl_addresses("1.2.0.192.zen.test", Some(&nx)).await,
+            Ok(Vec::new())
+        );
+        let mut err = crate::dns::MemoryResolver::new();
+        err.insert_error(
+            "1.2.0.192.zen.test",
+            crate::dns::RecordType::A,
+            crate::dns::DnsError::Timeout,
+        )
+        .unwrap();
+        assert_eq!(
+            dnsbl_addresses("1.2.0.192.zen.test", Some(&err)).await,
+            Err(())
         );
     }
 

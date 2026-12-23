@@ -100,6 +100,14 @@ pub fn evaluate(
     snapshot: &MonitoringSnapshot,
     thresholds: Thresholds,
 ) -> Result<Report, ThresholdError> {
+    evaluate_on(snapshot, thresholds, today_yyyymmdd())
+}
+
+pub fn evaluate_on(
+    snapshot: &MonitoringSnapshot,
+    thresholds: Thresholds,
+    today: u32,
+) -> Result<Report, ThresholdError> {
     thresholds.validate()?;
     let mut breaches = Vec::new();
     let queue = &snapshot.queue;
@@ -135,7 +143,7 @@ pub fn evaluate(
         queue.skipped,
         thresholds.max_skipped,
     );
-    if let Some(latest) = snapshot.daily.iter().max_by_key(|bucket| bucket.day) {
+    if let Some(latest) = snapshot.daily.iter().find(|bucket| bucket.day == today) {
         let rejected = latest
             .values
             .iter()
@@ -154,6 +162,12 @@ pub fn evaluate(
         incomplete: queue.truncated,
         breaches,
     })
+}
+
+fn today_yyyymmdd() -> u32 {
+    let days = (crate::util::unix_now() / 86_400) as i64;
+    let (year, month, day) = crate::util::civil_from_days(days);
+    (year as u32) * 10_000 + month * 100 + day
 }
 
 fn check(breaches: &mut Vec<Breach>, metric: &'static str, observed: u64, limit: u64) {
@@ -255,6 +269,7 @@ impl ThresholdsWebState {
 async fn update(
     State(state): State<Arc<ThresholdsWebState>>,
     headers: HeaderMap,
+    client: crate::admin_audit::Client,
     body: Result<Json<Thresholds>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if !state.authorizer.authorize(&headers) {
@@ -301,7 +316,7 @@ async fn update(
     }
     crate::admin_audit::record_global(
         &headers,
-        None,
+        crate::admin_audit::client_ip(client),
         "monitoring.thresholds",
         SETTINGS_KEY,
         json!(thresholds),
@@ -319,8 +334,13 @@ async fn status(State(state): State<Arc<ThresholdsWebState>>, headers: HeaderMap
             .into_response();
     }
     let thresholds = state.current();
-    match state.report(crate::util::unix_now()) {
-        Ok(report) => Json(json!({
+    let now = crate::util::unix_now();
+    let report = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || state.report(now)).await
+    };
+    match report {
+        Ok(Ok(report)) => Json(json!({
             "healthy": report.healthy,
             "incomplete": report.incomplete,
             "breaches": report.breaches.iter().map(|breach| json!({
@@ -338,7 +358,7 @@ async fn status(State(state): State<Arc<ThresholdsWebState>>, headers: HeaderMap
             },
         }))
         .into_response(),
-        Err(_) => (
+        Ok(Err(_)) | Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "monitoring thresholds unavailable"})),
         )
@@ -383,7 +403,7 @@ mod tests {
 
     #[test]
     fn breaches_are_ordered_and_value_exact() {
-        let report = evaluate(
+        let report = evaluate_on(
             &snapshot(5, Some(100), 3, 50),
             Thresholds {
                 max_active: 4,
@@ -392,10 +412,22 @@ mod tests {
                 max_rejected_today: 10,
                 ..Thresholds::default()
             },
+            DAY,
         )
         .unwrap();
         assert!(!report.healthy);
         assert!(!report.incomplete);
+        // Stale bucket from a previous day must not trigger smtp_rejected_today.
+        let stale = evaluate_on(
+            &snapshot(0, None, 0, 50),
+            Thresholds {
+                max_rejected_today: 10,
+                ..Thresholds::default()
+            },
+            DAY + 1,
+        )
+        .unwrap();
+        assert!(stale.healthy);
         assert_eq!(
             report.breaches,
             vec![
@@ -425,7 +457,7 @@ mod tests {
 
     #[test]
     fn healthy_at_exact_limits_and_without_optional_sections() {
-        let report = evaluate(
+        let report = evaluate_on(
             &snapshot(4, Some(99), 2, 10),
             Thresholds {
                 max_active: 4,
@@ -434,6 +466,7 @@ mod tests {
                 max_rejected_today: 10,
                 ..Thresholds::default()
             },
+            DAY,
         )
         .unwrap();
         assert!(report.healthy, "{report:?}");

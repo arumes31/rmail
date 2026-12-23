@@ -28,9 +28,15 @@ const MAX_LINE: usize = 2000;
 #[derive(Default)]
 pub struct LogRing {
     lines: Mutex<VecDeque<(u64, String)>>,
+    syslog: std::sync::OnceLock<tokio::sync::mpsc::Sender<String>>,
 }
 
 impl LogRing {
+    /// Attach a bounded shipper for live `SYSLOG_TARGET` forwarding (drops on backpressure).
+    pub fn set_syslog(&self, tx: tokio::sync::mpsc::Sender<String>) {
+        let _ = self.syslog.set(tx);
+    }
+
     pub fn push(&self, line: &str) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -42,6 +48,9 @@ impl LogRing {
             .collect();
         if line.trim().is_empty() {
             return;
+        }
+        if let Some(tx) = self.syslog.get() {
+            let _ = tx.try_send(line.clone());
         }
         if let Ok(mut lines) = self.lines.lock() {
             if lines.len() >= MAX_LINES {

@@ -289,13 +289,20 @@ pub fn sweep_snoozed(mail_root: &std::path::Path, now: u64) -> usize {
 }
 
 /// Wakes due snoozed mail once a minute.
-pub async fn snooze_loop(mail_root: PathBuf, mut stop: tokio::sync::watch::Receiver<bool>) {
+pub async fn snooze_loop(
+    mail_root: PathBuf,
+    mut lock: Option<crate::instance_lock::InstanceLock>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), &'static str> {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            () = async { let _ = stop.wait_for(|stop| *stop).await; } => return,
+            () = async { let _ = stop.wait_for(|stop| *stop).await; } => return Ok(()),
             _ = tick.tick() => {}
+        }
+        if !crate::instance_lock::try_acquire(&mut lock).await {
+            continue;
         }
         let root = mail_root.clone();
         let _ = tokio::task::spawn_blocking(move || sweep_snoozed(&root, crate::util::unix_now()))

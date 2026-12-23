@@ -72,7 +72,6 @@ impl QuotaWebState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuotaWebError {
-    InvalidToken,
     InvalidRequest,
     MissingEntry,
     Store(QuotaStoreError),
@@ -81,21 +80,12 @@ pub enum QuotaWebError {
 
 impl std::fmt::Display for QuotaWebError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::InvalidToken => "invalid quota API token",
-            Self::InvalidRequest => "invalid quota request",
-            Self::MissingEntry => "quota entry does not exist",
-            Self::Store(error) => match error {
-                QuotaStoreError::InvalidRoot => "quota store root is invalid",
-                QuotaStoreError::Missing => "quota store file is missing",
-                QuotaStoreError::Io => "quota store I/O failed",
-                QuotaStoreError::Corrupt => "quota store is corrupt",
-                QuotaStoreError::InvalidConfig => "quota configuration is invalid",
-                QuotaStoreError::Duplicate => "duplicate quota entry",
-                QuotaStoreError::TooLarge => "quota store file is too large",
-            },
-            Self::Scan => "quota scan failed",
-        })
+        match self {
+            Self::InvalidRequest => formatter.write_str("invalid quota request"),
+            Self::MissingEntry => formatter.write_str("quota entry does not exist"),
+            Self::Store(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Scan => formatter.write_str("quota scan failed"),
+        }
     }
 }
 
@@ -124,21 +114,34 @@ struct SetWarnRequest {
     warn_percent: u8,
 }
 
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, QuotaWebError> + Send + 'static,
+) -> Result<T, QuotaWebError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or(Err(QuotaWebError::Scan))
+}
+
 async fn get_quota(State(state): State<Arc<QuotaWebState>>, headers: HeaderMap) -> Response {
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    let config = match load_or_default(&state.store) {
-        Ok(config) => config,
+    let store = state.store.clone();
+    let (mut config, mut state_report) = match blocking(move || {
+        let config = load_or_default(&store)?;
+        let report = match store.load_state() {
+            Ok(report) => Some(report),
+            Err(QuotaStoreError::Missing) => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok((config, report))
+    })
+    .await
+    {
+        Ok(pair) => pair,
         Err(error) => return error_response(error),
     };
-    let mut state_report = match state.store.load_state() {
-        Ok(report) => Some(report),
-        Err(QuotaStoreError::Missing) => None,
-        Err(error) => return error_response(error.into()),
-    };
     // A domain admin sees only its domains (and no server-wide total).
-    let mut config = config;
     if let Some(scope) = domain_scope(&headers) {
         config
             .users
@@ -211,22 +214,26 @@ async fn set_user(
     }
     // Stored as delivery resolves it, so every lookup matches one entry.
     let address = crate::maildir_sink::quota_address(&body.address);
-    let _edit = crate::maildir_sink::quota_edit_lock();
-    let mut config = match load_or_default(&state.store) {
-        Ok(config) => config,
-        Err(error) => return error_response(error),
-    };
-    config
-        .users
-        .retain(|(known, _)| crate::maildir_sink::quota_address(known) != address);
-    config.users.push((address.clone(), body.limit_bytes));
-    if config.validate().is_err() {
-        return error_response(QuotaWebError::InvalidRequest);
+    let saved = address.clone();
+    let limit = body.limit_bytes;
+    let state = state.clone();
+    match blocking(move || {
+        let _edit = crate::maildir_sink::quota_edit_lock(state.store.root());
+        let mut config = load_or_default(&state.store)?;
+        config
+            .users
+            .retain(|(known, _)| crate::maildir_sink::quota_address(known) != saved);
+        config.users.push((saved, limit));
+        if config.validate().is_err() {
+            return Err(QuotaWebError::InvalidRequest);
+        }
+        save(&state, config)
+    })
+    .await
+    {
+        Ok(()) => ok(json!({"user": address, "limit_bytes": limit})),
+        Err(error) => error_response(error),
     }
-    if let Err(error) = save(&state, config) {
-        return error_response(error);
-    }
-    ok(json!({"user": address, "limit_bytes": body.limit_bytes}))
 }
 
 async fn remove_user(
@@ -242,23 +249,26 @@ async fn remove_user(
     {
         return outside();
     }
-    let _edit = crate::maildir_sink::quota_edit_lock();
-    let mut config = match load_or_default(&state.store) {
-        Ok(config) => config,
-        Err(error) => return error_response(error),
-    };
-    let before = config.users.len();
-    let wanted = crate::maildir_sink::quota_address(&address);
-    config
-        .users
-        .retain(|(known, _)| crate::maildir_sink::quota_address(known) != wanted);
-    if config.users.len() == before {
-        return error_response(QuotaWebError::MissingEntry);
+    let removed = address.clone();
+    let state = state.clone();
+    match blocking(move || {
+        let _edit = crate::maildir_sink::quota_edit_lock(state.store.root());
+        let mut config = load_or_default(&state.store)?;
+        let before = config.users.len();
+        let wanted = crate::maildir_sink::quota_address(&removed);
+        config
+            .users
+            .retain(|(known, _)| crate::maildir_sink::quota_address(known) != wanted);
+        if config.users.len() == before {
+            return Err(QuotaWebError::MissingEntry);
+        }
+        save(&state, config)
+    })
+    .await
+    {
+        Ok(()) => ok(json!({"removed_user": address})),
+        Err(error) => error_response(error),
     }
-    if let Err(error) = save(&state, config) {
-        return error_response(error);
-    }
-    ok(json!({"removed_user": address}))
 }
 
 async fn set_domain(
@@ -269,23 +279,27 @@ async fn set_domain(
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    let _edit = crate::maildir_sink::quota_edit_lock();
-    let mut config = match load_or_default(&state.store) {
-        Ok(config) => config,
-        Err(error) => return error_response(error),
-    };
     let domain = crate::maildir_sink::quota_domain(&body.domain);
-    config
-        .domains
-        .retain(|(known, _)| crate::maildir_sink::quota_domain(known) != domain);
-    config.domains.push((domain.clone(), body.limit_bytes));
-    if config.validate().is_err() {
-        return error_response(QuotaWebError::InvalidRequest);
+    let saved = domain.clone();
+    let limit = body.limit_bytes;
+    let state = state.clone();
+    match blocking(move || {
+        let _edit = crate::maildir_sink::quota_edit_lock(state.store.root());
+        let mut config = load_or_default(&state.store)?;
+        config
+            .domains
+            .retain(|(known, _)| crate::maildir_sink::quota_domain(known) != saved);
+        config.domains.push((saved, limit));
+        if config.validate().is_err() {
+            return Err(QuotaWebError::InvalidRequest);
+        }
+        save(&state, config)
+    })
+    .await
+    {
+        Ok(()) => ok(json!({"domain": domain, "limit_bytes": limit})),
+        Err(error) => error_response(error),
     }
-    if let Err(error) = save(&state, config) {
-        return error_response(error);
-    }
-    ok(json!({"domain": domain, "limit_bytes": body.limit_bytes}))
 }
 
 async fn remove_domain(
@@ -296,23 +310,26 @@ async fn remove_domain(
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    let _edit = crate::maildir_sink::quota_edit_lock();
-    let mut config = match load_or_default(&state.store) {
-        Ok(config) => config,
-        Err(error) => return error_response(error),
-    };
-    let before = config.domains.len();
-    let wanted = crate::maildir_sink::quota_domain(&domain);
-    config
-        .domains
-        .retain(|(known, _)| crate::maildir_sink::quota_domain(known) != wanted);
-    if config.domains.len() == before {
-        return error_response(QuotaWebError::MissingEntry);
+    let removed = domain.clone();
+    let state = state.clone();
+    match blocking(move || {
+        let _edit = crate::maildir_sink::quota_edit_lock(state.store.root());
+        let mut config = load_or_default(&state.store)?;
+        let before = config.domains.len();
+        let wanted = crate::maildir_sink::quota_domain(&removed);
+        config
+            .domains
+            .retain(|(known, _)| crate::maildir_sink::quota_domain(known) != wanted);
+        if config.domains.len() == before {
+            return Err(QuotaWebError::MissingEntry);
+        }
+        save(&state, config)
+    })
+    .await
+    {
+        Ok(()) => ok(json!({"removed_domain": domain})),
+        Err(error) => error_response(error),
     }
-    if let Err(error) = save(&state, config) {
-        return error_response(error);
-    }
-    ok(json!({"removed_domain": domain}))
 }
 
 async fn set_warn(
@@ -323,19 +340,22 @@ async fn set_warn(
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    let _edit = crate::maildir_sink::quota_edit_lock();
-    let mut config = match load_or_default(&state.store) {
-        Ok(config) => config,
-        Err(error) => return error_response(error),
-    };
-    config.warn_percent = body.warn_percent;
-    if config.validate().is_err() {
-        return error_response(QuotaWebError::InvalidRequest);
+    let warn_percent = body.warn_percent;
+    let state = state.clone();
+    match blocking(move || {
+        let _edit = crate::maildir_sink::quota_edit_lock(state.store.root());
+        let mut config = load_or_default(&state.store)?;
+        config.warn_percent = warn_percent;
+        if config.validate().is_err() {
+            return Err(QuotaWebError::InvalidRequest);
+        }
+        save(&state, config)
+    })
+    .await
+    {
+        Ok(()) => ok(json!({"warn_percent": warn_percent})),
+        Err(error) => error_response(error),
     }
-    if let Err(error) = save(&state, config) {
-        return error_response(error);
-    }
-    ok(json!({"warn_percent": body.warn_percent}))
 }
 
 async fn refresh(State(state): State<Arc<QuotaWebState>>, headers: HeaderMap) -> Response {
@@ -386,7 +406,6 @@ fn ok(body: serde_json::Value) -> Response {
 
 fn error_response(error: QuotaWebError) -> Response {
     let status = match error {
-        QuotaWebError::InvalidToken => StatusCode::UNAUTHORIZED,
         QuotaWebError::InvalidRequest => StatusCode::BAD_REQUEST,
         QuotaWebError::MissingEntry => StatusCode::NOT_FOUND,
         QuotaWebError::Scan => StatusCode::INTERNAL_SERVER_ERROR,

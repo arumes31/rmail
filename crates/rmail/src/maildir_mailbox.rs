@@ -299,7 +299,6 @@ impl MaildirMailbox {
         let updated = maildir
             .set_flags(entry, &flags, self.maildir_limits())
             .map_err(|_| MailboxError::Unavailable)?;
-        maildir.sync();
         Ok(letters_to_flags(&updated.flags, &keywords))
     }
 }
@@ -367,7 +366,7 @@ fn virtual_size(unique: &str) -> Option<u64> {
 }
 
 /// IMAP and every other reader get CRLF lines. Dovecot stores mail with
-/// bare LF (imported Poste.io mail does) and converts when serving; sent as
+/// bare LF (imported legacy mail does) and converts when serving; sent as
 /// is, clients such as iOS Mail fail to parse the header and show an empty
 /// message from 1970. Only bare LF changes, so the result matches `W=`.
 /// A message with NUL (BINARY APPEND) stays byte-exact: the session serves
@@ -2149,7 +2148,7 @@ mod tests {
     #[test]
     fn dovecot_lf_only_mail_is_served_with_crlf_and_its_virtual_size() {
         let (root, mailbox, _maildir) = mailbox();
-        // As Dovecot (Poste.io) stores it: bare LF, S= file size, W= CRLF size.
+        // As Dovecot stores it: bare LF, S= file size, W= CRLF size.
         let raw =
             b"Date: Thu, 20 Nov 2026 10:00:00 +0000\nFrom: a@example.com\nSubject: hi\n\nbody\n";
         let crlf_len = raw.len() + raw.iter().filter(|&&b| b == b'\n').count();

@@ -2396,14 +2396,18 @@ pub async fn reminder_loop(
     dav_root: PathBuf,
     mail_root: PathBuf,
     hostname: String,
+    mut lock: Option<crate::instance_lock::InstanceLock>,
     mut stop: tokio::sync::watch::Receiver<bool>,
-) {
+) -> Result<(), &'static str> {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            () = async { let _ = stop.wait_for(|stop| *stop).await; } => return,
+            () = async { let _ = stop.wait_for(|stop| *stop).await; } => return Ok(()),
             _ = tick.tick() => {}
+        }
+        if !crate::instance_lock::try_acquire(&mut lock).await {
+            continue;
         }
         let (dav, mail, host) = (dav_root.clone(), mail_root.clone(), hostname.clone());
         let _ = tokio::task::spawn_blocking(move || {

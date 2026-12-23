@@ -953,11 +953,6 @@ pub(crate) fn valid_domain(value: &str) -> bool {
     crate::smtp_checks::valid_hostname(value.trim())
 }
 
-/// The mail root must remain inside the configured directory.
-pub fn path_is_inside(root: &Path, candidate: &Path) -> bool {
-    candidate.starts_with(root)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1022,11 +1017,6 @@ mod tests {
             assert!(mailbox.activate(&identity).is_err(), "{identity:?}");
             assert!(!mailbox.is_active());
         }
-        assert!(path_is_inside(
-            &mail_root,
-            &mail_root.join("example.test").join("alice")
-        ));
-        assert!(!path_is_inside(&mail_root, Path::new("/tmp/elsewhere")));
     }
 
     #[test]

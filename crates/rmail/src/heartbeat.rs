@@ -262,7 +262,7 @@ where
     if !(200..=299).contains(&status) {
         return Err(HeartbeatError::Status(status));
     }
-    // Drain at most a small body so the peer can close cleanly.
+    // Drain at most a small body so the peer can close cleanly; larger bodies still count as ok.
     let mut drained = 0usize;
     let mut buffer = [0u8; 1024];
     loop {
@@ -271,7 +271,7 @@ where
             Ok(Ok(read)) => {
                 drained = drained.saturating_add(read);
                 if drained > MAX_RESPONSE_DRAIN {
-                    return Err(HeartbeatError::TooLarge);
+                    break;
                 }
             }
             Ok(Err(_)) => break,
