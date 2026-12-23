@@ -23,7 +23,8 @@
   message to many recipients or a resend is scanned once. Attachments are
   not cached on their own: ClamAV has mail-context signatures, so a clean
   verdict for a file alone does not clear the message it travels in.
-  Quarantine digests give each item the spam filter held (marked
+  A quarantine digest lists the newest 100 new held messages and says how
+  many more there are. Digests give each item the spam filter held (marked
   `X-Rmail-Hold: spam` at hold time) a one-click release link
   (valid 7 days, signed with a key derived from `RMAIL_SECRET_KEY_FILE`). It
   opens a confirm page (opening it changes nothing); its button releases

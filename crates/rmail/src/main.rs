@@ -703,7 +703,10 @@ async fn serve() -> Result<(), String> {
             .map_err(|_| "invalid DAV rate limit configuration")?,
         );
         router = router.merge(rmail::admin_api::with_guard(
-            dav.clone().router().merge(activesync.clone().router()),
+            dav.clone()
+                .router()
+                .merge(activesync.clone().router())
+                .layer(axum::middleware::from_fn(rmail::http_guard::body_budget)),
             dav_guard,
         ));
         let pim = std::sync::Arc::new(
@@ -798,7 +801,11 @@ async fn serve() -> Result<(), String> {
             user_router = user_router.merge(jmap.router());
         }
         // Sessions of disabled, deleted or re-keyed mailboxes end within a minute.
-        let user_router = users.clone().with_session_check(user_router);
+        let user_router = users
+            .clone()
+            .with_session_check(user_router)
+            // One server-wide budget for the request bodies of every signed-in surface.
+            .layer(axum::middleware::from_fn(rmail::http_guard::body_budget));
         router = router.merge(rmail::admin_api::with_guard(user_router, user_guard));
         let acme = match config.acme.clone() {
             Some(acme) => {
