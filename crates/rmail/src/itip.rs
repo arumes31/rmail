@@ -6,7 +6,9 @@
 //!   the attendees and [`compose`] builds the mail. When it changes its own
 //!   ATTENDEE PARTSTAT of someone else's event, or deletes such an event it
 //!   had not declined, [`plan`] picks a REPLY to the organiser, sent as the
-//!   attendee. The DAV server sends it through submission, so sender rules,
+//!   attendee (not for events or instances already over, nor for an
+//!   ATTENDEE with SCHEDULE-AGENT=CLIENT or NONE). The DAV server sends it
+//!   through submission, so sender rules,
 //!   sending limits, outbound mail flow rules and DKIM apply as for any other
 //!   mail of the user.
 //! - Incoming: at local delivery [`apply_reply`] copies an attendee's answer
@@ -20,9 +22,15 @@
 //!   delivery never applies iTIP to their calendars.
 //!
 //! shortcut: iMIP only, not RFC 6638 implicit scheduling: there is no
-//! schedule inbox/outbox and `calendar-auto-schedule` is not advertised.
-//! Clients that send invitations themselves are skipped by User-Agent
-//! (`ITIP_CLIENT_AGENTS`, see the DAV server) or per SCHEDULE-AGENT=CLIENT.
+//! schedule inbox/outbox and `calendar-auto-schedule` is not advertised
+//! (the principal has only `calendar-user-address-set`). Advertising it
+//! makes Thunderbird, Evolution and eM Client stop mailing invitations and
+//! answers themselves, and RFC 6638 then also requires Schedule-Tag (with
+//! If-Schedule-Tag-Match merging), incoming invitations delivered into the
+//! attendee's calendar and inbox, an outbox and SCHEDULE-STATUS; implement
+//! all of that together or not at all. Clients that send invitations themselves
+//! are skipped by User-Agent (`ITIP_CLIENT_AGENTS`, see the DAV server) or
+//! per SCHEDULE-AGENT=CLIENT.
 //! Answers to single instances travel both ways (a REPLY with
 //! RECURRENCE-ID; the organiser's copy gets an override for it). An
 //! updated REQUEST for the whole series replaces the copy whole (only the
@@ -470,9 +478,11 @@ fn own_answer(lines: &[String], owns: impl Fn(&str) -> bool) -> Option<(String, 
 /// whose ORGANIZER the signed-in user `owns` get REQUEST / CANCEL for the
 /// attendees (attendees the user owns are skipped; an unchanged
 /// [`signature`] sends nothing). Someone else's event gets a REPLY when the
-/// user's own PARTSTAT changed, or DECLINED when it is deleted before it
-/// ended and was neither declined nor cancelled; an instance it answers or
-/// deletes (EXDATE) gets an instance REPLY.
+/// user's own PARTSTAT changed before the event ended, or DECLINED when it
+/// is deleted before it ended and was neither declined nor cancelled; an
+/// instance it answers before it ended or deletes (EXDATE) gets an instance
+/// REPLY. An ATTENDEE or ORGANIZER with SCHEDULE-AGENT other than SERVER
+/// sends nothing (the client schedules it).
 pub fn plan(
     old: Option<&str>,
     new: Option<&str>,
@@ -516,6 +526,7 @@ pub fn plan(
         let reply = match (&old, &new) {
             (_, Some(lines)) => after
                 .filter(|(_, _, p)| before.as_ref().is_some_and(|(_, _, b)| b != p))
+                .filter(|_| !ended_before(lines, &today[..8]))
                 .map(|answer| (lines, answer)),
             (Some(lines), None) => before
                 .clone()
@@ -538,7 +549,7 @@ pub fn plan(
             let old = split_events(old);
             return split_events(new)
                 .into_iter()
-                .filter(|(rid, _)| rid.is_some())
+                .filter(|(rid, calendar)| rid.is_some() && !ended_before(calendar, &today[..8]))
                 .filter_map(|(rid, calendar)| {
                     let (organizer, me, partstat) = own_answer(&calendar, &owns)?;
                     let before = old
@@ -3167,6 +3178,19 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
         let client =
             |t: &str| t.replace("ORGANIZER;CN=Ann", "ORGANIZER;SCHEDULE-AGENT=CLIENT;CN=Ann");
         assert!(plan(Some(&client(&invited)), Some(&client(&accepted)), NOW, bob).is_empty());
+        // Bob's own ATTENDEE scheduled by the client, or by no one.
+        for agent in ["CLIENT", "NONE"] {
+            let own = |t: &str| {
+                t.replace(
+                    "ATTENDEE;CN=\"Doe, J\";PARTSTAT",
+                    &format!("ATTENDEE;SCHEDULE-AGENT={agent};CN=\"Doe, J\";PARTSTAT"),
+                )
+            };
+            assert!(plan(Some(&own(&invited)), Some(&own(&accepted)), NOW, bob).is_empty());
+            assert!(plan(Some(&own(&accepted)), None, NOW, bob).is_empty());
+        }
+        // An answer to a meeting that is already over.
+        assert!(plan(Some(&invited), Some(&accepted), NOW + 86_400 * 60, bob).is_empty());
     }
 
     #[test]
@@ -3995,6 +4019,8 @@ DTSTART:20270208T100000Z\r\nATTENDEE;PARTSTAT=DECLINED:mailto:bob@y.test\r\nEND:
         );
         assert!(sent[0].ics.contains("PARTSTAT=DECLINED:mailto:bob@y.test"));
         assert!(plan(Some(&new), Some(&new), NOW, bob_owns).is_empty());
+        // Not for an instance that is already over (the series goes on).
+        assert!(plan(Some(&old), Some(&new), NOW + 86_400 * 60, bob_owns).is_empty());
 
         // Ann's copy gets an override for that instance with Bob's answer.
         let dir = tempfile::tempdir().unwrap();
