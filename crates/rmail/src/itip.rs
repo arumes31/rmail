@@ -6,7 +6,8 @@
 //!   the attendees and [`compose`] builds the mail. When it changes its own
 //!   ATTENDEE PARTSTAT of someone else's event, or deletes such an event it
 //!   had not declined, [`plan`] picks a REPLY to the organiser, sent as the
-//!   attendee. The DAV server sends it through submission, so sender rules,
+//!   attendee (not for an ATTENDEE with SCHEDULE-AGENT=CLIENT or NONE).
+//!   The DAV server sends it through submission, so sender rules,
 //!   sending limits, outbound mail flow rules and DKIM apply as for any other
 //!   mail of the user.
 //! - Incoming: at local delivery [`apply_reply`] copies an attendee's answer
@@ -20,9 +21,15 @@
 //!   delivery never applies iTIP to their calendars.
 //!
 //! shortcut: iMIP only, not RFC 6638 implicit scheduling: there is no
-//! schedule inbox/outbox and `calendar-auto-schedule` is not advertised.
-//! Clients that send invitations themselves are skipped by User-Agent
-//! (`ITIP_CLIENT_AGENTS`, see the DAV server) or per SCHEDULE-AGENT=CLIENT.
+//! schedule inbox/outbox and `calendar-auto-schedule` is not advertised
+//! (the principal has only `calendar-user-address-set`). Advertising it
+//! makes Thunderbird, Evolution and eM Client stop mailing invitations and
+//! answers themselves, and RFC 6638 then also requires Schedule-Tag (with
+//! If-Schedule-Tag-Match merging), incoming invitations delivered into the
+//! attendee's calendar and inbox, an outbox and SCHEDULE-STATUS; implement
+//! all of that together or not at all. Clients that send invitations themselves
+//! are skipped by User-Agent (`ITIP_CLIENT_AGENTS`, see the DAV server) or
+//! per SCHEDULE-AGENT=CLIENT.
 //! Answers to single instances travel both ways (a REPLY with
 //! RECURRENCE-ID; the organiser's copy gets an override for it). An
 //! updated REQUEST for the whole series replaces the copy whole (only the
@@ -330,17 +337,78 @@ fn signature(lines: &[String]) -> String {
 }
 
 /// An event that ended before `today` (`YYYYMMDD`): deleting it is clean-up,
-/// not a cancellation. A series ends at its RRULE UNTIL.
+/// not a cancellation. Conservative, errs toward "not ended": every VEVENT
+/// (master and overrides) must be over. An event's instances start at
+/// DTSTART, up to its RRULE UNTIL (a series with COUNT or neither never
+/// ends) and at each RDATE, and run to the day of their DTEND or DURATION
+/// (rounded up to days); an RDATE PERIOD runs to its own end or duration. A
+/// floating or TZID value may be up to 14 h off the UTC `today`, so such an
+/// event gets one more day; UTC and DATE values compare exactly. Whatever
+/// cannot be read counts as not ended.
 fn ended_before(lines: &[String], today: &str) -> bool {
-    if let Some(rule) = event_value(lines, "RRULE") {
-        return rule
-            .split(';')
-            .find_map(|part| part.strip_prefix("UNTIL="))
-            .is_some_and(|until| until.get(..8).is_some_and(|d| d < today));
+    use jiff::civil::Date;
+    fn day(value: &str) -> Option<Date> {
+        Date::strptime("%Y%m%d", value.trim().get(..8)?).ok()
     }
-    event_value(lines, "DTEND")
-        .or_else(|| event_value(lines, "DTSTART"))
-        .is_some_and(|date| date.get(..8).is_some_and(|d| d < today))
+    fn zoned(value: &str) -> i64 {
+        let value = value.trim();
+        i64::from(value.len() > 8 && !value.ends_with('Z'))
+    }
+    fn plus(date: Date, days: i64) -> Option<Date> {
+        date.checked_add(jiff::Span::new().try_days(days).ok()?)
+            .ok()
+    }
+    fn days_of(duration: &str) -> Option<i64> {
+        let secs = crate::freebusy::duration_secs(duration)?;
+        Some((secs.max(0) as u64).div_ceil(86_400) as i64)
+    }
+    let last_day = |event: &[&str]| -> Option<Date> {
+        let get = |key: &str| {
+            event.iter().find_map(|l| {
+                let (name, _, value) = split_line(l);
+                (name == key).then(|| value.trim().to_owned())
+            })
+        };
+        let start_value = get("DTSTART")?;
+        let start = day(&start_value)?;
+        let (length, end_value) = match (get("DTEND"), get("DURATION")) {
+            (Some(end), _) => ((day(&end)? - start).get_days().max(0).into(), end),
+            (None, Some(d)) => (days_of(&d)?, start_value.clone()),
+            (None, None) => (0, start_value.clone()),
+        };
+        let margin = zoned(&start_value).max(zoned(&end_value));
+        let mut last = plus(start, length + margin)?;
+        if let Some(rule) = get("RRULE") {
+            let until = rule_until(&rule)?;
+            last = last.max(plus(day(until)?, length + margin.max(zoned(until)))?);
+        }
+        for line in event {
+            let (name, _, value) = split_line(line);
+            if name != "RDATE" {
+                continue;
+            }
+            for one in value.split(',') {
+                let (from, to) = one.split_once('/').unwrap_or((one, ""));
+                let margin = margin.max(zoned(from));
+                let end = match to.trim() {
+                    "" => plus(day(from)?, length + margin)?,
+                    to if to.trim_start_matches(['+', '-']).starts_with('P') => {
+                        plus(day(from)?, days_of(to)? + margin)?
+                    }
+                    to => plus(day(to)?, margin.max(zoned(to)))?,
+                };
+                last = last.max(end);
+            }
+        }
+        Some(last)
+    };
+    let (Some(today), events) = (day(today), vevents(lines)) else {
+        return false;
+    };
+    !events.is_empty()
+        && events
+            .iter()
+            .all(|event| last_day(event).is_some_and(|last| last < today))
 }
 
 /// `YYYYMMDDTHHMMSSZ` for a Unix time.
@@ -470,9 +538,11 @@ fn own_answer(lines: &[String], owns: impl Fn(&str) -> bool) -> Option<(String, 
 /// whose ORGANIZER the signed-in user `owns` get REQUEST / CANCEL for the
 /// attendees (attendees the user owns are skipped; an unchanged
 /// [`signature`] sends nothing). Someone else's event gets a REPLY when the
-/// user's own PARTSTAT changed, or DECLINED when it is deleted before it
-/// ended and was neither declined nor cancelled; an instance it answers or
-/// deletes (EXDATE) gets an instance REPLY.
+/// user's own PARTSTAT changed (also for a meeting already over: a late
+/// answer is harmless, a lost one is not), or DECLINED when it is deleted
+/// before it ended and was neither declined nor cancelled; an instance it
+/// answers or deletes (EXDATE) gets an instance REPLY. An ATTENDEE or ORGANIZER with SCHEDULE-AGENT other than SERVER
+/// sends nothing (the client schedules it).
 pub fn plan(
     old: Option<&str>,
     new: Option<&str>,
@@ -515,6 +585,7 @@ pub fn plan(
         let (before, after) = (answer(&old), answer(&new));
         let reply = match (&old, &new) {
             (_, Some(lines)) => after
+                .clone()
                 .filter(|(_, _, p)| before.as_ref().is_some_and(|(_, _, b)| b != p))
                 .map(|answer| (lines, answer)),
             (Some(lines), None) => before
@@ -525,8 +596,11 @@ pub fn plan(
                 .map(|(organizer, me, _)| (lines, (organizer, me, "DECLINED".to_owned()))),
             _ => None,
         };
-        let deleted = match (&old, &new, &before) {
-            (Some(old), Some(new), Some(was)) => deleted_instances(old, new, was, now, &owns),
+        // Only while the user's own ATTENDEE is still scheduled by the server.
+        let deleted = match (&old, &new, &before, &after) {
+            (Some(old), Some(new), Some(was), Some(_)) => {
+                deleted_instances(old, new, was, now, &owns)
+            }
             _ => Vec::new(),
         };
         let Some((lines, (organizer, me, partstat))) = reply else {
@@ -3141,6 +3215,86 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
     }
 
     #[test]
+    fn ended_counts_rdate_and_duration() {
+        let at = |props: &str, today: &str| {
+            let text = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n{props}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            ended_before(&unfold(&text), today)
+        };
+        let ended = |props: &str| at(props, "20270115");
+        // A floating or zoned meeting gets a day of margin; UTC and DATE
+        // values from yesterday are over (importing them invites no one).
+        let floating = "DTSTART:20270114T230000\r\nDTEND:20270114T233000\r\n";
+        assert!(!at(floating, "20270115") && at(floating, "20270116"));
+        assert!(!ended(
+            "DTSTART;TZID=America/New_York:20270114T230000\r\n\
+DTEND;TZID=America/New_York:20270114T233000\r\n"
+        ));
+        assert!(ended("DTSTART;VALUE=DATE:20270114\r\n"));
+        // DTSTART is always an instance, even after UNTIL; `until=` parses too.
+        assert!(!at(
+            "DTSTART:20270301T100000Z\r\nRRULE:FREQ=WEEKLY;UNTIL=20270101T000000Z\r\n",
+            "20270116"
+        ));
+        let lower = "DTSTART:20270101T100000Z\r\nRRULE:FREQ=WEEKLY;until=20270122T100000Z\r\n";
+        assert!(!ended(lower) && at(lower, "20270123"));
+        // An RDATE PERIOD runs to its own end, or its start plus its duration.
+        let single = "DTSTART:20270101T100000Z\r\nDTEND:20270101T110000Z\r\n";
+        assert!(!ended(&format!(
+            "{single}RDATE;VALUE=PERIOD:20270110T100000Z/P10D\r\n"
+        )));
+        assert!(!ended(&format!(
+            "{single}RDATE;VALUE=PERIOD:20270110T100000Z/20270120T000000Z\r\n"
+        )));
+        assert!(ended(&format!(
+            "{single}RDATE;VALUE=PERIOD:20270105T100000Z/20270106T000000Z\r\n"
+        )));
+        // Every VEVENT counts: an override moved past the series' UNTIL, or
+        // an object holding only an override.
+        let series = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART:20270101T100000Z\r\n\
+DTEND:20270101T110000Z\r\nRRULE:FREQ=WEEKLY;UNTIL=20270108T100000Z\r\nEND:VEVENT\r\n";
+        let moved = format!(
+            "{series}BEGIN:VEVENT\r\nUID:x\r\nRECURRENCE-ID:20270108T100000Z\r\n\
+DTSTART:20270125T100000Z\r\nDTEND:20270125T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        assert!(!ended_before(&unfold(&moved), "20270116"));
+        assert!(ended_before(
+            &unfold(&format!("{series}END:VCALENDAR\r\n")),
+            "20270116"
+        ));
+        let only = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nRECURRENCE-ID:20270108T100000Z\r\n\
+DTSTART:20270108T100000Z\r\nDTEND:20270108T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(ended_before(&unfold(only), "20270116"));
+        assert!(ended(
+            "DTSTART:20270114T100000Z\r\nDTEND:20270114T110000Z\r\n"
+        ));
+        assert!(!ended(
+            "DTSTART:20270114T100000Z\r\nDTEND:20270115T110000Z\r\n"
+        ));
+        // DURATION past midnight, rounded up to days; unreadable is not over.
+        assert!(!ended("DTSTART:20270114T230000Z\r\nDURATION:PT2H\r\n"));
+        assert!(ended("DTSTART:20270113T230000Z\r\nDURATION:PT2H\r\n"));
+        assert!(!ended("DTSTART:20270113T230000Z\r\nDURATION:soon\r\n"));
+        // A later RDATE (plain or PERIOD) keeps a series or a single event going.
+        let until = "DTSTART:20270101T100000Z\r\nDTEND:20270101T110000Z\r\n\
+RRULE:FREQ=WEEKLY;UNTIL=20270108T100000Z\r\n";
+        assert!(ended(until));
+        assert!(!ended(&format!("{until}RDATE:20270122T100000Z\r\n")));
+        assert!(!ended(&format!(
+            "{until}RDATE;VALUE=PERIOD:20270110T100000Z/PT1H,20270122T100000Z/PT1H\r\n"
+        )));
+        assert!(ended(&format!("{until}RDATE:20270110T100000Z\r\n")));
+        assert!(!ended(
+            "DTSTART:20270101T100000Z\r\nRDATE:20270120T100000Z\r\n"
+        ));
+        // COUNT or no end: never over.
+        assert!(!ended(
+            "DTSTART:20200101T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\n"
+        ));
+    }
+
+    #[test]
     fn long_headers_are_folded() {
         let attendees: Vec<String> = (0..100)
             .map(|n| format!("attendee-number-{n}@some-long-domain.example"))
@@ -3274,6 +3428,22 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
         let client =
             |t: &str| t.replace("ORGANIZER;CN=Ann", "ORGANIZER;SCHEDULE-AGENT=CLIENT;CN=Ann");
         assert!(plan(Some(&client(&invited)), Some(&client(&accepted)), NOW, bob).is_empty());
+        // Bob's own ATTENDEE scheduled by the client, or by no one.
+        for agent in ["CLIENT", "NONE"] {
+            let own = |t: &str| {
+                t.replace(
+                    "ATTENDEE;CN=\"Doe, J\";PARTSTAT",
+                    &format!("ATTENDEE;SCHEDULE-AGENT={agent};CN=\"Doe, J\";PARTSTAT"),
+                )
+            };
+            assert!(plan(Some(&own(&invited)), Some(&own(&accepted)), NOW, bob).is_empty());
+            assert!(plan(Some(&own(&accepted)), None, NOW, bob).is_empty());
+        }
+        // A late answer to a meeting that is already over still goes out.
+        assert_eq!(
+            plan(Some(&invited), Some(&accepted), NOW + 86_400 * 60, bob).len(),
+            1
+        );
     }
 
     #[test]
@@ -4199,6 +4369,14 @@ ATTENDEE;PARTSTAT={partstat}:mailto:bob@y.test\r\nEND:VEVENT\r\nEND:VCALENDAR"
             "DTSTART:20270208T120000Z\r\nSTATUS:CANCELLED",
         );
         assert!(plan(Some(&cancelled_one), Some(&new), NOW, bob_owns).is_empty());
+        // Bob's ATTENDEE handed to the client (or no one) in the same save.
+        for agent in ["CLIENT", "NONE"] {
+            let handed = new.replace(
+                "ATTENDEE;CN=",
+                &format!("ATTENDEE;SCHEDULE-AGENT={agent};CN="),
+            );
+            assert!(plan(Some(&old), Some(&handed), NOW, bob_owns).is_empty());
+        }
 
         // Duplicates answer once; a master answer changed in the same save
         // still declines the instance.
@@ -4332,7 +4510,8 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@y.test\r\nEND:VEVENT\r\nEND:VCALENDAR"
         let ended = event(
             &["bob@y.test"],
             "RRULE:FREQ=WEEKLY;UNTIL=20261201T000000Z\r\n",
-        );
+        )
+        .replace("20270201T1", "20261102T1");
         assert!(plan(Some(&ended), None, NOW, bob).is_empty());
         assert!(plan(Some(&ended), None, NOW, ann).is_empty());
         let running = event(
