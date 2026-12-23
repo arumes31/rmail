@@ -3555,9 +3555,12 @@ fn import_card(card: &str) -> Option<(String, String)> {
             // N is family;given;additional;prefix;suffix.
             let parts = components(&n);
             let given = parts.get(1).map(String::as_str).unwrap_or("");
-            format!("{given} {}", parts.first().map(String::as_str).unwrap_or(""))
-                .trim()
-                .to_owned()
+            format!(
+                "{given} {}",
+                parts.first().map(String::as_str).unwrap_or("")
+            )
+            .trim()
+            .to_owned()
         })
         .filter(|n| !n.is_empty());
     let display = get("FN").or(name).or_else(|| get("EMAIL"))?;

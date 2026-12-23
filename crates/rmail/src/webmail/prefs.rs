@@ -403,7 +403,8 @@ pub(super) fn sanitize_html(html: &str) -> String {
         };
         at = after;
         if !closing && HTML_DROP.contains(&name) {
-            let self_closed = matches!(name, "svg" | "math") && html[lt..after].trim_end().ends_with("/>");
+            let self_closed =
+                matches!(name, "svg" | "math") && html[lt..after].trim_end().ends_with("/>");
             if self_closed {
                 continue;
             }
@@ -539,7 +540,8 @@ pub(super) fn sanitize_forwarded_html(html: &str) -> String {
                 | "plaintext"
         ) {
             at = after;
-            let self_closed = matches!(name, "svg" | "math") && cleaned[lt..after].trim_end().ends_with("/>");
+            let self_closed =
+                matches!(name, "svg" | "math") && cleaned[lt..after].trim_end().ends_with("/>");
             if !closing && !self_closed {
                 at = skip_to_end_tag(&lower, name, at);
             }
@@ -1102,8 +1104,13 @@ mod tests {
         assert!(!sanitize_html("<p>a</p><iframe/><p>leaked</p>").contains("leaked"));
 
         // Domain 6 #1/#2: --!>, RCDATA, <style onload>, and obfuscated/data URLs.
-        let bang = "<!-- --!><meta http-equiv=\"refresh\" content=\"0;url=https://t.example/\"> -->ok";
-        assert!(!strip_navigation_tags(bang).to_ascii_lowercase().contains("<meta"));
+        let bang =
+            "<!-- --!><meta http-equiv=\"refresh\" content=\"0;url=https://t.example/\"> -->ok";
+        assert!(
+            !strip_navigation_tags(bang)
+                .to_ascii_lowercase()
+                .contains("<meta")
+        );
         let fwd_xss = concat!(
             "<!-- --!><script>alert(1)</script> -->",
             "<title><!--</title><script>alert(2)</script>--></title>",
@@ -1119,7 +1126,10 @@ mod tests {
         assert!(!safe.to_ascii_lowercase().contains("<script"), "{safe}");
         assert!(!safe.to_ascii_lowercase().contains("onload"), "{safe}");
         assert!(!safe.to_ascii_lowercase().contains("javascript"), "{safe}");
-        assert!(!safe.to_ascii_lowercase().contains("data:text/html"), "{safe}");
+        assert!(
+            !safe.to_ascii_lowercase().contains("data:text/html"),
+            "{safe}"
+        );
         assert!(safe.contains("<style>p{color:red}</style>"), "{safe}");
         assert!(safe.contains("https://example.com/?a=1&b=2"), "{safe}");
     }

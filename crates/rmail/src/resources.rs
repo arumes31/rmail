@@ -271,7 +271,14 @@ fn request(
         .max()?
         .checked_add(day)
         .ok()?;
-    let taken = match crate::freebusy::owner_scan(dav_root, resource, first, last, Some(&uid), Mode::Booking) {
+    let taken = match crate::freebusy::owner_scan(
+        dav_root,
+        resource,
+        first,
+        last,
+        Some(&uid),
+        Mode::Booking,
+    ) {
         Some(taken) => taken,
         None => {
             if path.exists() {

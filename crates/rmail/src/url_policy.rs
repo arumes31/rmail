@@ -718,7 +718,10 @@ aHR0cHM6Ly9iYWQuZXhhbXBsZS8=\r\n--b-- x\r\n";
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         // Long userinfo before `@` must not hide the real host.
-        let padded = format!("Subject: x\r\n\r\nhttps://{}@1.2.3.4/phish\r\n", "a".repeat(3000));
+        let padded = format!(
+            "Subject: x\r\n\r\nhttps://{}@1.2.3.4/phish\r\n",
+            "a".repeat(3000)
+        );
         assert_eq!(
             policy.verdict(padded.as_bytes()),
             Some((UrlAction::Reject, "1.2.3.4".to_owned()))

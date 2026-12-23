@@ -2265,7 +2265,11 @@ async fn check_server() -> Result<(), String> {
         .await
         .map_err(|e| format!("http readiness failed: {e}"))?;
 
-    let has_env = |key: &str| std::env::var(key).ok().is_some_and(|v| !v.trim().is_empty());
+    let has_env = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    };
     for check in PORT_CHECKS {
         if check.1.iter().any(|v| has_env(v)) {
             check_port(check)

@@ -2695,12 +2695,22 @@ mod tests {
     fn cut_series_counts_bymonthday_and_ordinal_byday() {
         let cut = instant_of("", "20270315T090000Z", None).unwrap();
         assert_eq!(
-            count_before("FREQ=MONTHLY;BYMONTHDAY=15;COUNT=6", "", "20270115T090000Z", cut),
+            count_before(
+                "FREQ=MONTHLY;BYMONTHDAY=15;COUNT=6",
+                "",
+                "20270115T090000Z",
+                cut
+            ),
             Some((2, 6))
         );
         let cut_ord = instant_of("", "20270301T090000Z", None).unwrap();
         assert_eq!(
-            count_before("FREQ=MONTHLY;BYDAY=1MO;COUNT=5", "", "20270104T090000Z", cut_ord),
+            count_before(
+                "FREQ=MONTHLY;BYDAY=1MO;COUNT=5",
+                "",
+                "20270104T090000Z",
+                cut_ord
+            ),
             Some((2, 5))
         );
     }
@@ -3613,7 +3623,10 @@ RECURRENCE-ID;RANGE=THISANDFUTURE:20270531T100000Z\r\nEND:VEVENT\r\nEND:VCALENDA
         );
         // DocDR-E: BYMONTHDAY and ordinal BYDAY are counted accurately.
         assert_eq!(
-            rule(cut("FREQ=MONTHLY;BYMONTHDAY=1,15;COUNT=5", "20270315T100000Z")),
+            rule(cut(
+                "FREQ=MONTHLY;BYMONTHDAY=1,15;COUNT=5",
+                "20270315T100000Z"
+            )),
             "RRULE:FREQ=MONTHLY;BYMONTHDAY=1,15;COUNT=3"
         );
         assert_eq!(

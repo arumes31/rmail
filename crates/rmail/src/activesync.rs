@@ -3661,8 +3661,8 @@ fn provision(request: Option<&Element>, state_root: &Path, device_dir: &Path) ->
         .and_then(|r| r.child("Provision:Policies"))
         .and_then(|p| p.child("Provision:Policy"))
         .and_then(|p| p.child_text("Provision:Status"));
-    let mut policy = Element::new("Provision:Policy")
-        .with(Element::text("Provision:PolicyType", policy_type));
+    let mut policy =
+        Element::new("Provision:Policy").with(Element::text("Provision:PolicyType", policy_type));
     match acknowledged {
         // The device applied the policy it was sent.
         Some(acked) if acked == key && ack_status == Some("1") => {
@@ -4499,8 +4499,10 @@ fn stored_zone(text: &str) -> Option<(String, jiff::tz::TimeZone)> {
 fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
     let mut data = Element::new("AirSync:ApplicationData");
     if calendar {
-        let events: Vec<Vec<(String, String, String)>> =
-            crate::pim::vevents(text).into_iter().map(|e| e.props).collect();
+        let events: Vec<Vec<(String, String, String)>> = crate::pim::vevents(text)
+            .into_iter()
+            .map(|e| e.props)
+            .collect();
         // The series master has no RECURRENCE-ID; edited occurrences do.
         let is_override =
             |e: &Vec<(String, String, String)>| e.iter().any(|(n, _, _)| n == "RECURRENCE-ID");
@@ -4579,8 +4581,10 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
             data.push(list);
         }
         if let Some((_, _, rule)) = get("RRULE")
-            && let Some(recurrence) =
-                recurrence_from(rule, get("DTSTART").map(|(_, p, v)| (p.as_str(), v.as_str())))
+            && let Some(recurrence) = recurrence_from(
+                rule,
+                get("DTSTART").map(|(_, p, v)| (p.as_str(), v.as_str())),
+            )
         {
             data.push(recurrence);
             // Deleted occurrences of the series.
@@ -4619,8 +4623,8 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
                     let Some(original) = time("RECURRENCE-ID").filter(|t| !t.is_empty()) else {
                         continue;
                     };
-                    let cancelled = field("STATUS")
-                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("CANCELLED"));
+                    let cancelled =
+                        field("STATUS").is_some_and(|s| s.trim().eq_ignore_ascii_case("CANCELLED"));
                     if cancelled {
                         exceptions.push(
                             Element::new("Calendar:Exception")
@@ -5804,7 +5808,10 @@ fn rrule_from(recurrence: &Element) -> Option<String> {
         if codes.len() > 1 && !prefix.is_empty() {
             rule.push_str(&format!(";BYDAY={};BYSETPOS={prefix}", codes.join(",")));
         } else if !codes.is_empty() {
-            let days: Vec<String> = codes.into_iter().map(|name| format!("{prefix}{name}")).collect();
+            let days: Vec<String> = codes
+                .into_iter()
+                .map(|name| format!("{prefix}{name}"))
+                .collect();
             rule.push_str(&format!(";BYDAY={}", days.join(",")));
         }
     }

@@ -214,8 +214,7 @@ pub fn signature_header(
     now: u64,
 ) -> Result<String, DkimError> {
     let (headers, body) = split_message(message).ok_or(DkimError::InvalidMessage)?;
-    let body_hash =
-        base64::engine::general_purpose::STANDARD.encode(relaxed_body_hash(body));
+    let body_hash = base64::engine::general_purpose::STANDARD.encode(relaxed_body_hash(body));
     let count = |name: &str| {
         headers
             .iter()

@@ -452,10 +452,12 @@ fn display_name_mismatch(value: &str, address_domain: Option<&str>) -> bool {
     if !name.contains('@') {
         return false;
     }
-    name.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '"' | '\'' | ',' | ';'))
-        .filter_map(|token| token.rsplit_once('@').map(|(_, domain)| domain))
-        .filter_map(normalize_domain)
-        .any(|display_domain| display_domain != address_domain)
+    name.split(|c: char| {
+        c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '"' | '\'' | ',' | ';')
+    })
+    .filter_map(|token| token.rsplit_once('@').map(|(_, domain)| domain))
+    .filter_map(normalize_domain)
+    .any(|display_domain| display_domain != address_domain)
 }
 
 fn host_is_shortener(host: &str) -> bool {

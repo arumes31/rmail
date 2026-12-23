@@ -1766,7 +1766,11 @@ impl ScriptBackend for LibrarySync {
     }
 }
 
-async fn run_sieve_session<T, A: Authenticator + Send + 'static, V: ScriptValidator + Send + 'static>(
+async fn run_sieve_session<
+    T,
+    A: Authenticator + Send + 'static,
+    V: ScriptValidator + Send + 'static,
+>(
     mut stream: T,
     session_slot: &mut Option<Session<A, V>>,
     deadline: tokio::time::Instant,
@@ -1886,7 +1890,8 @@ mod library_sync_tests {
         drop(first);
 
         let reply = String::from_utf8_lossy(
-            &pipelined.feed(format!("AUTHENTICATE \"PLAIN\" \"{plain}\"\r\nLISTSCRIPTS\r\n").as_bytes()),
+            &pipelined
+                .feed(format!("AUTHENTICATE \"PLAIN\" \"{plain}\"\r\nLISTSCRIPTS\r\n").as_bytes()),
         )
         .into_owned();
         assert!(reply.contains("\"draft\""), "{reply}");
@@ -1895,7 +1900,10 @@ mod library_sync_tests {
             pipelined.store().list(),
             vec![("draft", false), ("main", true)]
         );
-        assert_eq!(pipelined.store().get("draft"), Some(b"discard;\n".as_slice()));
+        assert_eq!(
+            pipelined.store().get("draft"),
+            Some(b"discard;\n".as_slice())
+        );
         assert_eq!(
             library.read("alice@example.test").unwrap().as_deref(),
             Some("keep;\n")

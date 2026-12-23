@@ -3112,8 +3112,8 @@ max_age: 600
 
     #[tokio::test]
     async fn malformed_final_reply_drops_stream_instead_of_pooling() {
-        let client = SmtpClient::new("mail.example.test", None, SmtpClientLimits::default())
-            .unwrap();
+        let client =
+            SmtpClient::new("mail.example.test", None, SmtpClientLimits::default()).unwrap();
         let (mut cli, mut srv) = tokio::io::duplex(4096);
         let server = tokio::spawn(async move {
             let mut buf = [0u8; 4096];

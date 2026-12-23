@@ -101,7 +101,8 @@ impl KarmaStore {
     /// Add `delta` at `now` and return the new raw (undecayed) score.
     pub fn record(&mut self, key: &str, delta: i64, now: u64) -> Result<i64, ReputationError> {
         validate_key(key)?;
-        if self.entries.len() >= self.limits.max_entries || now.saturating_sub(self.last_prune) >= 60
+        if self.entries.len() >= self.limits.max_entries
+            || now.saturating_sub(self.last_prune) >= 60
         {
             self.prune(now);
             self.last_prune = now;

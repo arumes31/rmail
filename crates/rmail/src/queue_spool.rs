@@ -458,7 +458,8 @@ impl QueueSpool {
         let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _flock = crate::util::lock_file(&self.root.join(".lock")).map_err(|_| QueueError::Io)?;
+        let _flock =
+            crate::util::lock_file(&self.root.join(".lock")).map_err(|_| QueueError::Io)?;
         self.save_locked(job)
     }
 
@@ -475,7 +476,8 @@ impl QueueSpool {
         let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _flock = crate::util::lock_file(&self.root.join(".lock")).map_err(|_| QueueError::Io)?;
+        let _flock =
+            crate::util::lock_file(&self.root.join(".lock")).map_err(|_| QueueError::Io)?;
         let mut job = self.load(id)?;
         if !eligible(&job) {
             return Ok(None);

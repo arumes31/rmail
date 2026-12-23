@@ -1316,11 +1316,7 @@ where
         if data.bare_line_ending {
             return reply(out, 550, "5.5.2", "Message content contains bare CR or LF");
         }
-        if !data.over_budget
-            && !data.too_large
-            && !data.line_too_long
-            && !data.flush_charge(0)
-        {
+        if !data.over_budget && !data.too_large && !data.line_too_long && !data.flush_charge(0) {
             data.over_budget = true;
             data.release();
         }

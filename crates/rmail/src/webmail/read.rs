@@ -51,7 +51,11 @@ pub(super) fn attached_message(raw: &[u8]) -> Value {
 /// One message with its content loaded, or 404.
 pub(super) fn load(mailbox: &UserMailbox, folder: &str, uid: u32) -> Result<Message, Response> {
     let Some(mut message) = mailbox.message_by_uid(folder, uid).map_err(mailbox_error)? else {
-        if mailbox.uid_validity(folder).map_err(mailbox_error)?.is_none() {
+        if mailbox
+            .uid_validity(folder)
+            .map_err(mailbox_error)?
+            .is_none()
+        {
             return Err(mailbox_error(MailboxError::NotFound));
         }
         return Err(reply(StatusCode::NOT_FOUND, "no such message"));
@@ -318,10 +322,7 @@ pub(super) fn has_remote_images(html: &str) -> bool {
     let mut rest = lower.as_str();
     while let Some(pos) = rest.find("url(") {
         let mut after = rest[pos + 4..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if let Some(stripped) = after
-            .strip_prefix('"')
-            .or_else(|| after.strip_prefix('\''))
-        {
+        if let Some(stripped) = after.strip_prefix('"').or_else(|| after.strip_prefix('\'')) {
             after = stripped.trim_start_matches(|c: char| c.is_ascii_whitespace());
         }
         if after.starts_with("http://") || after.starts_with("https://") || after.starts_with("//")

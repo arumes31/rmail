@@ -135,12 +135,19 @@ pub async fn run(inputs: &Inputs) -> Vec<Finding> {
     let data_dir = inputs.data_dir.clone();
     let backup_dir = inputs.backup_dir.clone();
     let (disk_findings, backup_finding) = tokio::task::spawn_blocking(move || {
-        (disks(&data_dir, backup_dir.as_deref()), backups(backup_dir.as_deref()))
+        (
+            disks(&data_dir, backup_dir.as_deref()),
+            backups(backup_dir.as_deref()),
+        )
     })
     .await
     .unwrap_or_else(|_| {
         (
-            vec![finding("Disk data", "warn", "the disk check did not finish")],
+            vec![finding(
+                "Disk data",
+                "warn",
+                "the disk check did not finish",
+            )],
             finding("Backups", "warn", "the backup check did not finish"),
         )
     });
@@ -335,7 +342,11 @@ async fn dns(inputs: &Inputs) -> Vec<Finding> {
         Ok(_) => {}
         Err(()) => findings.push(finding("Domains", "warn", "the domain list cannot be read")),
     }
-    for domain in domains.unwrap_or_default().into_iter().take(MAX_DOMAINS as usize) {
+    for domain in domains
+        .unwrap_or_default()
+        .into_iter()
+        .take(MAX_DOMAINS as usize)
+    {
         let (health, dkim) = tokio::join!(
             crate::dns_health::evaluate_domain(dns, &domain),
             crate::setup_test::dkim_check(dns, &domain),
@@ -370,9 +381,7 @@ fn disks(data_dir: &Path, backup_dir: Option<&Path>) -> Vec<Finding> {
     }
     paths
         .into_iter()
-        .map(|(name, path)| {
-            disk_finding(name, path, crate::ops_checks::disk_report(path, minimum))
-        })
+        .map(|(name, path)| disk_finding(name, path, crate::ops_checks::disk_report(path, minimum)))
         .collect()
 }
 
@@ -518,7 +527,11 @@ fn queue_finding(active: usize, deferred: usize, oldest: Option<u64>) -> Finding
 }
 
 async fn sidecars() -> Vec<Finding> {
-    let env = |key: &str| std::env::var(key).ok().is_some_and(|v| !v.trim().is_empty());
+    let env = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    };
     let probe = |name: &'static str, configured: bool, disabled: bool| async move {
         if disabled {
             return finding(name, "ok", "disabled");

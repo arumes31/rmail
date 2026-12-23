@@ -966,10 +966,16 @@ async fn create(
         Security::Tls => 993,
         _ => 143,
     });
-    let sealed_password = match crate::secret_box::seal("imap-migration-password", &request.password) {
-        Ok(value) => value,
-        Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, "cannot protect migration password"),
-    };
+    let sealed_password =
+        match crate::secret_box::seal("imap-migration-password", &request.password) {
+            Ok(value) => value,
+            Err(_) => {
+                return reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "cannot protect migration password",
+                );
+            }
+        };
     let job = Job {
         id: crate::queue_publish::generate_job_id(std::time::SystemTime::now()),
         mailbox,
@@ -1041,7 +1047,12 @@ async fn rerun(
     let sealed_password = match password {
         Some(p) => match crate::secret_box::seal("imap-migration-password", &p) {
             Ok(value) => Some(value),
-            Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, "cannot protect migration password"),
+            Err(_) => {
+                return reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "cannot protect migration password",
+                );
+            }
         },
         None => None,
     };
@@ -1051,9 +1062,10 @@ async fn rerun(
         save_state
             .mutate(|jobs| match jobs.iter_mut().find(|j| j.id == run_id) {
                 None => Err((StatusCode::NOT_FOUND, "no such job")),
-                Some(job) if job.state == "running" || job.state == "queued" => {
-                    Err((StatusCode::CONFLICT, "the job is already waiting or running"))
-                }
+                Some(job) if job.state == "running" || job.state == "queued" => Err((
+                    StatusCode::CONFLICT,
+                    "the job is already waiting or running",
+                )),
                 Some(job) => {
                     if let Some(p) = sealed_password {
                         job.password = Some(p);
@@ -1349,7 +1361,11 @@ mod tests {
         let writing = state.writing.lock().unwrap();
         let save = tokio::spawn({
             let state = state.clone();
-            async move { tokio::task::spawn_blocking(move || state.save()).await.unwrap() }
+            async move {
+                tokio::task::spawn_blocking(move || state.save())
+                    .await
+                    .unwrap()
+            }
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!save.is_finished());

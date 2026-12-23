@@ -361,7 +361,11 @@ pub(super) fn submission_set(context: &mut Context, args: &Args) -> Result<Value
 }
 
 pub(super) fn submission_get(context: &mut Context, args: &Args) -> Result<Value, Value> {
-    let ids = ids_arg(args)?.map(|ids| ids.into_iter().map(|id| resolve_id(context, &id)).collect::<Vec<_>>());
+    let ids = ids_arg(args)?.map(|ids| {
+        ids.into_iter()
+            .map(|id| resolve_id(context, &id))
+            .collect::<Vec<_>>()
+    });
     let properties = properties_arg(args, "properties", PROPERTIES)?;
     let all = read_store(context, |list| {
         list.into_iter().flatten().cloned().collect::<Vec<_>>()

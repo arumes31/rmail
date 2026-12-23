@@ -612,7 +612,8 @@ impl PasskeyService {
                 "state": state,
             }))
             .map_err(|_| PasskeyError::Unavailable)?;
-            self.db_store_challenge(pool, "reg", owner, &payload).await?
+            self.db_store_challenge(pool, "reg", owner, &payload)
+                .await?
         } else {
             let pending = Pending::Register {
                 kind,

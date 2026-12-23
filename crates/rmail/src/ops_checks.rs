@@ -677,7 +677,10 @@ async fn probe_http_ping(
         .map_err(|_| format!("{service} probe to {addr} timed out"))?
 }
 
-async fn probe_redis_ping(addr: std::net::SocketAddr, password: Option<&str>) -> Result<(), String> {
+async fn probe_redis_ping(
+    addr: std::net::SocketAddr,
+    password: Option<&str>,
+) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let probe = async {
         let mut stream = tokio::net::TcpStream::connect(addr)
@@ -782,7 +785,9 @@ mod tests {
             11333
         );
         // A Compose service name is resolved, not rejected as before.
-        let unknown = resolve_probe_addr("clamav.invalid", 3310).await.unwrap_err();
+        let unknown = resolve_probe_addr("clamav.invalid", 3310)
+            .await
+            .unwrap_err();
         assert!(unknown.contains("does not resolve"), "{unknown}");
         assert!(
             resolve_probe_addr("bad host!", 3310)

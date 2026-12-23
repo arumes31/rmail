@@ -3143,8 +3143,8 @@ impl<'a> Cursor<'a> {
     fn metadata_entry(&mut self, allow_root: bool) -> Result<String, ParseError> {
         let name = String::from_utf8(self.astring()?)
             .map_err(|_| ParseError::invalid("Invalid entry name"))?;
-        let is_root =
-            allow_root && (name.eq_ignore_ascii_case("/private") || name.eq_ignore_ascii_case("/shared"));
+        let is_root = allow_root
+            && (name.eq_ignore_ascii_case("/private") || name.eq_ignore_ascii_case("/shared"));
         if !is_root && !crate::imap_metadata::valid_entry(&name) {
             return Err(ParseError::invalid("Invalid entry name"));
         }
@@ -5883,12 +5883,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 .status
                 .keys()
                 .find(|name| same_mailbox(name, mailbox))
-                .map(|name| {
-                    (
-                        name.clone(),
-                        state.set.groups.iter().any(|(_, e)| e.flags),
-                    )
-                })
+                .map(|name| (name.clone(), state.set.groups.iter().any(|(_, e)| e.flags)))
         }) else {
             return;
         };
@@ -6952,7 +6947,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let mut oversize = earlier_oversize;
         let mut seen_now: Vec<(u32, u32, Vec<String>)> = Vec::new();
         let mut last_key = None;
-        let has_flags_item = effective.iter().any(|item| matches!(item, FetchItem::Flags));
+        let has_flags_item = effective
+            .iter()
+            .any(|item| matches!(item, FetchItem::Flags));
         for (sequence, message) in view {
             let key = if uid { message.uid } else { sequence };
             if key <= after
@@ -7084,8 +7081,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 }
             }
             if mark_seen && !has_flags_item {
-                let extra_flags =
-                    8 + bound_flags.iter().map(|flag| flag.len() + 1).sum::<usize>();
+                let extra_flags = 8 + bound_flags.iter().map(|flag| flag.len() + 1).sum::<usize>();
                 bound = bound.saturating_add(extra_flags);
             }
             if used.saturating_add(bound) > self.limits.max_response_bytes {
@@ -10005,8 +10001,9 @@ async fn handle_imap_session(
             .map_err(|_| "imap maildir mail root is unavailable")?,
             None => crate::user_mailbox::UserMailbox::disabled(),
         };
-        let sieve = sieve_dir
-            .and_then(|dir| crate::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir)).ok());
+        let sieve = sieve_dir.and_then(|dir| {
+            crate::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir)).ok()
+        });
         Ok::<_, &'static str>((mailbox, sieve))
     })
     .await
@@ -11218,7 +11215,9 @@ mod tests {
         );
         // From here on both directions are raw deflate.
         let (mut up, mut down) = (DeflateLayer::new(), DeflateLayer::new());
-        let packed = up.deflate_chunk(b"c NOOP\r\nd CAPABILITY\r\n", true).unwrap();
+        let packed = up
+            .deflate_chunk(b"c NOOP\r\nd CAPABILITY\r\n", true)
+            .unwrap();
         client.write_all(&packed).await.unwrap();
         let replies = read_until(&mut client, Some(&mut down), "d OK").await;
         assert!(replies.contains("c OK NOOP completed"), "{replies}");
@@ -11252,7 +11251,11 @@ mod tests {
         assert!(mailbox.add_mailbox("INBOX"));
         let mut session = memory_session(mailbox);
         let payload = b"z1 LOGOUT\r\nz2 NOOP\r\n\r\n";
-        let input = format!("a1 X\tY {{{}+}}\r\n{}", payload.len(), std::str::from_utf8(payload).unwrap());
+        let input = format!(
+            "a1 X\tY {{{}+}}\r\n{}",
+            payload.len(),
+            std::str::from_utf8(payload).unwrap()
+        );
         let reply = memory_reply(&mut session, &input);
         assert!(reply.contains("a1 BAD"), "{reply}");
         assert!(!reply.contains("z1 "), "{reply}");
@@ -11269,7 +11272,10 @@ mod tests {
         let mut session = memory_session(mailbox);
         let _ = memory_reply(&mut session, "s1 SELECT inbox\r\n");
         let fetch = memory_reply(&mut session, "f1 FETCH 1 (RFC822.SIZE)\r\n");
-        assert!(fetch.contains(&format!("RFC822.SIZE {expected_size}")), "{fetch}");
+        assert!(
+            fetch.contains(&format!("RFC822.SIZE {expected_size}")),
+            "{fetch}"
+        );
 
         // #9: folded Date: and space-padded INTERNALDATE match SEARCH.
         let mut mailbox = InMemoryMailbox::new();
@@ -11282,8 +11288,14 @@ mod tests {
         );
         let mut session = memory_session(mailbox);
         // #23: ENABLE deduplicates non-adjacent extensions in Authenticated state.
-        let enabled = memory_reply(&mut session, "e1 ENABLE CONDSTORE UTF8=ACCEPT CONDSTORE\r\n");
-        assert!(enabled.contains("* ENABLED CONDSTORE UTF8=ACCEPT\r\n"), "{enabled}");
+        let enabled = memory_reply(
+            &mut session,
+            "e1 ENABLE CONDSTORE UTF8=ACCEPT CONDSTORE\r\n",
+        );
+        assert!(
+            enabled.contains("* ENABLED CONDSTORE UTF8=ACCEPT\r\n"),
+            "{enabled}"
+        );
         // #19: GETMETADATA accepts /shared and /private roots; SETMETADATA rejects them.
         let limits = ImapLimits::default();
         let get_raw = RawCommand {
@@ -11303,7 +11315,10 @@ mod tests {
         let on = memory_reply(&mut session, "q2 SEARCH ON 7-Feb-2024\r\n");
         assert!(on.contains("* SEARCH 1\r\n"), "{on}");
         // #11: quoted HEADER.FIELDS list returns requested header.
-        let hf = memory_reply(&mut session, "h1 FETCH 1 (BODY.PEEK[HEADER.FIELDS (\"SUBJECT\")])\r\n");
+        let hf = memory_reply(
+            &mut session,
+            "h1 FETCH 1 (BODY.PEEK[HEADER.FIELDS (\"SUBJECT\")])\r\n",
+        );
         assert!(hf.contains("Subject: fold"), "{hf}");
         // #23: ENABLE is rejected in Selected state.
         assert!(memory_reply(&mut session, "e2 ENABLE CONDSTORE\r\n").contains("e2 BAD"));
@@ -11311,6 +11326,9 @@ mod tests {
         assert!(memory_reply(&mut session, "c1 CREATE Work\r\n").contains("c1 OK"));
         assert!(memory_reply(&mut session, "s2 SELECT Work\r\n").contains("s2 OK"));
         assert!(memory_reply(&mut session, "r1 RENAME Work Archive\r\n").contains("r1 OK"));
-        assert_eq!(session.selected.as_ref().map(|s| s.name.as_str()), Some("Archive"));
+        assert_eq!(
+            session.selected.as_ref().map(|s| s.name.as_str()),
+            Some("Archive")
+        );
     }
 }

@@ -390,7 +390,13 @@ fn walk_meta(
             if !children.is_empty() {
                 for child in children {
                     let (child_head, child_body) = split(child);
-                    walk_meta(&header_fields(child_head), child_body, depth + 1, out, truncated);
+                    walk_meta(
+                        &header_fields(child_head),
+                        child_body,
+                        depth + 1,
+                        out,
+                        truncated,
+                    );
                 }
                 return;
             }

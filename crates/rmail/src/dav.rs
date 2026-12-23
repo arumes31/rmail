@@ -869,8 +869,7 @@ impl TimeRangeFilter {
         };
         let (mut dtstart, mut dtend, mut inside, mut saw_block) = (None, None, false, false);
         for line in &lines {
-            if line.eq_ignore_ascii_case("BEGIN:VEVENT")
-                || line.eq_ignore_ascii_case("BEGIN:VTODO")
+            if line.eq_ignore_ascii_case("BEGIN:VEVENT") || line.eq_ignore_ascii_case("BEGIN:VTODO")
             {
                 inside = true;
                 saw_block = true;

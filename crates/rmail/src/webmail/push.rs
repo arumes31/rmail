@@ -308,7 +308,8 @@ impl WebmailState {
                 seen.retain(|address, _| addresses.contains(address));
                 for address in addresses {
                     let prev = seen.get(&address).cloned();
-                    let (inner, who, prev_for_worker) = (state.clone(), address.clone(), prev.clone());
+                    let (inner, who, prev_for_worker) =
+                        (state.clone(), address.clone(), prev.clone());
                     let Ok(Some((token, mark))) = tokio::task::spawn_blocking(move || {
                         inbox_mark(&inner, &who, prev_for_worker.as_ref())
                     })
@@ -465,7 +466,11 @@ pub(super) async fn push_subscribe(
     .fetch_one(pool)
     .await
     .unwrap_or(0);
-    if existing >= MAX_DEVICES && !registered(pool, &address, &request.endpoint).await.unwrap_or(false) {
+    if existing >= MAX_DEVICES
+        && !registered(pool, &address, &request.endpoint)
+            .await
+            .unwrap_or(false)
+    {
         return reply(
             StatusCode::CONFLICT,
             "notifications are already on for 10 browsers; turn one off first",

@@ -12,11 +12,7 @@
 
 use std::{fmt, net::IpAddr, time::Duration};
 
-use tokio::{
-    io::AsyncWriteExt,
-    net::TcpStream,
-    time::timeout,
-};
+use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
 
 /// NUL-terminated `zINSTREAM` command. The `z` prefix selects NUL framing for
 /// both the command and the reply.

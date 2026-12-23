@@ -1439,11 +1439,18 @@ mod admin_tests {
         assert!(auditor.is_blocked_at(a, 12));
         assert!(auditor.is_blocked_at(b, 12));
         assert!(!auditor.is_blocked_at(other, 12));
-        assert_eq!(canonical("::1".parse().unwrap()), "::1".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            canonical("::1".parse().unwrap()),
+            "::1".parse::<IpAddr>().unwrap()
+        );
         let mut spray = Spray::default();
         let prefix = canonical(a);
         for i in 0..SPRAY_ACCOUNTS_PER_CLIENT - 1 {
-            assert!(spray.failure(prefix, &format!("u{i}@ex.test"), 10).is_none());
+            assert!(
+                spray
+                    .failure(prefix, &format!("u{i}@ex.test"), 10)
+                    .is_none()
+            );
         }
         assert!(spray.failure(canonical(b), "last@ex.test", 11).is_some());
     }

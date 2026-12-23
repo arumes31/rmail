@@ -1697,7 +1697,10 @@ mod tests {
             1
         );
         let body = String::from_utf8(queue.0.lock().unwrap()[0].2.clone()).unwrap();
-        assert!(!body.contains("Old"), "expired window item must be excluded");
+        assert!(
+            !body.contains("Old"),
+            "expired window item must be excluded"
+        );
         let recent_count = body.matches("- Recent ").count();
         assert!(recent_count > 0 && recent_count <= MAX_DIGEST_ITEMS_PER_RECIPIENT);
         assert!(body.contains(&format!("You have {recent_count} held message(s)")));
@@ -2191,7 +2194,10 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let claim = state.link_claim(&token).unwrap();
-        assert!(!state.link_used(&claim).await, "nothing was queued: usable again");
+        assert!(
+            !state.link_used(&claim).await,
+            "nothing was queued: usable again"
+        );
     }
 
     #[tokio::test]

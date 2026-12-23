@@ -419,11 +419,9 @@ async fn handle_connection<S: crate::lmtp::RecipientSink + Send + 'static>(
                         // Session state is lost with the panicked worker; defer
                         // every pending recipient through a transient close.
                         let reply = b"421 4.3.0 Internal error, closing connection\r\n";
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            stream.write_all(reply),
-                        )
-                        .await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), stream.write_all(reply))
+                                .await;
                         return Ok(());
                     };
                     session = returned;

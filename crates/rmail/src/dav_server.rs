@@ -878,7 +878,8 @@ type SharedCache = std::collections::HashMap<
     (std::time::Instant, Vec<(String, String, bool)>),
 >;
 
-static SHARED_CACHE: std::sync::OnceLock<std::sync::Mutex<SharedCache>> = std::sync::OnceLock::new();
+static SHARED_CACHE: std::sync::OnceLock<std::sync::Mutex<SharedCache>> =
+    std::sync::OnceLock::new();
 
 fn shared_cache() -> &'static std::sync::Mutex<SharedCache> {
     SHARED_CACHE.get_or_init(Default::default)
@@ -1143,9 +1144,15 @@ fn read_item(path: &Path, name: &str, budget: &mut u64) -> Result<Option<Vec<u8>
     Ok(Some(bytes))
 }
 
-type EtagCacheKey = (PathBuf, u64, Option<std::time::SystemTime>, Option<std::time::SystemTime>);
-static ETAG_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<EtagCacheKey, (String, bool)>>> =
-    std::sync::OnceLock::new();
+type EtagCacheKey = (
+    PathBuf,
+    u64,
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+);
+static ETAG_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<EtagCacheKey, (String, bool)>>,
+> = std::sync::OnceLock::new();
 
 fn cached_etag(
     dir: &Path,
@@ -1155,7 +1162,9 @@ fn cached_etag(
     bytes: &[u8],
 ) -> (String, bool) {
     let path = dir.join(name);
-    let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    let mtime = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok());
     let key = (path, bytes.len() as u64, mtime, legacy_stamp);
     let cache = ETAG_CACHE.get_or_init(Default::default);
     if mtime.is_some()
@@ -1318,8 +1327,15 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || {
         let scheduled = scheduled_item(&state2, &user, &method, &target, &headers);
-        let (response, locked_change) =
-            dispatch_with_change(&state2, &user, &method, &target, &headers, &body, scheduled.is_some());
+        let (response, locked_change) = dispatch_with_change(
+            &state2,
+            &user,
+            &method,
+            &target,
+            &headers,
+            &body,
+            scheduled.is_some(),
+        );
         if let Some(path) = scheduled
             && response.status().is_success()
             && let Some((old, new)) = locked_change
@@ -1688,10 +1704,12 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
             if owner != user || name == "default" {
                 return plain(StatusCode::FORBIDDEN.into_response());
             }
-            plain(match std::fs::remove_dir_all(state.collection_dir(owner, *kind, name)) {
-                Ok(()) => StatusCode::NO_CONTENT.into_response(),
-                Err(_) => StatusCode::NOT_FOUND.into_response(),
-            })
+            plain(
+                match std::fs::remove_dir_all(state.collection_dir(owner, *kind, name)) {
+                    Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                    Err(_) => StatusCode::NOT_FOUND.into_response(),
+                },
+            )
         }
         _ => plain(StatusCode::METHOD_NOT_ALLOWED.into_response()),
     }

@@ -124,7 +124,10 @@ mod tests {
         assert_eq!(b32, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
         assert_eq!(base32_decode(&b32).unwrap(), secret);
         assert!(verify_step(&b32, "287082", 59).is_some());
-        assert!(verify_step(&b32, "287082", 59 + 30).is_some(), "one step of skew");
+        assert!(
+            verify_step(&b32, "287082", 59 + 30).is_some(),
+            "one step of skew"
+        );
         assert!(verify_step(&b32, "287082", 59 + 120).is_none());
         assert!(verify_step(&b32, "28708", 59).is_none());
         assert!(verify_step(&b32, "abcdef", 59).is_none());

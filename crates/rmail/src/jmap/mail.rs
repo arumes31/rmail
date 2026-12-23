@@ -860,8 +860,11 @@ fn email_object(
         object["textBody"] = describe(&text_body);
         object["htmlBody"] = describe(&html_body);
         object["attachments"] = describe(&attachments);
-        object["hasAttachment"] =
-            Value::Bool(attachments.iter().any(|&i| parts[i].attachment || parts[i].content_id.is_none()));
+        object["hasAttachment"] = Value::Bool(
+            attachments
+                .iter()
+                .any(|&i| parts[i].attachment || parts[i].content_id.is_none()),
+        );
         let preview = text_body.first().map_or_else(String::new, |&i| {
             let text = if parts[i].media_type == "text/html" {
                 crate::sieve_exec::html_text(&parts[i].text())

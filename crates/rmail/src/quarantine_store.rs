@@ -173,8 +173,8 @@ impl QuarantineStore {
     fn spool_usage(&self) -> Result<(usize, u64), QuarantineError> {
         let mut items = 0usize;
         let mut bytes = 0u64;
-        let entries =
-            std::fs::read_dir(self.spool.root().join("jobs")).map_err(|_| QuarantineError::Unavailable)?;
+        let entries = std::fs::read_dir(self.spool.root().join("jobs"))
+            .map_err(|_| QuarantineError::Unavailable)?;
         for entry in entries {
             let Ok(entry) = entry else { continue };
             let name = entry.file_name();

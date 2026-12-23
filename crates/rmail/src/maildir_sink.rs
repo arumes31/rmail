@@ -1298,9 +1298,7 @@ impl MaildirSink {
         let counter = marker_dir.join(VACATION_DAY_COUNTER);
         let day = crate::util::unix_now() / 86_400;
         let sent = vacation_replies_on(&counter, day);
-        if sent >= MAX_VACATION_REPLIES_PER_DAY
-            || std::fs::create_dir_all(&marker_dir).is_err()
-        {
+        if sent >= MAX_VACATION_REPLIES_PER_DAY || std::fs::create_dir_all(&marker_dir).is_err() {
             return;
         }
         // An expired marker still sits at `marker` when `sweep_markers` is bounded.

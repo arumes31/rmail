@@ -246,7 +246,13 @@ fn sanitize_status(status: &str, text: &str) -> String {
     let raw = format!("{status} {text}");
     let clean: String = raw
         .bytes()
-        .map(|b| if (0x20..=0x7e).contains(&b) { b as char } else { ' ' })
+        .map(|b| {
+            if (0x20..=0x7e).contains(&b) {
+                b as char
+            } else {
+                ' '
+            }
+        })
         .take(crate::queue_spool::MAX_STATUS_BYTES)
         .collect();
     clean.trim().to_owned()

@@ -184,12 +184,11 @@ impl SpamSettings {
         if let Some(map) = fresh() {
             return map;
         }
-        let loaded: Result<Option<serde_json::Value>, _> = sqlx::query_scalar(
-            "SELECT value FROM rmail.server_settings WHERE key = $1",
-        )
-        .bind(DOMAIN_OVERRIDES_KEY)
-        .fetch_optional(&self.pool)
-        .await;
+        let loaded: Result<Option<serde_json::Value>, _> =
+            sqlx::query_scalar("SELECT value FROM rmail.server_settings WHERE key = $1")
+                .bind(DOMAIN_OVERRIDES_KEY)
+                .fetch_optional(&self.pool)
+                .await;
         let mut cache = match self.overrides.lock() {
             Ok(cache) => cache,
             Err(poisoned) => poisoned.into_inner(),
@@ -235,11 +234,7 @@ impl SpamSettings {
             return thresholds;
         }
         let Ok(_loading) = self.loader.try_lock() else {
-            return self
-                .cache
-                .lock()
-                .map(|cache| cache.1)
-                .unwrap_or_default();
+            return self.cache.lock().map(|cache| cache.1).unwrap_or_default();
         };
         if let Some(thresholds) = fresh() {
             return thresholds;

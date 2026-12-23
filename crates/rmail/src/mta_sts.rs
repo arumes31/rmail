@@ -507,16 +507,12 @@ impl MtaSts {
             }
             (None, None) => return None,
             (_, Some(id)) => {
-                let gate = self
-                    .in_flight
-                    .lock()
-                    .ok()
-                    .map(|mut map| {
-                        map.retain(|_, lock| Arc::strong_count(lock) > 1);
-                        map.entry(domain.clone())
-                            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                            .clone()
-                    });
+                let gate = self.in_flight.lock().ok().map(|mut map| {
+                    map.retain(|_, lock| Arc::strong_count(lock) > 1);
+                    map.entry(domain.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                        .clone()
+                });
                 let _guard = match &gate {
                     Some(lock) => Some(lock.lock().await),
                     None => None,
@@ -958,13 +954,19 @@ pub(crate) mod tests {
             sent: false,
             eof_err: false,
         };
-        assert_eq!(read_http_200_body(&mut cl, 128).await.as_deref(), Some("hello"));
+        assert_eq!(
+            read_http_200_body(&mut cl, 128).await.as_deref(),
+            Some("hello")
+        );
         let mut ch = EofAfterBody {
             data: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\n\r\n",
             sent: false,
             eof_err: false,
         };
-        assert_eq!(read_http_200_body(&mut ch, 128).await.as_deref(), Some("world"));
+        assert_eq!(
+            read_http_200_body(&mut ch, 128).await.as_deref(),
+            Some("world")
+        );
         let mut trunc = EofAfterBody {
             data: b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhi",
             sent: false,
