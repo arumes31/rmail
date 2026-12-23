@@ -338,17 +338,40 @@ fn signature(lines: &[String]) -> String {
 }
 
 /// An event that ended before `today` (`YYYYMMDD`): deleting it is clean-up,
-/// not a cancellation. A series ends at its RRULE UNTIL.
+/// not a cancellation. The last start is DTSTART, the RRULE UNTIL (a series
+/// with COUNT or neither never ends) or a later RDATE; the event runs on
+/// to the day of its DTEND or its DURATION (rounded up to days) after that.
+/// Whatever cannot be read counts as not ended.
 fn ended_before(lines: &[String], today: &str) -> bool {
-    if let Some(rule) = event_value(lines, "RRULE") {
-        return rule
-            .split(';')
-            .find_map(|part| part.strip_prefix("UNTIL="))
-            .is_some_and(|until| until.get(..8).is_some_and(|d| d < today));
+    fn day(value: &str) -> Option<jiff::civil::Date> {
+        jiff::civil::Date::strptime("%Y%m%d", value.trim().get(..8)?).ok()
     }
-    event_value(lines, "DTEND")
-        .or_else(|| event_value(lines, "DTSTART"))
-        .is_some_and(|date| date.get(..8).is_some_and(|d| d < today))
+    let ended = || -> Option<bool> {
+        let start = day(&event_value(lines, "DTSTART")?)?;
+        let days = match (event_value(lines, "DTEND"), event_value(lines, "DURATION")) {
+            (Some(end), _) => (day(&end)? - start).get_days().max(0) as i64,
+            (None, Some(d)) => {
+                (crate::freebusy::duration_secs(&d)?.max(0) as u64).div_ceil(86_400) as i64
+            }
+            (None, None) => 0,
+        };
+        let mut last = match event_value(lines, "RRULE") {
+            Some(rule) => day(rule.split(';').find_map(|p| p.strip_prefix("UNTIL="))?)?,
+            None => start,
+        };
+        // RDATE values, PERIOD ones (`start/end`, `start/duration`) included.
+        for line in master_lines(lines) {
+            let (name, _, value) = split_line(line);
+            if name == "RDATE" {
+                last = value.split([',', '/']).filter_map(day).fold(last, Ord::max);
+            }
+        }
+        let end = last
+            .checked_add(jiff::Span::new().try_days(days).ok()?)
+            .ok()?;
+        Some(end.strftime("%Y%m%d").to_string().as_str() < today)
+    };
+    ended().unwrap_or(false)
 }
 
 /// `YYYYMMDDTHHMMSSZ` for a Unix time.
@@ -525,6 +548,7 @@ pub fn plan(
         let (before, after) = (answer(&old), answer(&new));
         let reply = match (&old, &new) {
             (_, Some(lines)) => after
+                .clone()
                 .filter(|(_, _, p)| before.as_ref().is_some_and(|(_, _, b)| b != p))
                 .filter(|_| !ended_before(lines, &today[..8]))
                 .map(|answer| (lines, answer)),
@@ -536,8 +560,11 @@ pub fn plan(
                 .map(|(organizer, me, _)| (lines, (organizer, me, "DECLINED".to_owned()))),
             _ => None,
         };
-        let deleted = match (&old, &new, &before) {
-            (Some(old), Some(new), Some(was)) => deleted_instances(old, new, was, now, &owns),
+        // Only while the user's own ATTENDEE is still scheduled by the server.
+        let deleted = match (&old, &new, &before, &after) {
+            (Some(old), Some(new), Some(was), Some(_)) => {
+                deleted_instances(old, new, was, now, &owns)
+            }
             _ => Vec::new(),
         };
         let Some((lines, (organizer, me, partstat))) = reply else {
@@ -663,6 +690,7 @@ fn deleted_instances(
         }
     }
     let old_text = fold_join(old);
+    let today = stamp(now)[..8].to_owned();
     let mut out = Vec::new();
     for at in todo {
         let rid = match () {
@@ -674,11 +702,12 @@ fn deleted_instances(
             },
         };
         let (organizer, me, partstat, calendar) = match instance(old, start_params, &rid) {
-            Some(calendar) if !cancelled(&calendar) => match own_answer(&calendar, &owns) {
+            // An override moved to before now is over, whatever its RECURRENCE-ID.
+            Some(calendar) if cancelled(&calendar) || ended_before(&calendar, &today) => continue,
+            Some(calendar) => match own_answer(&calendar, &owns) {
                 Some((organizer, me, partstat)) => (organizer, me, partstat, calendar),
                 None => continue,
             },
-            Some(_) => continue,
             None => {
                 let rid_line = match start_params {
                     "" => format!("RECURRENCE-ID:{rid}"),
@@ -3045,6 +3074,42 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
     }
 
     #[test]
+    fn ended_counts_rdate_and_duration() {
+        let ended = |props: &str| {
+            let text = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n{props}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            ended_before(&unfold(&text), "20270115")
+        };
+        assert!(ended(
+            "DTSTART:20270114T100000Z\r\nDTEND:20270114T110000Z\r\n"
+        ));
+        assert!(!ended(
+            "DTSTART:20270114T100000Z\r\nDTEND:20270115T110000Z\r\n"
+        ));
+        // DURATION past midnight, rounded up to days; unreadable is not over.
+        assert!(!ended("DTSTART:20270114T230000Z\r\nDURATION:PT2H\r\n"));
+        assert!(ended("DTSTART:20270113T230000Z\r\nDURATION:PT2H\r\n"));
+        assert!(!ended("DTSTART:20270113T230000Z\r\nDURATION:soon\r\n"));
+        // A later RDATE (plain or PERIOD) keeps a series or a single event going.
+        let until = "DTSTART:20270101T100000Z\r\nDTEND:20270101T110000Z\r\n\
+RRULE:FREQ=WEEKLY;UNTIL=20270108T100000Z\r\n";
+        assert!(ended(until));
+        assert!(!ended(&format!("{until}RDATE:20270122T100000Z\r\n")));
+        assert!(!ended(&format!(
+            "{until}RDATE;VALUE=PERIOD:20270110T100000Z/PT1H,20270122T100000Z/PT1H\r\n"
+        )));
+        assert!(ended(&format!("{until}RDATE:20270110T100000Z\r\n")));
+        assert!(!ended(
+            "DTSTART:20270101T100000Z\r\nRDATE:20270120T100000Z\r\n"
+        ));
+        // COUNT or no end: never over.
+        assert!(!ended(
+            "DTSTART:20200101T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\n"
+        ));
+    }
+
+    #[test]
     fn long_headers_are_folded() {
         let attendees: Vec<String> = (0..100)
             .map(|n| format!("attendee-number-{n}@some-long-domain.example"))
@@ -4109,6 +4174,20 @@ ATTENDEE;PARTSTAT={partstat}:mailto:bob@y.test\r\nEND:VEVENT\r\nEND:VCALENDAR"
             "DTSTART:20270208T120000Z\r\nSTATUS:CANCELLED",
         );
         assert!(plan(Some(&cancelled_one), Some(&new), NOW, bob_owns).is_empty());
+        // An override moved to before now (its RECURRENCE-ID still ahead) is over.
+        let moved_back = with_override("ACCEPTED").replace(
+            "DTSTART:20270208T120000Z",
+            "DTSTART:20270110T120000Z\r\nDTEND:20270110T130000Z",
+        );
+        assert!(plan(Some(&moved_back), Some(&new), NOW, bob_owns).is_empty());
+        // Bob's ATTENDEE handed to the client (or no one) in the same save.
+        for agent in ["CLIENT", "NONE"] {
+            let handed = new.replace(
+                "ATTENDEE;CN=",
+                &format!("ATTENDEE;SCHEDULE-AGENT={agent};CN="),
+            );
+            assert!(plan(Some(&old), Some(&handed), NOW, bob_owns).is_empty());
+        }
 
         // Duplicates answer once; a master answer changed in the same save
         // still declines the instance.
