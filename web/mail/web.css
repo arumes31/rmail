@@ -438,24 +438,6 @@ body.web.is-dark {
   background: var(--mt-accent-hover);
 }
 
-.web-topbar__badge {
-  position: absolute;
-  top: 9px;
-  right: 9px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border-radius: 8px;
-  background: var(--mt-surface);
-  color: var(--mt-accent-text);
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1;
-}
-
 .web-me {
   display: flex;
   align-items: center;
@@ -1089,20 +1071,6 @@ body.web.is-dark {
   color: var(--mt-accent);
 }
 
-.web-row__conversation {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: 8px;
-  background: var(--mt-border-light);
-  color: var(--mt-text-secondary);
-  font-size: 10px;
-  font-weight: 600;
-}
-
 .web-row__subject {
   overflow: hidden;
   margin-top: 2px;
@@ -1115,18 +1083,6 @@ body.web.is-dark {
 
 .web-row.is-unread .web-row__subject {
   font-weight: 600;
-}
-
-.web-row__preview {
-  display: -webkit-box;
-  overflow: hidden;
-  margin-top: 2px;
-  color: var(--mt-text-secondary);
-  font-size: 12.5px;
-  line-height: 17px;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
 }
 
 /* Flags and date sit at the right end of the sender line. */
@@ -1149,13 +1105,6 @@ body.web.is-dark {
   font-weight: 600;
 }
 
-.web-row__quick {
-  display: inline-flex;
-  gap: 3px;
-  color: var(--mt-text-secondary);
-  font-size: 13px;
-}
-
 .web-list__empty {
   flex: 1 1 auto;
 }
@@ -1164,10 +1113,6 @@ body.web.is-dark {
   min-height: 48px;
   padding-top: 6px;
   padding-bottom: 6px;
-}
-
-.web-list.is-compact .web-row__preview {
-  display: none;
 }
 
 .web-list.is-compact .web-row__avatar {
@@ -1272,17 +1217,6 @@ body.web.is-dark {
   white-space: nowrap;
 }
 
-.web-reading__toolbar {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: 0 0 44px;
-  height: 44px;
-  padding: 0 14px;
-  border-bottom: 1px solid var(--mt-rule);
-  background: var(--mt-surface);
-}
-
 .web-reading__content {
   flex: 1 1 auto;
   min-height: 0;
@@ -1299,13 +1233,6 @@ body.web.is-dark {
 
 .web-reading__content p {
   margin: 0 0 1em;
-}
-
-.web-reading__content .web-signature {
-  margin-top: 1.6em;
-  color: var(--mt-text-secondary);
-  font-size: 13px;
-  line-height: 1.4;
 }
 
 .web-reading__content ul,
@@ -1369,35 +1296,6 @@ body.web.is-dark {
   flex: 1 1 auto;
 }
 
-.web-dock-bottom .web-main {
-  flex-direction: column;
-}
-
-.web-dock-bottom .web-nav {
-  flex-basis: auto;
-  width: 100%;
-  height: 46px;
-  border-right: 0;
-  border-bottom: 1px solid var(--mt-rule);
-}
-
-.web-dock-bottom .web-nav__scroll,
-.web-dock-bottom .web-nav__footer {
-  display: none;
-}
-
-.web-dock-bottom .web-listpane {
-  flex-basis: 45%;
-  width: 100%;
-  max-width: none;
-  border-right: 0;
-  border-bottom: 1px solid var(--mt-rule);
-}
-
-.web-pane-off .web-readingpane {
-  display: none;
-}
-
 /* Settings window: centered over the mail, topics on the left, one topic shown at a time. */
 .web-settings-backdrop {
   position: fixed;
@@ -1420,10 +1318,6 @@ body.web.is-dark {
   border-radius: 6px;
   background: var(--mt-surface);
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
-}
-
-.web-settings__head {
-  justify-content: space-between;
 }
 
 .web-settings__main {
@@ -1474,6 +1368,7 @@ body.web.is-dark {
 .web-settings__head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
   flex: 0 0 48px;
   height: 48px;
@@ -1486,25 +1381,6 @@ body.web.is-dark {
   font-family: var(--mt-font-light);
   font-size: 21px;
   font-weight: 300;
-}
-
-.web-settings__search {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--mt-rule);
-  color: var(--mt-text-secondary);
-}
-
-.web-settings__search .icon {
-  font-size: 15px;
-}
-
-.web-settings__search .mt-input {
-  min-height: 30px;
-  border-color: var(--mt-border-strong);
-  font-size: 13px;
 }
 
 .web-settings__body {
@@ -1934,8 +1810,6 @@ body.web.is-dark {
 .web-launcher__tile--mail { background: var(--mt-accent); }
 .web-launcher__tile--calendar { background: #2560a8; }
 .web-launcher__tile--people { background: #008272; }
-.web-launcher__tile--tasks { background: #2564cf; }
-.web-task--done strong { text-decoration: line-through; opacity: .6; }
 .web-launcher__tile--tasks { background: #b4009e; }
 .web-launcher__tile--admin { background: #6b5b95; }
 
@@ -2199,10 +2073,6 @@ body.web.is-dark {
   background: #fff;
 }
 
-.web-moveto {
-  min-width: 160px;
-}
-
 .web-rules {
   display: grid;
   gap: 6px;
@@ -2234,10 +2104,6 @@ body.web.is-dark {
   color: var(--mt-text-secondary);
   font-size: 12px;
   font-weight: 600;
-}
-
-.web-rule__spacer {
-  flex: 1 1 auto;
 }
 
 .web-rule__conditions {
@@ -2356,13 +2222,6 @@ body.web.is-dark {
   overflow: auto;
 }
 
-.web-view__title {
-  margin: 0 0 12px;
-  font-family: var(--mt-font-light);
-  font-size: 24px;
-  font-weight: 300;
-}
-
 .web-event {
   display: flex;
   flex-wrap: wrap;
@@ -2370,11 +2229,6 @@ body.web.is-dark {
   gap: 4px;
   padding: 8px 0;
   border-bottom: 1px solid var(--mt-rule);
-}
-
-.web-event__when,
-.web-event__where {
-  color: var(--mt-text-secondary);
 }
 
 .web-security { margin: 8px 0; padding: 8px 12px; background: var(--mt-bg); border-left: 3px solid var(--mt-accent); font-size: 13px; }
@@ -2392,10 +2246,6 @@ body.web.is-dark {
 .web-event__repeat-end > .mt-input {
   flex: 1 1 140px;
   width: auto;
-}
-
-.web-event__edit {
-  flex: 1 1 100%;
 }
 
 /* Account menu header (name and address above Settings / Sign out). */

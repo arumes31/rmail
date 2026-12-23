@@ -779,8 +779,9 @@ export async function signOut(revoke) {
   el("web-other").hidden = true;
   el("web-other").textContent = "";
   clearReading();
-  // Open dialogs (message source, previews) must not outlive the session.
+  // Open dialogs (message source, previews) and settings must not outlive the session.
   el("web-dialog-host").textContent = "";
+  el("web-settings")?.remove();
   showSignIn();
 }
 

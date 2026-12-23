@@ -497,7 +497,6 @@ export async function openSettings(startRule) {
     // Run the rule as edited (saved or not) over the mail already in the Inbox.
     const run = node("button", "mt-btn", t("Run on Inbox now"));
     run.type = "button";
-    run.title = t("Apply this rule to the messages already in the Inbox");
     run.addEventListener("click", () => {
       commit();
       if (rule.action === "forward") {
@@ -583,7 +582,6 @@ export async function openSettings(startRule) {
       });
       const label = node("button", "web-rule-row__text", text);
       label.type = "button";
-      label.title = t("Edit rule");
       label.addEventListener("click", () => edit(rule));
       const up = iconButton("ChevronUp", t("Move rule up"), () => move(index, -1));
       up.disabled = index === 0;

@@ -161,15 +161,7 @@ async function tdChange(t, change, message, undo) {
 }
 
 function tdToast(message, undo) {
-  if (!undo) return toast(message);
-  const item = node("div", "mt-toast web-cal__undo");
-  item.append(icon("Info"), node("span", "", message));
-  const button = node("button", "mt-btn mt-btn--link", t("Undo"));
-  button.type = "button";
-  button.addEventListener("click", async () => { item.remove(); await undo(); tdReload(); });
-  item.appendChild(button);
-  el("web-toast-host").appendChild(item);
-  setTimeout(() => item.remove(), 6000);
+  toast(message, null, undo ? async () => { await undo(); tdReload(); } : null, undo ? 6000 : undefined);
 }
 
 function tdNextDue(due, repeat) {
@@ -190,7 +182,8 @@ function tdNextDue(due, repeat) {
 // Done / open; a repeating task plans its next one when done.
 async function tdToggle(t) {
   if (!t.completed && t.repeat !== "none" && t.repeat !== "custom") {
-    const due = tdNextDue(t.due, t.repeat);
+    const repeat = t.repeat;
+    const due = tdNextDue(t.due, repeat);
     const reminder = t.reminder ? tdRemAt(due, tdRemHm(t)) : "";
     try {
       await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: true, repeat: "none" } });
@@ -198,10 +191,10 @@ async function tdToggle(t) {
       try {
         created = await api("/tasks", {
           method: "POST",
-          body: { summary: t.summary, notes: t.notes, due, list: t.list, important: t.important, steps: t.steps.map((s) => ({ text: s.text, done: false })), reminder, repeat: t.repeat, order: t.order ?? undefined },
+          body: { summary: t.summary, notes: t.notes, due, list: t.list, important: t.important, steps: t.steps.map((s) => ({ text: s.text, done: false })), reminder, repeat, order: t.order ?? undefined },
         });
       } catch (error) {
-        await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: false, repeat: t.repeat } }).catch(() => {});
+        await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: false, repeat } }).catch(() => {});
         throw error;
       }
       t.completed = true;
@@ -209,7 +202,7 @@ async function tdToggle(t) {
       tdToast(i18n.t("Completed. Next one planned for {date}.", { date: tdDueText(due) }), async () => {
         try {
           await api(`/tasks/${encodeURIComponent(created.uid)}`, { method: "DELETE" });
-          await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: false, repeat: t.repeat } });
+          await api(`/tasks/${encodeURIComponent(t.uid)}`, { method: "PUT", body: { completed: false, repeat } });
         } catch (error) {
           toast(error.message, "error");
         }
@@ -295,7 +288,6 @@ function tdRenderSide(side) {
     const b = tdButton("", "web-td__list", () => { tdState.list = id; tdState.q = ""; tdState.selected = null; userSetting("rmail.todo.list", id); const s = el("web-td-search"); if (s) s.value = ""; tdRender(); }, iconName);
     if (color) { const dot = node("i", "web-td__dot"); dot.style.setProperty("--c", color); b.prepend(dot); }
     b.append(node("span", "", name), node("small", "", String(tdCount(id) || "")));
-    b.title = name;
     b.dataset.list = id;
     b.setAttribute("aria-pressed", String(tdState.list === id && !tdState.q));
     side.appendChild(b);
@@ -480,7 +472,14 @@ function tdRenderDetail(panel) {
   const foot = node("div", "web-td__dfoot");
   const when = t.completed && t.completed_at ? i18n.t("Completed {date}", { date: new Date(t.completed_at).toLocaleDateString(LOCALE, { day: "numeric", month: "short" }) }) : t.created ? i18n.t("Created {date}", { date: new Date(t.created).toLocaleDateString(LOCALE, { day: "numeric", month: "short" }) }) : "";
   const remove = tdButton("", "mt-icon-btn", () => {
-    if (!remove.dataset.sure) { remove.dataset.sure = "1"; remove.className = "mt-btn mt-btn--danger"; remove.textContent = i18n.t("Delete task?"); return; }
+    if (!remove.dataset.sure) {
+      remove.dataset.sure = "1";
+      remove.className = "mt-btn mt-btn--danger";
+      remove.textContent = i18n.t("Delete task?");
+      remove.removeAttribute("title");
+      remove.removeAttribute("aria-label");
+      return;
+    }
     tdDelete(t);
   }, "Delete", i18n.t("Delete task"));
   foot.append(tdButton("", "mt-icon-btn", () => { tdState.selected = null; tdRender(); }, "Close", i18n.t("Close details")), node("span", "web-td__spacer"), node("span", "", when), node("span", "web-td__spacer"), remove);

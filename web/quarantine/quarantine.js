@@ -104,6 +104,9 @@
 
   el("q-login").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const submit = el("q-login").querySelector('button[type="submit"], button');
+    if (submit && submit.disabled) return;
+    if (submit) submit.disabled = true;
     try {
       const session = await api("/session", "POST", { login: el("q-address").value.trim(), password: el("q-password").value });
       token = session.token;
@@ -112,6 +115,8 @@
       await load();
     } catch (error) {
       toast(error.message, "error");
+    } finally {
+      if (submit) submit.disabled = false;
     }
   });
   el("q-refresh").addEventListener("click", () => load().catch((error) => toast(error.message, "error")));

@@ -392,7 +392,7 @@ function calSide(side) {
       calRender();
     });
     const name = node("span", "web-cal__calname", calOwnerName(owner));
-    if (owner !== state.address) name.appendChild(node("small", "", ` ${t("shared with you")}`));
+    if (owner.toLowerCase() !== (state.address || "").toLowerCase()) name.appendChild(node("small", "", ` ${t("shared with you")}`));
     row.append(check, name);
     list.appendChild(row);
   }
@@ -439,7 +439,6 @@ function calGrid(pane, a, b) {
     const dayHead = node("button", isToday ? "web-cal__day is-today" : "web-cal__day");
     dayHead.type = "button";
     dayHead.append(node("span", "web-cal__wd", calFmt(d, { weekday: "short" })), node("span", "web-cal__dn", String(d.getDate())));
-    dayHead.title = t("Open this day");
     dayHead.addEventListener("click", () => { calState.date = d; calState.mini = d; calSetView("day"); });
     head.appendChild(dayHead);
     const cell = node("div", "web-cal__allcell");
@@ -551,7 +550,6 @@ function calMonth(pane, a) {
       cell.classList.toggle("is-today", calSame(d, today));
       const number = node("button", "web-cal__mdn", d.getDate() === 1 ? calFmt(d, { day: "numeric", month: "short" }) : String(d.getDate()));
       number.type = "button";
-      number.title = t("Open this day");
       number.addEventListener("click", () => { calState.date = d; calState.mini = d; calSetView("day"); });
       cell.appendChild(number);
       const items = list.filter((o) => o.start < calAddDays(d, 1) && o.end > d);
@@ -761,17 +759,7 @@ async function calSave(occ, body, message, undo) {
 }
 
 function calToast(message, undo) {
-  if (!undo) return toast(message);
-  const item = node("div", "mt-toast");
-  item.appendChild(icon("Info"));
-  item.appendChild(node("span", "", message));
-  const button = node("button", "mt-btn mt-btn--link", t("Undo"));
-  button.type = "button";
-  button.addEventListener("click", () => { item.remove(); undo(); });
-  item.appendChild(button);
-  item.classList.add("web-cal__undo");
-  el("web-toast-host").appendChild(item);
-  setTimeout(() => item.remove(), 6000);
+  toast(message, null, undo || null, undo ? 6000 : undefined);
 }
 
 // ---- calendar popovers --------------------------------------------------------
@@ -901,7 +889,18 @@ function calQuick(start, end, allDay, x, y, selection) {
   actions.append(more, save);
   pop.appendChild(actions);
   const draft = () => ({ summary: title.value.trim(), location: location.value.trim(), start, end, allDay });
-  const commit = () => calCreate({ ...draft(), summary: draft().summary || "(no title)", reminder: allDay ? 1440 : 15, repeat: null, description: "" });
+  let busy = false;
+  const commit = async () => {
+    if (busy) return;
+    busy = true;
+    save.disabled = true;
+    try {
+      await calCreate({ ...draft(), summary: draft().summary || "(no title)", reminder: allDay ? 1440 : 15, repeat: null, description: "" });
+    } finally {
+      busy = false;
+      save.disabled = false;
+    }
+  };
   save.addEventListener("click", commit);
   title.addEventListener("keydown", (event) => { if (event.key === "Enter") commit(); });
   location.addEventListener("keydown", (event) => { if (event.key === "Enter") commit(); });
@@ -1133,7 +1132,7 @@ function calEditor(occ, draft) {
       save.disabled = false;
     }
   });
-  document.body.appendChild(backdrop);
+  el("web-dialog-host").appendChild(backdrop);
   (readOnly ? reminder : title).focus();
 }
 
@@ -1172,12 +1171,16 @@ async function calShare() {
   body.appendChild(row);
   const list = node("div", "web-cal__shares");
   body.appendChild(list);
-  const store = async () => {
+  const store = async (next) => {
     try {
-      await api("/calendar/shares", { method: "PUT", body: { shares } });
+      await api("/calendar/shares", { method: "PUT", body: { shares: next } });
+      shares = next;
+      draw();
       toast(t("Sharing saved."));
+      return true;
     } catch (error) {
       toast(error.message, "error");
+      return false;
     }
   };
   const draw = () => {
@@ -1191,7 +1194,11 @@ async function calShare() {
       remove.title = t("Stop sharing with {address}", { address: share.address });
       remove.setAttribute("aria-label", remove.title);
       remove.appendChild(icon("Close"));
-      remove.addEventListener("click", async () => { shares.splice(index, 1); draw(); await store(); });
+      remove.addEventListener("click", async () => {
+        const next = shares.slice();
+        next.splice(index, 1);
+        await store(next);
+      });
       item.appendChild(remove);
       list.appendChild(item);
     });
@@ -1199,10 +1206,8 @@ async function calShare() {
   add.addEventListener("click", async () => {
     const address = who.value.trim();
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)) { who.focus(); return; }
-    shares = shares.filter((s) => s.address.toLowerCase() !== address.toLowerCase()).concat([{ address, write: mode.value === "write" }]);
-    who.value = "";
-    draw();
-    await store();
+    const next = shares.filter((s) => s.address.toLowerCase() !== address.toLowerCase()).concat([{ address, write: mode.value === "write" }]);
+    if (await store(next)) who.value = "";
   });
   draw();
   box.appendChild(body);
@@ -1215,7 +1220,7 @@ async function calShare() {
   backdrop.appendChild(box);
   backdrop.addEventListener("click", (event) => { if (event.target === backdrop) backdrop.remove(); });
   backdrop.addEventListener("keydown", (event) => { if (event.key === "Escape") backdrop.remove(); });
-  document.body.appendChild(backdrop);
+  el("web-dialog-host").appendChild(backdrop);
   who.focus();
 }
 

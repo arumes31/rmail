@@ -34,10 +34,19 @@ export function dialog(title, field, confirmLabel, run, allowEmpty) {
   backdrop.appendChild(box);
   const close = () => backdrop.remove();
   cancel.addEventListener("click", close);
+  let busy = false;
   const submit = async () => {
+    if (busy) return;
     const value = asks ? field.value.trim() : "";
     if (asks && !value && !allowEmpty) return;
-    if ((await run(value)) !== false) close();
+    busy = true;
+    ok.disabled = true;
+    try {
+      if ((await run(value)) !== false) close();
+    } finally {
+      busy = false;
+      ok.disabled = false;
+    }
   };
   ok.addEventListener("click", submit);
   backdrop.addEventListener("keydown", (event) => {

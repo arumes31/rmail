@@ -2,7 +2,7 @@
 import { LOCALE, PAGE, PINNED, STYLE_COLORS, api, el, icon, node, shared, state, t, toast } from "/assets/web-core.js";
 import { findFolder, folderLabel } from "/assets/web-folders.js";
 import { clearReading, openMessage } from "/assets/web-reader.js";
-import { act, closeMenus, moreMenu, moveTo, placeMenu, searchMore, selection, setCommandsEnabled, setFlag } from "/assets/web-commands.js";
+import { abortSearch, act, closeMenus, moreMenu, moveTo, placeMenu, searchMore, selection, setCommandsEnabled, setFlag } from "/assets/web-commands.js";
 import { addressesOf } from "/assets/web-compose.js";
 import { askText, dialog } from "/assets/web-folderadmin.js";
 import { loadContacts } from "/assets/web-calendar.js";
@@ -173,6 +173,7 @@ function shortDate(value) {
 }
 
 export async function openFolder(name) {
+  abortSearch();
   if (state.search) {
     state.search = null;
     el("web-messages").classList.remove("is-search-all");
@@ -314,12 +315,12 @@ export function renderList() {
   const listed = new Set(state.rowGroups.map((group) => group[0].uid));
   const unlisted = [...state.checked.keys()].filter((uid) => !listed.has(uid));
   for (const uid of unlisted) state.checked.delete(uid);
-  for (const group of state.rowGroups) {
+  for (const [rowIndex, group] of state.rowGroups.entries()) {
     const message = group[0];
     const uids = group.map((m) => m.uid);
     const row = node("div", "web-row");
     row.setAttribute("role", "option");
-    row.tabIndex = -1;
+    row.tabIndex = isListed(message, state.selected) || (state.selected === null && rowIndex === 0) ? 0 : -1;
     row.draggable = true;
     row.dataset.uid = String(message.uid);
     // "All folders" results: UIDs repeat across folders, so rows also carry their folder.
@@ -379,10 +380,26 @@ export function renderList() {
     row.appendChild(main);
     // Ctrl/Cmd+click ticks one more, Shift+click a range, a plain click opens.
     // A result from "All folders" acts in its own folder.
-    const open = () => {
+    const open = (focusPane = false) => {
       if (message.folder) state.folder = message.folder;
-      return openMessage(message.uid, uids);
+      return openMessage(message.uid, uids, focusPane);
     };
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        if (state.checked.size) clearChecked();
+        state.anchor = message.uid;
+        open(true);
+      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        const next = event.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling;
+        if (next && next.classList.contains("web-row")) {
+          event.preventDefault();
+          row.tabIndex = -1;
+          next.tabIndex = 0;
+          next.focus();
+        }
+      }
+    });
     row.addEventListener("click", (event) => {
       if (Date.now() - (row.swipedAt || 0) < 500) return; // the end of a swipe
       const bulk = !state.search?.all;

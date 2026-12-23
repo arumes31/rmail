@@ -24,7 +24,7 @@ export function clearReading() {
 }
 
 // Open one message, or with `threadUids` (newest first) a whole conversation.
-export async function openMessage(uid, threadUids) {
+export async function openMessage(uid, threadUids, focusPane = false) {
   const uids = threadUids && threadUids.length > 1 ? threadUids : [uid];
   const folder = state.folder;
   const prevSelected = state.selected;
@@ -68,6 +68,8 @@ export async function openMessage(uid, threadUids) {
   shared.current = all[0];
   el("web-reading-empty").hidden = true;
   pane.classList.add("is-open");
+  pane.scrollTop = 0;
+  pane.tabIndex = -1;
   setCommandsEnabled(true);
   // On narrow screens the pane covers the list; CSS shows this button there.
   const close = node("button", "mt-icon-btn web-reading__close");
@@ -75,10 +77,23 @@ export async function openMessage(uid, threadUids) {
   close.title = t("Back to the list");
   close.setAttribute("aria-label", t("Back to the list"));
   close.appendChild(icon("Close"));
-  close.addEventListener("click", clearReading);
+  close.addEventListener("click", () => {
+    clearReading();
+    el("web-messages").querySelector(".web-row.is-selected, .web-row")?.focus();
+  });
   pane.appendChild(close);
   // Oldest first, like reading a conversation.
   for (const data of all.slice().reverse()) pane.appendChild(renderMessage(data));
+  if (!pane.dataset.escBound) {
+    pane.dataset.escBound = "1";
+    pane.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      if (document.querySelector(".mt-dialog-backdrop, #web-more-menu")) return;
+      if (pane.querySelector(".web-reading__close")?.getClientRects().length) clearReading();
+      el("web-messages").querySelector(".web-row.is-selected, .web-row")?.focus();
+    });
+  }
+  if (focusPane) pane.focus();
 }
 
 // iCalendar DATE / DATE-TIME (20261119T100000Z) in the reader's locale;
@@ -284,11 +299,10 @@ function renderMessage(data) {
     for (const attachment of data.attachments) {
       const link = node("button", "web-attachment");
       link.type = "button";
-      link.title = t("Download {name}", { name: attachment.name });
       link.appendChild(icon("Attach"));
       link.appendChild(node("span", "web-attachment__name", attachment.name));
       link.appendChild(node("span", "web-attachment__size", formatSize(attachment.size)));
-      link.addEventListener("click", () => download(uid, attachment));
+      link.addEventListener("click", () => download(uid, attachment, null, data.folder || state.folder));
       box.appendChild(link);
       if (previewKind(attachment)) {
         const show = node("button", "mt-btn mt-btn--link", t("Preview"));
@@ -300,9 +314,10 @@ function renderMessage(data) {
     if (data.attachments.length > 1) {
       const all = node("button", "mt-btn", t("Download all"));
       all.type = "button";
-      all.addEventListener("click", () =>
-        download(uid, { name: "attachments.zip" }, `/mail/attachments.zip?folder=${encodeURIComponent(state.folder)}&uid=${uid}`)
-      );
+      all.addEventListener("click", () => {
+        const folder = data.folder || state.folder;
+        download(uid, { name: "attachments.zip" }, `/mail/attachments.zip?folder=${encodeURIComponent(folder)}&uid=${uid}`, folder);
+      });
       box.appendChild(all);
     }
     reading.appendChild(box);
@@ -384,10 +399,10 @@ export function formatSize(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-export async function download(uid, attachment, path) {
+export async function download(uid, attachment, path, folder = state.folder) {
   try {
     const response = await api(
-      path || `/mail/attachment?folder=${encodeURIComponent(state.folder)}&uid=${uid}&index=${attachment.index}`,
+      path || `/mail/attachment?folder=${encodeURIComponent(folder)}&uid=${uid}&index=${attachment.index}`,
       { raw: true }
     );
     const blob = await response.blob();

@@ -405,6 +405,10 @@ function scopeMenu(anchor) {
 
 // The search on its way: a new one cancels it (the server stops it too).
 let searchAbort = null;
+export function abortSearch() {
+  searchAbort?.abort();
+  searchAbort = null;
+}
 async function runSearch() {
   const q = el("web-search").value.trim();
   if (!q) return;
