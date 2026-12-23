@@ -121,6 +121,10 @@ async fn overlapping_patches_and_failed_moves_leave_the_email_unchanged() {
 #[test]
 fn pointers_follow_jmap_wildcards() {
     let value = json!({"list": [{"id": "a", "x": [1, 2]}, {"id": "b", "x": [3]}], "ids": ["m1"]});
+    let pointer = |value: &Value, path: &str| {
+        let mut budget = usize::MAX;
+        pointer_budget(value, path, &mut budget).ok()
+    };
     assert_eq!(pointer(&value, "/ids"), Some(json!(["m1"])));
     assert_eq!(pointer(&value, "/list/*/id"), Some(json!(["a", "b"])));
     // Array results flatten into one list.
@@ -132,7 +136,11 @@ fn pointers_follow_jmap_wildcards() {
 
 #[test]
 fn back_references_resolve_or_fail_per_rfc() {
-    let responses = vec![json!(["Email/query", {"ids": ["m1", "m2"]}, "c0"])];
+    let responses = vec![
+        json!(["Email/query", {"ids": ["m1", "m2"]}, "c0"]),
+        json!(["EmailSubmission/set", {"created": {"s1": {"id": "S1"}}}, "c1"]),
+        json!(["Email/set", {"updated": {"m1": null}}, "c1"]),
+    ];
     let args = |value: Value| value.as_object().unwrap().clone();
     let resolved = resolve_references(
         args(json!({"accountId": "A", "#ids": {"resultOf": "c0", "name": "Email/query", "path": "/ids"}})),
@@ -141,6 +149,27 @@ fn back_references_resolve_or_fail_per_rfc() {
     .unwrap();
     assert_eq!(resolved["ids"], json!(["m1", "m2"]));
     assert!(!resolved.contains_key("#ids"));
+    // Multi-response call (EmailSubmission/set + implicit Email/set sharing "c1").
+    let chained = resolve_references(
+        args(json!({"#updated": {"resultOf": "c1", "name": "Email/set", "path": "/updated"}})),
+        &responses,
+    )
+    .unwrap();
+    assert_eq!(chained["updated"], json!({"m1": null}));
+    // Amplification across references is capped by MAX_SIZE_RESPONSE before cloning.
+    let big = "a".repeat(1024 * 1024);
+    let big_responses = vec![json!(["Core/echo", {"d": big}, "c0"])];
+    let mut bomb = Map::new();
+    for i in 0..20 {
+        bomb.insert(
+            format!("#k{i}"),
+            json!({"resultOf": "c0", "name": "Core/echo", "path": "/d"}),
+        );
+    }
+    assert_eq!(
+        resolve_references(bomb, &big_responses).unwrap_err()["type"],
+        "requestTooLarge"
+    );
     for (bad, kind) in [
         (
             json!({"#ids": {"resultOf": "c9", "name": "Email/query", "path": "/ids"}}),
@@ -803,7 +832,7 @@ async fn uploads_are_private_bounded_and_downloadable() {
 fn blob_store_enforces_account_limits() {
     let blobs = upload::Blobs::default();
     let big = axum::body::Bytes::from(vec![0u8; upload::MAX_SIZE_UPLOAD]);
-    let first = blobs.put("A1", "text/plain", big.clone()).unwrap();
+    blobs.put("A1", "text/plain", big.clone()).unwrap();
     // A second full-size upload is past the account's share, also when
     // only declared.
     assert!(blobs.put("A1", "text/plain", big.clone()).is_err());
@@ -819,9 +848,6 @@ fn blob_store_enforces_account_limits() {
         .unwrap();
     assert!(blobs.get("A1", &other).is_none());
     assert_eq!(&blobs.get("B1", &other).unwrap().1[..], b"hi");
-    blobs.remove("A1", &first);
-    assert!(blobs.get("A1", &first).is_none());
-    assert!(blobs.room("A1", upload::MAX_SIZE_UPLOAD).is_ok());
 }
 
 #[tokio::test]
@@ -945,9 +971,9 @@ async fn import_and_create_emails_from_uploads() {
     assert_eq!(import["notCreated"]["i2"]["type"], "blobNotFound");
     assert_eq!(import["notCreated"]["i3"]["type"], "invalidEmail");
     assert_ne!(import["oldState"], import["newState"]);
-    // The imported upload is dropped; the one that failed to import stays.
+    // Uploaded blobs remain available for their lifetime after import (RFC 8620 §6).
     for (blob, status) in [
-        (&raw["blobId"], StatusCode::NOT_FOUND),
+        (&raw["blobId"], StatusCode::OK),
         (&not_mail["blobId"], StatusCode::OK),
     ] {
         let uri = format!("/jmap/download/{account}/{}/x", blob.as_str().unwrap());

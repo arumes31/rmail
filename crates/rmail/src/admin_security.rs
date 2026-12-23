@@ -628,13 +628,13 @@ mod tests {
             })
         }
         fn record_login(&self, _id: i64) -> RecordFuture<'_> {
-            // Simulates an admin switching enforcement on mid-login.
-            if let Some(store) = self.enforce_during_login.get() {
-                store.set_require_mfa(true);
-            }
             Box::pin(async {})
         }
         fn totp(&self, _username: &str) -> TotpFuture<'_> {
+            // Simulates an admin switching enforcement on mid-login after the password check.
+            if let Some(store) = self.enforce_during_login.get() {
+                store.set_require_mfa(true);
+            }
             Box::pin(async { Ok(None) })
         }
         fn has_passkey(&self, username: &str) -> crate::admin_session::SetTotpFuture<'_> {

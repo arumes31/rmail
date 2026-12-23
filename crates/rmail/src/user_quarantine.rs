@@ -390,9 +390,33 @@ impl UserQuarantineState {
         verify_release_token(self.link_key.as_ref()?, token, crate::util::unix_now())
     }
 
-    /// Mark a link's share used; false when it already was (or, under a
-    /// flood of links, when no more can be remembered: refuse, never forget).
-    fn claim_link(&self, claim: &ReleaseClaim, now: u64) -> bool {
+    /// Mark a link's share used (in Postgres when wired, else in memory);
+    /// false when it already was (or, under a flood, when the in-memory cap is full).
+    async fn claim_link(&self, claim: &ReleaseClaim, now: u64) -> bool {
+        if let Some(pool) = self.pool.get() {
+            let link_hash = release_link_hash(claim);
+            let expires = claim.expires as i64;
+            let _ = sqlx::query(
+                "DELETE FROM rmail.quarantine_used_links WHERE expires_at < CURRENT_TIMESTAMP",
+            )
+            .execute(pool)
+            .await;
+            let inserted = sqlx::query_scalar::<_, Vec<u8>>(
+                "INSERT INTO rmail.quarantine_used_links (link_hash, expires_at)
+                 VALUES ($1, to_timestamp($2::double precision))
+                 ON CONFLICT (link_hash) DO NOTHING
+                 RETURNING link_hash",
+            )
+            .bind(&link_hash[..])
+            .bind(expires)
+            .fetch_optional(pool)
+            .await;
+            return match inserted {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(_) => false,
+            };
+        }
         let Ok(mut used) = self.used_links.lock() else {
             return false;
         };
@@ -406,21 +430,41 @@ impl UserQuarantineState {
             .is_none()
     }
 
-    fn link_used(&self, claim: &ReleaseClaim) -> bool {
+    async fn link_used(&self, claim: &ReleaseClaim) -> bool {
+        if let Some(pool) = self.pool.get() {
+            let link_hash = release_link_hash(claim);
+            return sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM rmail.quarantine_used_links
+                 WHERE link_hash = $1 AND expires_at >= CURRENT_TIMESTAMP)",
+            )
+            .bind(&link_hash[..])
+            .fetch_one(pool)
+            .await
+            .unwrap_or(true);
+        }
         self.used_links.lock().map_or(true, |used| {
             used.contains_key(&(claim.id.clone(), claim.recipient.clone()))
         })
     }
 
     /// Forget a claim whose release did not happen (store unavailable).
-    fn unclaim_link(&self, claim: &ReleaseClaim) {
+    async fn unclaim_link(&self, claim: &ReleaseClaim) {
+        if let Some(pool) = self.pool.get() {
+            let link_hash = release_link_hash(claim);
+            let _ = sqlx::query("DELETE FROM rmail.quarantine_used_links WHERE link_hash = $1")
+                .bind(&link_hash[..])
+                .execute(pool)
+                .await;
+            return;
+        }
         if let Ok(mut used) = self.used_links.lock() {
             used.remove(&(claim.id.clone(), claim.recipient.clone()));
         }
     }
 
-    /// The database holding JMAP push subscriptions (set by the webmail).
-    pub(crate) fn set_pool(&self, pool: sqlx::PgPool) {
+    /// The database holding JMAP push subscriptions (set by the webmail),
+    /// shared impersonation codes, and used quarantine digest release links.
+    pub fn set_pool(&self, pool: sqlx::PgPool) {
         let _ = self.pool.set(pool);
     }
 
@@ -557,11 +601,30 @@ impl UserQuarantineState {
         Ok(Some((token, address)))
     }
 
-    /// A one-time code (valid [`IMPERSONATION_CODE_TTL`]) the webmail trades
-    /// for a session of `address` marked as signed in by `admin`. Call only
-    /// for a full admin session that passed step-up (crate::mailbox_admin).
-    pub(crate) fn impersonation_code(&self, address: &str, admin: &str) -> Option<String> {
+    /// A one-time code (valid [`IMPERSONATION_CODE_TTL`]) stored in Postgres
+    /// when configured (shared across instances), else in memory.
+    pub(crate) async fn impersonation_code(&self, address: &str, admin: &str) -> Option<String> {
         let code = crate::util::random_hex(32)?;
+        if let Some(pool) = self.pool.get() {
+            let code_hash = hash(&code);
+            let expires = (crate::util::unix_now() + IMPERSONATION_CODE_TTL.as_secs()) as i64;
+            let _ = sqlx::query(
+                "DELETE FROM rmail.impersonation_codes WHERE expires_at < CURRENT_TIMESTAMP",
+            )
+            .execute(pool)
+            .await;
+            let stored = sqlx::query(
+                "INSERT INTO rmail.impersonation_codes (code_hash, address, actor, expires_at)
+                 VALUES ($1, $2, $3, to_timestamp($4::double precision))",
+            )
+            .bind(&code_hash[..])
+            .bind(address)
+            .bind(admin)
+            .bind(expires)
+            .execute(pool)
+            .await;
+            return stored.ok().map(|_| code);
+        }
         let mut codes = self.codes.lock().ok()?;
         let now = Instant::now();
         codes.retain(|_, pending| pending.expiry > now);
@@ -586,8 +649,27 @@ impl UserQuarantineState {
     }
 
     /// The pending sign-in of an unused, unexpired code; it is used up either way.
-    fn take_code(&self, code: &str) -> Option<PendingImpersonation> {
-        let pending = self.codes.lock().ok()?.remove(&hash(code))?;
+    async fn take_code(&self, code: &str) -> Option<PendingImpersonation> {
+        let code_hash = hash(code);
+        if let Some(pool) = self.pool.get() {
+            let row: Option<(String, String, bool)> = sqlx::query_as(
+                "DELETE FROM rmail.impersonation_codes
+                 WHERE code_hash = $1
+                 RETURNING address, actor, expires_at > CURRENT_TIMESTAMP",
+            )
+            .bind(&code_hash[..])
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+            let (address, admin, live) = row?;
+            return live.then_some(PendingImpersonation {
+                address,
+                admin,
+                expiry: Instant::now() + IMPERSONATION_CODE_TTL,
+            });
+        }
+        let pending = self.codes.lock().ok()?.remove(&code_hash)?;
         (pending.expiry > Instant::now()).then_some(pending)
     }
 
@@ -969,7 +1051,7 @@ async fn impersonate(
     headers: HeaderMap,
     Json(body): Json<ImpersonationCode>,
 ) -> Response {
-    let Some(pending) = state.take_code(body.code.trim()) else {
+    let Some(pending) = state.take_code(body.code.trim()).await else {
         return reply(
             StatusCode::UNAUTHORIZED,
             "the sign-in link expired or was used",
@@ -1281,7 +1363,7 @@ async fn link_page(
         Ok(held) => held,
         Err(page) => return page(),
     };
-    if state.link_used(&claim) {
+    if state.link_used(&claim).await {
         return link_gone();
     }
     let escape = crate::activesync::escape_html;
@@ -1323,7 +1405,7 @@ async fn link_release(
     if let Err(page) = link_target(&state, &claim).await {
         return page();
     }
-    if !state.claim_link(&claim, crate::util::unix_now()) {
+    if !state.claim_link(&claim, crate::util::unix_now()).await {
         return link_gone();
     }
     let store = state.store.clone();
@@ -1347,7 +1429,7 @@ async fn link_release(
         ),
         // Nothing was queued: the link may be used again.
         Ok(Err(QuarantineError::Unavailable)) => {
-            state.unclaim_link(&claim);
+            state.unclaim_link(&claim).await;
             link_unavailable()
         }
         // Unknown whether it was queued: keep the claim, never release twice.
@@ -1427,6 +1509,7 @@ pub async fn digest_loop(
     queue: Arc<dyn AliasForwarder + Send + Sync>,
     hostname: String,
     interval: Duration,
+    mut lock: Option<crate::instance_lock::InstanceLock>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     loop {
@@ -1437,6 +1520,9 @@ pub async fn digest_loop(
                 }
             }
             _ = tokio::time::sleep(interval) => {}
+        }
+        if !crate::instance_lock::try_acquire(&mut lock).await {
+            continue;
         }
         let (store, directory, queue, hostname) = (
             store.clone(),
@@ -1455,6 +1541,21 @@ pub async fn digest_loop(
     }
 }
 
+/// Max entries included in one recipient's quarantine digest email (DocDR-B).
+const MAX_DIGEST_ITEMS_PER_RECIPIENT: usize = 100;
+
+fn release_link_hash(claim: &ReleaseClaim) -> [u8; 32] {
+    use ring::digest::SHA256;
+    let mut ctx = ring::digest::Context::new(&SHA256);
+    ctx.update(claim.id.as_bytes());
+    ctx.update(&[0]);
+    ctx.update(claim.recipient.as_bytes());
+    let out = ctx.finish();
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(out.as_ref());
+    bytes
+}
+
 /// One digest round (blocking); returns how many digests were queued.
 pub fn send_digests(
     store: &QuarantineStore,
@@ -1466,17 +1567,20 @@ pub fn send_digests(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let cutoff = now.saturating_sub(window_secs);
     let mut by_recipient: HashMap<String, Vec<crate::quarantine_store::HeldMessage>> =
         HashMap::new();
-    for message in store.list(None)? {
-        if message.held_at + window_secs < now {
-            continue;
-        }
-        for recipient in &message.recipients {
-            by_recipient
-                .entry(recipient.clone())
-                .or_default()
-                .push(message.clone());
+    for message in store.list_matching(None, |entry| entry.held_at >= cutoff)? {
+        let recipients = message.recipients;
+        let base = crate::quarantine_store::HeldMessage {
+            recipients: Vec::new(),
+            ..message
+        };
+        for recipient in recipients {
+            let bucket = by_recipient.entry(recipient).or_default();
+            if bucket.len() < MAX_DIGEST_ITEMS_PER_RECIPIENT {
+                bucket.push(base.clone());
+            }
         }
     }
     let links = release_link_key();
@@ -1555,6 +1659,51 @@ mod tests {
         assert!(text.contains("https://mx.test/quarantine/"));
         assert!(text.contains("- Prize | from spam@bad.example | score 9.0"));
         assert!(!text.contains("out@remote.example"));
+    }
+
+    #[test]
+    fn digests_filter_window_early_and_cap_entries_per_recipient() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::open(dir.path(), Arc::new(Queue::default())).unwrap();
+        let now = crate::util::unix_now();
+        // Old entry outside window must be ignored; > MAX_DIGEST_ITEMS_PER_RECIPIENT capped.
+        let old = crate::queue_spool::QueueJob::new(
+            "old-0",
+            "spam@bad.example",
+            vec![crate::queue_spool::RecipientState::new("ann@example.test").unwrap()],
+            b"Subject: Old\r\n\r\nx\r\n".to_vec(),
+            now.saturating_sub(10_000),
+            crate::queue_spool::QueuePolicy {
+                expiry_secs: crate::quarantine_store::RETENTION_SECS,
+                ..crate::queue_spool::QueuePolicy::default()
+            },
+        )
+        .unwrap();
+        crate::queue_spool::QueueSpool::open(dir.path().join("held"))
+            .unwrap()
+            .publish(&old)
+            .unwrap();
+        for i in 0..=MAX_DIGEST_ITEMS_PER_RECIPIENT {
+            let msg = format!("Subject: Recent {i}\r\n\r\nx\r\n");
+            let _ = store.hold(
+                Some("spam@bad.example"),
+                &["ann@example.test".into()],
+                msg.as_bytes(),
+            );
+        }
+        let queue = Queue::default();
+        assert_eq!(
+            send_digests(&store, &Local, &queue, "mx.test", 3600).unwrap(),
+            1
+        );
+        let body = String::from_utf8(queue.0.lock().unwrap()[0].2.clone()).unwrap();
+        assert!(
+            !body.contains("Old"),
+            "expired window item must be excluded"
+        );
+        let recent_count = body.matches("- Recent ").count();
+        assert!(recent_count > 0 && recent_count <= MAX_DIGEST_ITEMS_PER_RECIPIENT);
+        assert!(body.contains(&format!("You have {recent_count} held message(s)")));
     }
 
     #[test]
@@ -1701,19 +1850,25 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());
-        let code = state.impersonation_code("ann@example.test", "ops").unwrap();
+        let code = state
+            .impersonation_code("ann@example.test", "ops")
+            .await
+            .unwrap();
         assert_eq!(code.len(), 64);
-        let pending = state.take_code(&code).expect("first use");
+        let pending = state.take_code(&code).await.expect("first use");
         assert_eq!(
             (pending.address.as_str(), pending.admin.as_str()),
             ("ann@example.test", "ops")
         );
-        assert!(state.take_code(&code).is_none(), "single use");
-        let late = state.impersonation_code("ann@example.test", "ops").unwrap();
+        assert!(state.take_code(&code).await.is_none(), "single use");
+        let late = state
+            .impersonation_code("ann@example.test", "ops")
+            .await
+            .unwrap();
         for pending in state.codes.lock().unwrap().values_mut() {
             pending.expiry = Instant::now() - Duration::from_secs(1);
         }
-        assert!(state.take_code(&late).is_none(), "expired");
+        assert!(state.take_code(&late).await.is_none(), "expired");
 
         // Over HTTP: a code is used up even when the sign-in then fails (here
         // the auth store is down); an unknown or used code is refused.
@@ -1728,7 +1883,10 @@ mod tests {
                 router.oneshot(request).await.unwrap().status()
             }
         };
-        let code = state.impersonation_code("ann@example.test", "ops").unwrap();
+        let code = state
+            .impersonation_code("ann@example.test", "ops")
+            .await
+            .unwrap();
         assert_eq!(
             exchange(code.clone()).await,
             StatusCode::SERVICE_UNAVAILABLE
@@ -2036,7 +2194,10 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let claim = state.link_claim(&token).unwrap();
-        assert!(!state.link_used(&claim), "nothing was queued: usable again");
+        assert!(
+            !state.link_used(&claim).await,
+            "nothing was queued: usable again"
+        );
     }
 
     #[tokio::test]

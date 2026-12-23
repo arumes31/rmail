@@ -184,6 +184,7 @@ async fn run_returns_immediately_when_already_stopped() {
                 max_age: Duration::ZERO,
                 generations: 3,
             },
+            None,
             receiver,
         ),
     )

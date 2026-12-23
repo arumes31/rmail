@@ -388,6 +388,7 @@ services:
       - >
         set -o pipefail;
         umask 077;
+        trap 'exit 0' TERM INT;
         while true; do
           f=/backups/rmail-db-$$(date -u +%Y%m%d-%H%M%S).dump;
           ok=0;
@@ -409,7 +410,7 @@ services:
             rm -f "$$f.tmp";
             echo "dump FAILED; older dumps are kept";
           fi;
-          sleep 86400;
+          sleep 86400 & wait $$!;
         done
     environment:
       PGPASSWORD: "${RMAIL_BACKUP_PASSWORD:?}"

@@ -428,7 +428,8 @@ pub async fn reload_loop(
                 }
             }
             _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
-                if library.reload().is_err() {
+                let library = library.clone();
+                if !matches!(tokio::task::spawn_blocking(move || library.reload()).await, Ok(Ok(()))) {
                     eprintln!("sieve: reload failed; the previous scripts stay active");
                 }
             }

@@ -20,15 +20,14 @@ pub struct Node<'a> {
 
 /// `(header, body)`: the header without the blank separator line.
 pub fn split(raw: &[u8]) -> (&[u8], &[u8]) {
-    for (index, window) in raw.windows(2).enumerate() {
-        if window == b"\n\n" {
-            return (&raw[..=index], &raw[index + 2..]);
-        }
-        if index + 3 < raw.len() && &raw[index..index + 4] == b"\r\n\r\n" {
-            return (&raw[..index + 2], &raw[index + 4..]);
-        }
+    let lf = raw.windows(2).position(|w| w == b"\n\n");
+    let crlf = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    match (crlf, lf) {
+        (Some(c), Some(l)) if l < c => (&raw[..=l], &raw[l + 2..]),
+        (Some(c), _) => (&raw[..c + 2], &raw[c + 4..]),
+        (None, Some(l)) => (&raw[..=l], &raw[l + 2..]),
+        (None, None) => (raw, &[]),
     }
-    (raw, &[])
 }
 
 /// Parse a whole message.
@@ -58,6 +57,13 @@ fn parse_entity<'a>(
         message: None,
     };
     if depth >= MAX_DEPTH || *budget == 0 {
+        if node.media_type == "multipart" {
+            node.media_type = "text".into();
+            node.subtype = "plain".into();
+        } else if node.media_type == "message" && node.subtype == "rfc822" {
+            node.media_type = "application".into();
+            node.subtype = "octet-stream".into();
+        }
         return node;
     }
     if node.media_type == "multipart" {
@@ -97,7 +103,7 @@ fn parse_entity<'a>(
 }
 
 /// Raw bodies between `--boundary` lines (preamble and epilogue dropped).
-fn multipart_bodies<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+pub(crate) fn multipart_bodies<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     let mut parts = Vec::new();
     let mut start: Option<usize> = None;
     for (offset, next, is_close) in delimiter_lines(body, boundary) {
@@ -259,7 +265,8 @@ pub fn nstring(value: Option<&[u8]>) -> String {
         let text = String::from_utf8_lossy(value);
         format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
-        format!("{{{}}}\r\n{}", value.len(), String::from_utf8_lossy(value))
+        let text = String::from_utf8_lossy(value);
+        format!("{{{}}}\r\n{text}", text.len())
     }
 }
 
@@ -362,7 +369,7 @@ pub(crate) fn split_addresses(value: &str) -> Vec<String> {
             }
         }
         if comment == 0
-            && c != ')'
+            && (c != ')' || quoted)
             && let Some(last) = out.last_mut()
         {
             last.push(c);
@@ -661,6 +668,24 @@ mod tests {
                 "c@d.example",
                 "e@f.example"
             ]
+        );
+    }
+
+    #[test]
+    fn nstring_literal_length_matches_utf8_lossy_and_split_addresses_keeps_quoted_paren() {
+        let out = nstring(Some(&[0xff, b'a']));
+        let (len_part, body) = out.split_once("\r\n").unwrap();
+        let declared: usize = len_part
+            .strip_prefix('{')
+            .unwrap()
+            .strip_suffix('}')
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(declared, body.len());
+        assert_eq!(
+            split_addresses("\"Jane (Ops)\" <jane@example.test>, bob@example.test"),
+            vec!["\"Jane (Ops)\" <jane@example.test>", " bob@example.test"]
         );
     }
 

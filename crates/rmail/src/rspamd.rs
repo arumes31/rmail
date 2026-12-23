@@ -555,8 +555,8 @@ impl RspamdClient {
     /// The returned [`RspamdResult`] still needs [`RspamdResult::effective_policy`]
     /// if the caller wants the consistency guard applied.
     pub async fn check(&self, request: &CheckRequest<'_>) -> Result<RspamdResult, RspamdError> {
-        let payload = self.build_request(request)?;
-        parse_result(&self.send(&payload).await?)
+        let head = self.build_head(request)?;
+        parse_result(&self.send_parts(head.as_bytes(), request.message).await?)
     }
 
     /// Train the classifier through the controller (`/learnspam` or
@@ -585,9 +585,7 @@ impl RspamdClient {
                 limit: self.config.max_request_bytes,
             });
         }
-        let mut payload = head.into_bytes();
-        payload.extend_from_slice(message);
-        self.send(&payload).await.map(drop)
+        self.send_parts(head.as_bytes(), message).await.map(drop)
     }
 
     /// `GET /stat` on the controller: statistics (Bayes statfiles, learn
@@ -616,6 +614,10 @@ impl RspamdClient {
 
     /// One bounded exchange on a fresh connection; returns the body of a 2xx.
     async fn send(&self, payload: &[u8]) -> Result<Vec<u8>, RspamdError> {
+        self.send_parts(payload, &[]).await
+    }
+
+    async fn send_parts(&self, head: &[u8], body: &[u8]) -> Result<Vec<u8>, RspamdError> {
         let authority = self.config.authority();
         let stream = match timeout(
             self.config.connect_timeout,
@@ -628,7 +630,12 @@ impl RspamdClient {
             Err(_) => return Err(RspamdError::ConnectTimeout),
         };
 
-        match timeout(self.config.request_timeout, self.exchange(stream, payload)).await {
+        match timeout(
+            self.config.request_timeout,
+            self.exchange_parts(stream, head, body),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(RspamdError::RequestTimeout),
         }
@@ -646,7 +653,7 @@ impl RspamdClient {
         }
     }
 
-    fn build_request(&self, request: &CheckRequest<'_>) -> Result<Vec<u8>, RspamdError> {
+    fn build_head(&self, request: &CheckRequest<'_>) -> Result<String, RspamdError> {
         if request.recipients.len() > MAX_RECIPIENTS {
             return Err(RspamdError::InvalidRequestHeader {
                 field: "recipients",
@@ -707,18 +714,19 @@ impl RspamdClient {
                 limit: self.config.max_request_bytes,
             });
         }
-        let mut payload = Vec::with_capacity(size);
-        payload.extend_from_slice(head.as_bytes());
-        payload.extend_from_slice(request.message);
-        Ok(payload)
+        Ok(head)
     }
 
-    async fn exchange(
+    async fn exchange_parts(
         &self,
         mut stream: TcpStream,
-        payload: &[u8],
+        head: &[u8],
+        body: &[u8],
     ) -> Result<Vec<u8>, RspamdError> {
-        stream.write_all(payload).await.map_err(RspamdError::Io)?;
+        stream.write_all(head).await.map_err(RspamdError::Io)?;
+        if !body.is_empty() {
+            stream.write_all(body).await.map_err(RspamdError::Io)?;
+        }
         read_response(&mut stream, &self.config).await
     }
 }

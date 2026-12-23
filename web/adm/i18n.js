@@ -182,13 +182,10 @@
       "Der optionale lokale Klassifikator und die LLM-Zweitmeinung (ANTISPAM_CLASSIFIER_URL, ANTISPAM_LLM_URL). Sie können die Behandlung nur verschärfen.",
     "Recent IMAP and ManageSieve sign-ins and failed attempts (kept in memory since the last restart).":
       "Letzte IMAP- und ManageSieve-Anmeldungen und Fehlversuche (im Speicher seit dem letzten Neustart).",
-    "Messages, spam and delivery results per day.": "Nachrichten, Spam und Zustellergebnisse pro Tag.",
     "Whether automatic replies (out of office) and automatic forwarding may go to each outside domain. * is the default for all others; a forward that is not allowed stays in the inbox.":
       "Ob automatische Antworten (Abwesenheit) und automatische Weiterleitungen an externe Domänen gehen dürfen. * ist die Vorgabe für alle anderen; eine nicht erlaubte Weiterleitung bleibt im Posteingang.",
     "Relay hosts (smarthosts) for outbound mail, per recipient domain or for all domains.": "Relayhosts (Smarthosts) für ausgehende E-Mails, pro Empfängerdomäne oder für alle Domänen.",
     "Version of this server and the state of its PostgreSQL database.": "Version dieses Servers und Zustand seiner PostgreSQL-Datenbank.",
-    "Bearer tokens for scripts and automation. They have full admin rights; a token is shown only once.":
-      "Bearer-Tokens für Skripte und Automatisierung. Sie haben volle Adminrechte; ein Token wird nur einmal angezeigt.",
     "Accounts that can sign in to this admin center. They are separate from mailboxes.": "Konten, die sich an diesem Admin Center anmelden können. Sie sind von Postfächern getrennt.",
     "Copy mail from another IMAP server into a mailbox, folder by folder with flags. Running a job again copies only new mail.":
       "E-Mails von einem anderen IMAP-Server ordnerweise mit Markierungen in ein Postfach kopieren. Ein erneuter Lauf kopiert nur neue E-Mails.",
@@ -1046,7 +1043,6 @@
     "No backups yet.": "Noch keine Sicherungen.",
     "No counters recorded yet.": "Noch keine Zähler aufgezeichnet.",
     "No events yet.": "Noch keine Ereignisse.",
-    "No messages recorded yet.": "Noch keine Nachrichten aufgezeichnet.",
     "No passkeys yet.": "Noch keine Passkeys.",
     "No service counters available.": "Keine Dienstzähler verfügbar.",
     Oldest: "Älteste",
@@ -1132,7 +1128,6 @@
     Setting: "Einstellung",
     "Shared item": "Freigegebenes Element",
     "Shared with": "Freigegeben für",
-    "Show every event of this message": "Alle Ereignisse dieser Nachricht anzeigen",
     // Message trace: why column and timeline
     Before: "Vor",
     Why: "Warum",
@@ -1238,8 +1233,6 @@
     status: "Status",
     summary: "Zusammenfassung",
     system: "System",
-    "top recipients (7 days)": "häufigste Empfänger (7 Tage)",
-    "top senders (7 days)": "häufigste Absender (7 Tage)",
     "warning threshold": "Warnschwelle",
     active: "aktiv",
     expired: "abgelaufen",
@@ -1304,6 +1297,138 @@
 
     // Status words
     "attention required": "Handlung erforderlich",
+
+    // Added in Round 2 audit (index.html, helper-wrapped labels, previously unwrapped UI)
+    dashboard: "Übersicht",
+    "Remembered now: {passed} passed and {pending} waiting sender/recipient pairs, {networks} known networks.":
+      "Aktuell gemerkt: {passed} bestandene und {pending} wartende Absender-/Empfängerpaare, {networks} bekannte Netzwerke.",
+    'These settings come from the server\'s environment. To change one, set the listed variable and restart the server; "fixed" values are built in.':
+      'Diese Einstellungen stammen aus der Server-Umgebung. Zum Ändern die genannte Variable setzen und den Server neu starten; „fixed“-Werte sind fest eingebaut.',
+    "Could not load accepted domains.": "Akzeptierte Domänen konnten nicht geladen werden.",
+    'No usage has been calculated yet. Use "Recalculate usage" to scan the mail store.':
+      'Es wurde noch keine Belegung berechnet. Über „Belegung neu berechnen“ den Mailspeicher scannen.',
+    "This browser cannot unpack .gz reports; upload the .xml file instead.":
+      "Dieser Browser kann .gz-Berichte nicht entpacken; bitte stattdessen die .xml-Datei hochladen.",
+    "Decompressed DMARC report exceeds 16 MB.": "Der entpackte DMARC-Bericht überschreitet 16 MB.",
+    "Conditions (all must match)": "Bedingungen (alle müssen zutreffen)",
+    Actions: "Aktionen",
+    Enabled: "Aktiviert",
+    "Stop processing more rules after this one": "Nach dieser Regel keine weiteren Regeln mehr ausführen",
+    "Disabled (reject mail for this domain)": "Deaktiviert (E-Mails für diese Domäne ablehnen)",
+    "Catch-all address": "Catch-All-Adresse",
+    "Current code": "Aktueller Code",
+    "Secret key": "Geheimer Schlüssel",
+    "Code from the app": "Code aus der App",
+    "Valid for (days)": "Gültig für (Tage)",
+    Domains: "Domänen",
+    "Delivers to": "Zustellung an",
+    "Disabled (reject mail to this address)": "Deaktiviert (E-Mails an diese Adresse ablehnen)",
+    "Mailboxes (CSV)": "Postfächer (CSV)",
+    "Or choose a file": "Oder eine Datei auswählen",
+    "Forward to": "Weiterleiten an",
+    "Forward only (no mailbox storage)": "Nur Weiterleitung (kein Postfachspeicher)",
+    "Domain administrator": "Domänenadministrator",
+    "Disabled (no sign-in, no mail)": "Deaktiviert (keine Anmeldung, keine E-Mails)",
+    "Key size": "Schlüsselgröße",
+    Selector: "Selektor",
+    "Warn at (% of limit)": "Warnung bei (% des Limits)",
+    "Allow automatic replies": "Automatische Antworten erlauben",
+    "Allow automatic forwarding": "Automatische Weiterleitung erlauben",
+    "Owner mailbox": "Eigentümerpostfach",
+    "Can edit (not only view)": "Darf bearbeiten (nicht nur ansehen)",
+    "Remote IMAP server": "Entfernter IMAP-Server",
+    Port: "Port",
+    "Remote user name": "Entfernter Benutzername",
+    "Remote password": "Entferntes Kennwort",
+    "Accept any certificate (old servers with self-signed certificates)":
+      "Jedes Zertifikat akzeptieren (alte Server mit selbstsignierten Zertifikaten)",
+    "User name": "Benutzername",
+    Disabled: "Deaktiviert",
+    "New passkey name": "Neuer Passkey-Name",
+    "Two-factor sign-in is on. Enter a code from your authenticator app to turn it off.":
+      "Die Zwei-Faktor-Anmeldung ist aktiviert. Zum Deaktivieren einen Code aus der Authenticator-App eingeben.",
+    "Add this key to your authenticator app (time-based, 6 digits, 30 seconds), or open the link below on your phone.":
+      "Diesen Schlüssel in der Authenticator-App hinzufügen (zeitbasiert, 6 Ziffern, 30 Sekunden) oder den Link unten auf dem Smartphone öffnen.",
+    "Viewers can open every page but change nothing. Domain admins see and manage only their domains.":
+      "Betrachter dürfen jede Seite öffnen, aber nichts ändern. Domänenadmins sehen und verwalten nur ihre Domänen.",
+    "Hold Ctrl (or Cmd) to choose several.": "Strg (oder Cmd) gedrückt halten, um mehrere auszuwählen.",
+    "One address per line. One address makes an alias, several a distribution group.":
+      "Eine Adresse pro Zeile. Eine Adresse ergibt einen Alias, mehrere eine Verteilergruppe.",
+    "One mailbox per line: address, display name, password (12+ characters, empty keeps the current one), optional forward addresses separated by ;. Existing mailboxes are updated.":
+      "Ein Postfach pro Zeile: Adresse, Anzeigename, Kennwort (12+ Zeichen, leer behält das aktuelle), optionale Weiterleitungsadressen mit ; getrennt. Vorhandene Postfächer werden aktualisiert.",
+    "2048 bit fits most DNS providers; some need the value split into 255-character strings.":
+      "2048 Bit passt bei den meisten DNS-Anbietern; manche benötigen den Wert in 255-Zeichen-Blöcken.",
+    Wipe: "Löschen",
+    "The configured certificate and key files are overwritten. Mail clients see the new certificate after the next reload.":
+      "Die konfigurierten Zertifikats- und Schlüsseldateien werden überschrieben. Mailprogramme sehen das neue Zertifikat nach dem nächsten Neuladen.",
+    Replace: "Ersetzen",
+    "A new certificate is requested from the ACME CA even if the current one is still valid. Let's Encrypt limits duplicate certificates to 5 per week.":
+      "Von der ACME-CA wird ein neues Zertifikat angefordert, auch wenn das aktuelle noch gültig ist. Let's Encrypt begrenzt doppelte Zertifikate auf 5 pro Woche.",
+    Renew: "Erneuern",
+    "{count} day": "{count} Tag",
+    "Deliver to the Junk folder": "In den Junk-Ordner zustellen",
+    "Refuse the message (554)": "Nachricht ablehnen (554)",
+    Challenge: "Challenge",
+    "Certificate valid until": "Zertifikat gültig bis",
+    "Renew before": "Erneuern vor",
+    "Last attempt": "Letzter Versuch",
+    "Last result": "Letztes Ergebnis",
+    "Last error": "Letzter Fehler",
+    "Next check": "Nächste Prüfung",
+    "Lower runs first.": "Niedrigere Werte laufen zuerst.",
+    "JSON list. Types: sender/recipient {value: @domain or address}, subject_contains {value}, header_contains {name, value}, attachment_extension {extensions}, size_over {bytes}.":
+      "JSON-Liste. Typen: sender/recipient {value: @domain oder Adresse}, subject_contains {value}, header_contains {name, value}, attachment_extension {extensions}, size_over {bytes}.",
+    "JSON list. Types: reject {message}, add_header {name, value}, redirect {to: [..]}, add_recipient {to: [..]}, quarantine, junk.":
+      "JSON-Liste. Typen: reject {message}, add_header {name, value}, redirect {to: [..]}, add_recipient {to: [..]}, quarantine, junk.",
+    "Leave empty for an admin-wide entry; a mailbox address makes it that user's safe/blocked sender.":
+      "Leer lassen für einen systemweiten Eintrag; eine Postfachadresse gilt nur als sicherer/blockierter Absender dieses Benutzers.",
+    "192.0.2.0/24, example.com (includes subdomains) or name@example.com. IP entries are admin-wide only.":
+      "192.0.2.0/24, example.com (inkl. Subdomänen) oder name@example.com. IP-Einträge gelten nur systemweit.",
+    "An accepted domain; saving an existing one replaces its levels.":
+      "Eine akzeptierte Domäne; Speichern einer vorhandenen ersetzt deren Stufen.",
+    "Mail to unknown addresses of this domain goes here. Leave empty to reject it.":
+      "E-Mails an unbekannte Adressen dieser Domäne gehen hierhin. Leer lassen, um sie abzulehnen.",
+    "Your admin password, to confirm the change.":
+      "Ihr Admin-Kennwort zur Bestätigung der Änderung.",
+    'What the token is for, for example "backup script".':
+      'Wofür das Token dient, z. B. „backup script“.',
+    "1 to 366 days. The token stops working when it expires or when you are disabled.":
+      "1 bis 366 Tage. Das Token wird ungültig, wenn es abläuft oder Ihr Konto deaktiviert wird.",
+    "Lowercase letters, digits, dot, dash and underscore. Not an email address.":
+      "Kleinbuchstaben, Ziffern, Punkt, Bindestrich und Unterstrich. Keine E-Mail-Adresse.",
+    "At least 12 characters.": "Mindestens 12 Zeichen.",
+    "Comma-separated addresses; leave empty for no forwarding.":
+      "Kommagetrennte Adressen; leer lassen für keine Weiterleitung.",
+    "Leave empty for a dated selector. An existing key keeps signing until you activate the new one.":
+      "Leer lassen für einen datierten Selektor. Ein vorhandener Schlüssel signiert weiter, bis der neue aktiviert wird.",
+    "Mailboxes above this share of their limit are reported as warning.":
+      "Postfächer über diesem Anteil ihres Limits werden als Warnung gemeldet.",
+    "0 is not allowed; remove the quota instead.":
+      "0 ist nicht erlaubt; stattdessen das Kontingent entfernen.",
+    "* for all other domains; a domain also covers its subdomains.":
+      "* für alle übrigen Domänen; eine Domäne deckt auch ihre Subdomänen ab.",
+    "The mailbox whose calendar or address book is shared.":
+      "Das Postfach, dessen Kalender oder Adressbuch freigegeben wird.",
+    "default is the mailbox's main calendar or address book.":
+      "default ist der Hauptkalender oder das Hauptadressbuch des Postfachs.",
+    "The mail is copied into this existing mailbox.":
+      "Die E-Mails werden in dieses vorhandene Postfach kopiert.",
+    "Host name of the old server, e.g. imap.example.com.":
+      "Hostname des alten Servers, z. B. imap.example.com.",
+    "Leave empty for the usual port.": "Leer lassen für den üblichen Port.",
+    "Kept only until the copy finishes.": "Wird nur bis zum Ende des Kopiervorgangs aufbewahrt.",
+    "Only new mail since the last run is copied.":
+      "Es werden nur neue E-Mails seit dem letzten Lauf kopiert.",
+    "Mail to this domain goes through the relay. Leave empty for all other domains. Without an empty one, the first route is used for every domain.":
+      "E-Mails an diese Domäne gehen über das Relay. Leer lassen für alle anderen Domänen. Ohne leeren Eintrag gilt die erste Route für jede Domäne.",
+    "587 (STARTTLS), 465 (TLS from the start) or 25.":
+      "587 (STARTTLS), 465 (TLS ab Beginn) oder 25.",
+    "Leave empty if the relay accepts this server without signing in. With a user name, mail is only sent over STARTTLS.":
+      "Leer lassen, wenn das Relay diesen Server ohne Anmeldung akzeptiert. Mit Benutzername wird nur über STARTTLS gesendet.",
+    'For example "Work laptop" or "Security key".':
+      'Zum Beispiel „Arbeitslaptop“ oder „Sicherheitsschlüssel“.',
+    "Your admin password, to confirm adding a passkey.":
+      "Ihr Admin-Kennwort zur Bestätigung des neuen Passkeys.",
   };
 
   const TABLES = { de: DE };

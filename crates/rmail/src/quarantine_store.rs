@@ -41,6 +41,9 @@ pub const SPAM_HOLD: &str = "X-Rmail-Hold: spam\r\n";
 
 /// Held messages are kept for 30 days unless released or deleted.
 pub const RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+/// Cap on held quarantine entries and total disk bytes (DocDR-A).
+pub const MAX_HELD_ITEMS: usize = 10_000;
+pub const MAX_HELD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 // Small under test so the newest-first bound can be exercised quickly.
 const MAX_LIST: usize = if cfg!(test) { 20 } else { 10_000 };
 
@@ -117,18 +120,40 @@ impl QuarantineStore {
         recipients: &[String],
         message: &[u8],
     ) -> Result<String, QuarantineError> {
+        self.hold_with_limits(sender, recipients, message, MAX_HELD_ITEMS, MAX_HELD_BYTES)
+    }
+
+    fn hold_with_limits(
+        &self,
+        sender: Option<&str>,
+        recipients: &[String],
+        message: &[u8],
+        max_items: usize,
+        max_bytes: u64,
+    ) -> Result<String, QuarantineError> {
         let recipients = recipients
             .iter()
             .map(|r| RecipientState::new(r.as_str()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| QuarantineError::Invalid)?;
+        let _guard = self.lock_all()?;
+        let now = crate::util::unix_now();
+        let (mut items, mut bytes) = self.spool_usage()?;
+        let incoming = message.len() as u64;
+        if items >= max_items || bytes.saturating_add(incoming) > max_bytes {
+            let _ = self.expire_locked(now);
+            (items, bytes) = self.spool_usage()?;
+            if items >= max_items || bytes.saturating_add(incoming) > max_bytes {
+                return Err(QuarantineError::Unavailable);
+            }
+        }
         let id = crate::queue_publish::generate_job_id(SystemTime::now());
         let job = QueueJob::new(
             &id,
             sender.filter(|s| !s.is_empty()).unwrap_or("<>"),
             recipients,
             message.to_vec(),
-            crate::util::unix_now(),
+            now,
             self.policy,
         )
         .map_err(|_| QuarantineError::Invalid)?;
@@ -136,6 +161,34 @@ impl QuarantineStore {
             .publish(&job)
             .map_err(|_| QuarantineError::Unavailable)?;
         Ok(id)
+    }
+
+    fn lock_all(&self) -> Result<(std::sync::MutexGuard<'_, ()>, std::fs::File), QuarantineError> {
+        let guard = self.lock.lock().map_err(|_| QuarantineError::Unavailable)?;
+        let file = crate::util::lock_file(&self.spool.root().join(".quarantine.lock"))
+            .map_err(|_| QuarantineError::Unavailable)?;
+        Ok((guard, file))
+    }
+
+    fn spool_usage(&self) -> Result<(usize, u64), QuarantineError> {
+        let mut items = 0usize;
+        let mut bytes = 0u64;
+        let entries = std::fs::read_dir(self.spool.root().join("jobs"))
+            .map_err(|_| QuarantineError::Unavailable)?;
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            if name.to_str().is_none_or(|n| !n.ends_with(".job")) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                items = items.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+        Ok((items, bytes))
     }
 
     /// Newest first, at most `MAX_LIST`; `recipient` limits to messages held
@@ -224,7 +277,11 @@ impl QuarantineStore {
 
     /// Remove expired entries; returns how many were dropped.
     pub fn expire(&self, at: u64) -> Result<usize, QuarantineError> {
-        let _guard = self.lock.lock().map_err(|_| QuarantineError::Unavailable)?;
+        let _guard = self.lock_all()?;
+        self.expire_locked(at)
+    }
+
+    fn expire_locked(&self, at: u64) -> Result<usize, QuarantineError> {
         let listing = self
             .spool
             .list_heads(MAX_LIST, |job| job.expires_at <= at)
@@ -254,7 +311,7 @@ impl QuarantineStore {
         deliver: Option<&[u8]>,
         learn: Option<(&crate::spam_learn::Learner, &str)>,
     ) -> Result<(), QuarantineError> {
-        let _guard = self.lock.lock().map_err(|_| QuarantineError::Unavailable)?;
+        let _guard = self.lock_all()?;
         let mut job = self.load(id)?;
         let (taken, kept): (Vec<RecipientState>, Vec<RecipientState>) = job
             .recipients
@@ -564,14 +621,17 @@ fn preview(message: &[u8], fields: &[(String, String)]) -> serde_json::Value {
 /// Hourly retention sweep until `stop` fires.
 pub async fn expire_loop(
     store: Arc<QuarantineStore>,
+    mut lock: Option<crate::instance_lock::InstanceLock>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     loop {
-        let sweep = store.clone();
-        if let Ok(Err(_)) =
-            tokio::task::spawn_blocking(move || sweep.expire(crate::util::unix_now())).await
-        {
-            eprintln!("quarantine expiry sweep failed");
+        if crate::instance_lock::try_acquire(&mut lock).await {
+            let sweep = store.clone();
+            if let Ok(Err(_)) =
+                tokio::task::spawn_blocking(move || sweep.expire(crate::util::unix_now())).await
+            {
+                eprintln!("quarantine expiry sweep failed");
+            }
         }
         tokio::select! {
             changed = stop.changed() => {
@@ -1470,5 +1530,39 @@ mod tests {
         assert_eq!(held[0].held_at, 1_000 + MAX_LIST as u64);
         assert_eq!(held[0].subject, format!("n{MAX_LIST}"));
         assert_eq!(held[MAX_LIST - 1].held_at, 1_001);
+    }
+
+    #[test]
+    fn hold_enforces_item_and_byte_caps_after_expiring() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QuarantineStore::open(dir.path(), Arc::new(Queue::default())).unwrap();
+        let msg = b"Subject: s\r\n\r\nbody\r\n";
+        let now = crate::util::unix_now();
+        let expired = QueueJob::new(
+            "expired-0",
+            "<>",
+            vec![RecipientState::new("a@example.test").unwrap()],
+            msg.to_vec(),
+            now.saturating_sub(RETENTION_SECS + 10),
+            store.policy,
+        )
+        .unwrap();
+        store.spool.publish(&expired).unwrap();
+        // Item cap triggers expire once and frees room for the new message.
+        let id = store
+            .hold_with_limits(None, &["a@example.test".into()], msg, 1, 1024 * 1024)
+            .unwrap();
+        assert!(store.get(&id).is_ok());
+        assert_eq!(store.get("expired-0"), Err(QuarantineError::NotFound));
+        // Still full with live mail -> Unavailable.
+        assert_eq!(
+            store.hold_with_limits(None, &["a@example.test".into()], msg, 1, 1024 * 1024),
+            Err(QuarantineError::Unavailable)
+        );
+        // Byte cap triggers Unavailable too.
+        assert_eq!(
+            store.hold_with_limits(None, &["a@example.test".into()], msg, 10, 10),
+            Err(QuarantineError::Unavailable)
+        );
     }
 }

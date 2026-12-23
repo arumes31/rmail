@@ -4,12 +4,16 @@ use super::*;
 
 /// The mailbox address plus forward-only aliases (groups) that deliver to it.
 pub(crate) async fn identity_list(pool: &sqlx::PgPool, address: &str) -> Vec<String> {
+    let lower = address.to_ascii_lowercase();
     let mut list = vec![address.to_owned()];
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT m.address, m.redirect_to FROM rmail.admin_mailbox_list(NULL) m \
-         WHERE m.redirect_only AND NOT EXISTS (SELECT 1 FROM rmail.alias_expiry e \
-         WHERE e.address = m.address AND e.expires_at <= now())",
+        "SELECT address, redirect_to_legacy FROM rmail.identity_recipient_users \
+         WHERE redirect_only IS TRUE AND disabled IS NOT TRUE \
+           AND lower(redirect_to_legacy) LIKE '%' || $1 || '%' \
+           AND NOT EXISTS (SELECT 1 FROM rmail.alias_expiry e \
+                           WHERE e.address = lower(address) AND e.expires_at <= now())",
     )
+    .bind(&lower)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
@@ -17,8 +21,9 @@ pub(crate) async fn identity_list(pool: &sqlx::PgPool, address: &str) -> Vec<Str
         let delivers_here = targets
             .unwrap_or_default()
             .split(',')
-            .any(|t| t.trim().eq_ignore_ascii_case(address));
-        if delivers_here && !list.contains(&alias) {
+            .any(|t| t.trim().eq_ignore_ascii_case(&lower));
+        let alias = alias.to_ascii_lowercase();
+        if delivers_here && !list.iter().any(|a| a.eq_ignore_ascii_case(&alias)) {
             list.push(alias);
         }
     }

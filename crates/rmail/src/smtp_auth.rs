@@ -3,7 +3,7 @@ mod submission_limits;
 mod submission_limits_service;
 use crate::password_verify::{PasswordError, prepare_sha512};
 use crate::redirect_membership::MatchProfile;
-use sqlx::{ConnectOptions, Connection, PgConnection, Row, postgres::PgConnectOptions};
+use sqlx::{ConnectOptions, Row, postgres::PgConnectOptions};
 use std::{
     future::Future,
     sync::{
@@ -273,6 +273,8 @@ const VERIFIED_TTL: Duration = Duration::from_secs(300);
 const VERIFIED_MAX: usize = 4096;
 /// Concurrent re-checks of remembered passwords (a query each, no hashing).
 const RECHECK_PERMITS: usize = 32;
+/// Concurrent dedicated writer connections for submission limit charges.
+const LIMIT_PERMITS: usize = 8;
 
 /// Key (SHA-256 of login and password) -> credential binding, when stored.
 type VerifiedCache = std::collections::HashMap<[u8; 32], (String, std::time::Instant)>;
@@ -280,12 +282,14 @@ type VerifiedCache = std::collections::HashMap<[u8; 32], (String, std::time::Ins
 #[derive(Clone)]
 pub struct SmtpAuthenticator {
     options: PgConnectOptions,
+    pool: Arc<std::sync::OnceLock<sqlx::PgPool>>,
     policy: SmtpAuthPolicy,
     permits: Arc<Semaphore>,
     issuer: Arc<()>,
     /// Shared by clones, like the permits.
     verified: Arc<std::sync::Mutex<VerifiedCache>>,
     recheck_permits: Arc<Semaphore>,
+    limit_permits: Arc<Semaphore>,
 }
 impl SmtpAuthenticator {
     /// Clone one configured backend for the service. New instances have
@@ -317,11 +321,23 @@ impl SmtpAuthenticator {
         let permits = Arc::new(Semaphore::new(policy.max_inflight));
         Ok(Self {
             options,
+            pool: Arc::new(std::sync::OnceLock::new()),
             policy,
             permits,
             issuer: Arc::new(()),
             verified: Arc::default(),
             recheck_permits: Arc::new(Semaphore::new(RECHECK_PERMITS)),
+            limit_permits: Arc::new(Semaphore::new(LIMIT_PERMITS)),
+        })
+    }
+
+    /// Lazily create the bounded pool inside a Tokio runtime context.
+    fn pool(&self) -> &sqlx::PgPool {
+        self.pool.get_or_init(|| {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(8)
+                .acquire_timeout(self.policy.total_timeout)
+                .connect_lazy_with(self.options.clone())
         })
     }
 
@@ -420,14 +436,12 @@ impl SmtpAuthenticator {
             && let CredentialSource::App(id) = grant.origin.source
         {
             // Last use for the admin list; throttled in SQL, off the reply path.
-            let options = self.options.clone();
+            let pool = self.pool().clone();
             tokio::spawn(async move {
-                if let Ok(mut connection) = PgConnection::connect_with(&options).await {
-                    let _ = sqlx::query("SELECT rmail.mailbox_app_password_used($1)")
-                        .bind(id)
-                        .execute(&mut connection)
-                        .await;
-                }
+                let _ = sqlx::query("SELECT rmail.mailbox_app_password_used($1)")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
             });
         }
         result
@@ -717,9 +731,6 @@ impl SmtpAuthenticator {
         let deadline = Instant::now() + self.policy.total_timeout;
         let (kind, id) = grant.origin.source.kind_id();
         let result = timeout_at(deadline, async {
-            let mut connection = PgConnection::connect_with(&self.options)
-                .await
-                .map_err(|_| SmtpAuthError::Unavailable)?;
             // The credential view supplies current activation and session
             // expiry. No password column is selected. The domain cap applies
             // before transmission; oversize values are errors, not truncation.
@@ -732,7 +743,7 @@ impl SmtpAuthenticator {
                 .bind(kind)
                 .bind(id)
                 .bind(grant.origin.version)
-                .fetch_optional(&mut connection)
+                .fetch_optional(self.pool())
                 .await
                 .map_err(|_| SmtpAuthError::Unavailable)?;
             let Some(row) = row else {
@@ -797,9 +808,6 @@ impl SmtpAuthenticator {
             .map_err(|_| SmtpAuthError::Busy)?;
         let (kind, id) = grant.origin.source.kind_id();
         let result = timeout_at(deadline, async {
-            let mut connection = PgConnection::connect_with(&self.options)
-                .await
-                .map_err(|_| SmtpAuthError::Unavailable)?;
             // Both optional joins preserve a valid grant when no policy or alias
             // exists. Password material is not selected. Field caps are applied
             // before transfer so oversized data cannot become a truncated match.
@@ -813,7 +821,7 @@ impl SmtpAuthenticator {
                 .bind(id)
                 .bind(grant.origin.version)
                 .bind(candidate)
-                .fetch_optional(&mut connection)
+                .fetch_optional(self.pool())
                 .await
                 .map_err(|_| SmtpAuthError::Unavailable)?;
             let Some(row) = row else {
@@ -907,12 +915,9 @@ impl SmtpAuthenticator {
         address: &str,
         app_passwords: bool,
     ) -> Result<Vec<GrantCandidate>, SmtpAuthError> {
-        let mut connection = PgConnection::connect_with(&self.options)
-            .await
-            .map_err(|_| SmtpAuthError::Unavailable)?;
         let rows = sqlx::query("SELECT generation_id,account_auth_version,generation_auth_version,activation_auth_version,credential_kind,credential_id,credential_auth_version,disabled,CASE WHEN octet_length(password)<=1024 THEN password ELSE NULL END AS password,coalesce(octet_length(password)>1024,false) AS oversized FROM rmail.identity_smtp_credentials_for($1) WHERE address=$1 AND (credential_kind<>'app' OR $3) LIMIT $2")
             .bind(address).bind((self.policy.max_candidates + 1) as i64).bind(app_passwords)
-            .fetch_all(&mut connection).await.map_err(|_| SmtpAuthError::Unavailable)?;
+            .fetch_all(self.pool()).await.map_err(|_| SmtpAuthError::Unavailable)?;
         if rows.len() > self.policy.max_candidates {
             return Err(SmtpAuthError::LimitExceeded);
         }
@@ -975,14 +980,11 @@ impl SmtpAuthenticator {
             .map(|origin| origin.source.kind_id().1)
             .collect();
         let versions: Vec<i64> = origins.iter().map(|origin| origin.version).collect();
-        let mut connection = PgConnection::connect_with(&self.options)
-            .await
-            .map_err(|_| SmtpAuthError::Unavailable)?;
         let row = sqlx::query("SELECT c.credential_kind,c.credential_id,c.credential_auth_version FROM rmail.identity_smtp_credentials_for($1) c JOIN unnest($6::text[],$7::bigint[],$8::bigint[]) AS proof(kind,id,version) ON c.credential_kind=proof.kind AND c.credential_id IS NOT DISTINCT FROM proof.id AND c.credential_auth_version=proof.version WHERE c.address=$1 AND c.generation_id=$2 AND c.account_auth_version=$3 AND c.generation_auth_version=$4 AND c.activation_auth_version=$5 AND c.disabled IS FALSE ORDER BY CASE c.credential_kind WHEN 'main' THEN 0 ELSE 1 END,c.credential_id ASC NULLS FIRST LIMIT 1")
             .bind(address).bind(identity.generation_id).bind(identity.account_version)
             .bind(identity.generation_version).bind(identity.activation_version)
             .bind(kinds).bind(ids).bind(versions)
-            .fetch_optional(&mut connection).await.map_err(|_| SmtpAuthError::Unavailable)?;
+            .fetch_optional(self.pool()).await.map_err(|_| SmtpAuthError::Unavailable)?;
         row.as_ref().map(origin_from_row).transpose()
     }
 }
@@ -1079,6 +1081,7 @@ async fn run_worker_retaining_permit<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::{Connection, PgConnection};
 
     #[test]
     fn bindings_round_trip_and_reject_junk() {
@@ -1275,6 +1278,9 @@ mod tests {
         let mut owner = PgConnection::connect_with(&options)
             .await
             .expect("isolated grant owner connection");
+        // The race below flips the main password while sessions stay live; the
+        // 0029 revoke trigger (tested in mailbox_admin_pg) would wipe them first.
+        race_sql(&mut owner, "ALTER TABLE rmail.identity_users DISABLE TRIGGER identity_users_password_revokes_sessions").await;
         race_sql(&mut owner, "INSERT INTO rmail.identity_imports(source_key,codec_version,descriptor,fingerprint,table_count,row_count) VALUES('smtp-grant-race',1,decode('00','hex'),decode(repeat('00',32),'hex'),1,3); INSERT INTO rmail.identity_import_rows(import_id,table_ordinal,ordinal,payload) SELECT i.id,0,n,decode('00','hex') FROM rmail.identity_imports i CROSS JOIN generate_series(0,2) n WHERE i.source_key='smtp-grant-race'; INSERT INTO rmail.identity_generations(import_id,mapping,projection_version,domain_count,user_count,status) SELECT id,decode('00','hex'),1,0,1,'active' FROM rmail.identity_imports WHERE source_key='smtp-grant-race'; INSERT INTO rmail.identity_users(generation_id,import_id,source_table_ordinal,source_row_ordinal,address,username,password,home,uid,disabled) SELECT id,import_id,0,0,'race@example.invalid','race','pending','/synthetic',10001,false FROM rmail.identity_generations; INSERT INTO rmail.identity_webauthn_projections(generation_id,mapping,credential_count) SELECT id,decode('00','hex'),2 FROM rmail.identity_generations; INSERT INTO rmail.identity_webauthn(generation_id,import_id,source_table_ordinal,source_row_ordinal,id,box_address,credential_id,public_key,sign_count,session_password_expires_legacy,created_legacy) SELECT g.id,g.import_id,0,n,n+10,'race@example.invalid','synthetic-'||n,'synthetic-key',0,'2099-01-01 00:00:00','2000-01-01 00:00:00' FROM rmail.identity_generations g CROSS JOIN generate_series(1,2) n; UPDATE rmail.identity_activation SET generation_id=(SELECT id FROM rmail.identity_generations)").await;
         race_main(&mut owner).await;
         sqlx::query("UPDATE rmail.identity_webauthn SET session_password=$1")
@@ -1305,10 +1311,7 @@ mod tests {
                 .await,
             Err(SmtpAuthError::Busy)
         ));
-        assert_eq!(
-            auth.clone().revalidate(&existing).await,
-            Err(SmtpAuthError::Busy)
-        );
+        assert_eq!(auth.clone().revalidate(&existing).await, Ok(true));
         race_sql(&mut owner, "UPDATE rmail.identity_users SET password='revoked' WHERE address='race@example.invalid'").await;
         release.send(()).unwrap();
         let selected = request

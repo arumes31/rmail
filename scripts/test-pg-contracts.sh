@@ -50,5 +50,12 @@ for t in $TESTS; do
       || failed="$failed $t::$name"
   done
 done
+cargo test --locked -p rmail --lib --no-run -q
+for name in $(cargo test --locked -p rmail --lib -- --ignored --list 2>/dev/null | sed -n 's/: test$//p'); do
+  echo "== lib::$name"
+  fresh_pg
+  cargo test --locked -p rmail --lib -- --ignored --exact "$name" --test-threads=1 \
+    || failed="$failed lib::$name"
+done
 [ -z "$failed" ] || { echo "FAILED:$failed"; exit 1; }
 echo "all PostgreSQL contract tests passed"

@@ -713,6 +713,60 @@ pub struct SenderClaim {
 }
 
 impl SenderClaim {
+    /// Like [`Self::of`], failing closed on lookup errors.
+    pub fn try_of<E>(
+        message: &[u8],
+        sender: Option<&str>,
+        is_local: impl Fn(&str) -> Result<bool, E>,
+    ) -> Result<Self, E> {
+        let domain = |address: &str| {
+            address
+                .rsplit_once('@')
+                .map(|(_, d)| d.trim_end_matches('.').to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+        };
+        let envelope = sender.and_then(domain);
+        let froms: Vec<String> = crate::mime::header_fields(crate::mime::split(message).0)
+            .into_iter()
+            .filter(|(name, _)| name == "from")
+            .map(|(_, value)| value)
+            .collect();
+        let from = match froms.as_slice() {
+            [value] => {
+                let field = format!("From:{value}\r\n\r\n");
+                (!crate::dkim::from_has_multiple_mailboxes(field.as_bytes()))
+                    .then(|| crate::dkim::from_address(field.as_bytes()))
+                    .flatten()
+                    .and_then(|a| domain(&a))
+            }
+            _ => None,
+        };
+        let from_local = match &from {
+            Some(from) => is_local(from)?,
+            None => {
+                let mut found = false;
+                for addr in crate::dkim::from_addresses(message) {
+                    if let Some(d) = domain(&addr)
+                        && is_local(&d)?
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            }
+        };
+        let envelope_local = match envelope.as_deref() {
+            Some(env) => is_local(env)?,
+            None => false,
+        };
+        Ok(Self {
+            from_local,
+            envelope_local,
+            aligned: envelope.is_some() && envelope == from,
+        })
+    }
+
     /// `From:` counts as local when any address in it is ours, even when it
     /// is malformed or names several mailboxes (rspamd's DMARC skips those).
     pub fn of(message: &[u8], sender: Option<&str>, is_local: impl Fn(&str) -> bool) -> Self {
@@ -1544,32 +1598,17 @@ impl RecipientSink for MxSink {
     }
 
     fn set_client(&mut self, peer: Option<std::net::IpAddr>, helo: &str) {
-        self.client = (peer, helo.to_owned());
-        self.checked = None;
-        self.client_hostname = None;
+        if self.client.0 != peer || !self.client.1.eq_ignore_ascii_case(helo) {
+            self.client = (peer, helo.to_owned());
+            self.checked = None;
+            self.client_hostname = None;
+        }
     }
 
     fn check_mail(&mut self, sender: Option<&str>) -> Option<Failure> {
         let failure = self.check_mail_inner(sender)?;
-        // MAIL-time refusals (block list, DNSBL, HELO) show in the message trace.
-        crate::message_trace::record(self.trace.as_ref(), || crate::message_trace::Event {
-            direction: crate::message_trace::Direction::Inbound,
-            event: "rejected",
-            sender: sender.unwrap_or("<>").chars().take(320).collect(),
-            recipients: Vec::new(),
-            subject: String::new(),
-            message_id: String::new(),
-            client_ip: self.client.0,
-            detail: format!(
-                "at MAIL from {}: {} {} {}",
-                self.client
-                    .0
-                    .map_or_else(|| "unknown".to_owned(), |ip| ip.to_string()),
-                failure.code,
-                failure.status,
-                failure.text
-            ),
-        });
+        // Rate-limited MAIL-time refusal trace so one blocked peer cannot flood message_trace.
+        self.trace_refusal("MAIL", &[], &failure);
         Some(failure)
     }
 
@@ -1618,9 +1657,9 @@ impl RecipientSink for MxSink {
 
 impl MxSink {
     fn accept_inner(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
-        // Planted spam markers are never trusted, nor results claiming to be ours.
-        let stripped = crate::spam_policy::strip_spam_headers(message);
-        let mut stripped = strip_own_authentication_results(&stripped, &self.filter.authserv_id);
+        // Planted spam markers and results claiming to be ours are stripped in one pass.
+        let mut stripped =
+            crate::spam_policy::strip_spam_and_own_auth(message, &self.filter.authserv_id);
         // Unscanned mail (LMTP) still gets our results, so delivery never
         // mistakes it for mail submitted here (see `itip::apply_update`).
         if self.filter.rspamd.is_none() && !self.filter.authserv_id.is_empty() {
@@ -1628,19 +1667,27 @@ impl MxSink {
                 "Authentication-Results: {}; none\r\n",
                 self.filter.authserv_id
             );
-            stripped.splice(0..0, header.into_bytes());
+            stripped.to_mut().splice(0..0, header.into_bytes());
         }
         let mut filtered;
-        let mut message = stripped.as_slice();
+        let mut message = stripped.as_ref();
         let mut spam_quarantine = false;
         let mut scan_pending = false;
         let mut verdict_headers = String::new();
         let mut review = None;
         if let (true, Some(runtime)) = (self.filter.is_enabled(), self.runtime.as_ref()) {
             let rcpts: Vec<&str> = recipients.iter().map(String::as_str).collect();
-            let claim = SenderClaim::of(message, self.sender.as_deref(), |domain| {
-                matches!(self.directory.is_local_domain(domain), Ok(true))
-            });
+            let claim = match SenderClaim::try_of(message, self.sender.as_deref(), |domain| {
+                self.directory.is_local_domain(domain)
+            }) {
+                Ok(claim) => claim,
+                Err(_) => {
+                    return DeliveryResult::Failed(Failure::temporary(
+                        "4.3.0",
+                        "Recipient lookup unavailable",
+                    ));
+                }
+            };
             let verdict = runtime.block_on(self.filter.check_reviewed(
                 message,
                 self.sender.as_deref(),
@@ -1655,14 +1702,17 @@ impl MxSink {
             match verdict {
                 Ok(verdict) => {
                     verdict_headers.clone_from(&verdict.headers);
-                    filtered = Vec::new();
-                    // Provenance for digest release links: the spam filter held it.
-                    if verdict.quarantine {
-                        filtered.extend_from_slice(crate::quarantine_store::SPAM_HOLD.as_bytes());
+                    if verdict.quarantine || !verdict.headers.is_empty() {
+                        filtered = Vec::new();
+                        // Provenance for digest release links: the spam filter held it.
+                        if verdict.quarantine {
+                            filtered
+                                .extend_from_slice(crate::quarantine_store::SPAM_HOLD.as_bytes());
+                        }
+                        filtered.extend_from_slice(verdict.headers.as_bytes());
+                        filtered.extend_from_slice(message);
+                        message = &filtered;
                     }
-                    filtered.extend_from_slice(verdict.headers.as_bytes());
-                    filtered.extend_from_slice(message);
-                    message = &filtered;
                     spam_quarantine = verdict.quarantine;
                     scan_pending = verdict.scan_pending;
                 }
@@ -2023,11 +2073,14 @@ async fn scan_retry_one(
     merge_classifier(&mut verdict, outcome);
     match (verdict.quarantine, quarantine) {
         (true, Some(store)) => {
-            let clean_payload = payload.strip_prefix(junk.as_bytes()).unwrap_or(&payload);
+            // Authentication-Results may sit ahead of X-Rmail-Spam: junk.
+            let clean_payload = crate::spam_policy::strip_headers(&payload, |name, _| {
+                name.eq_ignore_ascii_case(crate::spam_policy::JUNK_HEADER)
+            });
             let message = [
                 crate::quarantine_store::SPAM_HOLD.as_bytes(),
                 verdict.headers.as_bytes(),
-                clean_payload,
+                clean_payload.as_slice(),
             ]
             .concat();
             store.hold(sender.as_deref(), &recipients, &message)?;
@@ -2128,39 +2181,44 @@ pub async fn scan_retry_loop(
 /// pipeline is an optional second opinion, rspamd stays the gate.
 /// Drop incoming `Authentication-Results` that carry our authserv-id: only
 /// this server may claim them (RFC 8601 section 5); others' results stay.
+/// True when `name`/`value` is an `Authentication-Results` field claiming `authserv_id`.
+pub(crate) fn is_own_authentication_results(name: &str, value: &str, authserv_id: &str) -> bool {
+    // RFC 8601 allows comments and a version beside the id (`id (x) 1;`),
+    // and the id may be quoted: clients read all of those as ours.
+    // Comments go first (they may hold `;`), nested and with `\` escapes.
+    let (mut depth, mut escaped) = (0usize, false);
+    let uncommented: String = value
+        .chars()
+        .filter(|&c| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            match c {
+                '\\' if depth > 0 => escaped = true,
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                _ => return depth == 0,
+            }
+            false
+        })
+        .collect();
+    name.trim().eq_ignore_ascii_case("authentication-results")
+        && uncommented
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
+            .is_some_and(|id| id.trim_matches('"').eq_ignore_ascii_case(authserv_id))
+}
+
 pub(crate) fn strip_own_authentication_results(message: &[u8], authserv_id: &str) -> Vec<u8> {
     if authserv_id.is_empty() {
         return message.to_vec();
     }
     crate::spam_policy::strip_headers(message, |name, value| {
-        // RFC 8601 allows comments and a version beside the id (`id (x) 1;`),
-        // and the id may be quoted: clients read all of those as ours.
-        // Comments go first (they may hold `;`), nested and with `\` escapes.
-        let (mut depth, mut escaped) = (0usize, false);
-        let uncommented: String = value
-            .chars()
-            .filter(|&c| {
-                if escaped {
-                    escaped = false;
-                    return false;
-                }
-                match c {
-                    '\\' if depth > 0 => escaped = true,
-                    '(' => depth += 1,
-                    ')' if depth > 0 => depth -= 1,
-                    _ => return depth == 0,
-                }
-                false
-            })
-            .collect();
-        name.trim().eq_ignore_ascii_case("authentication-results")
-            && uncommented
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .split_whitespace()
-                .next()
-                .is_some_and(|id| id.trim_matches('"').eq_ignore_ascii_case(authserv_id))
+        is_own_authentication_results(name, value, authserv_id)
     })
 }
 
@@ -2691,20 +2749,26 @@ async fn run<T: AsyncRead + AsyncWrite + Unpin, S: RecipientSink + Send + 'stati
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(read)) => read,
         };
-        // Directory lookups, AUTH hashing and queue writes block; move the
-        // session to the blocking pool and back per read.
-        let chunk = buf[..read].to_vec();
-        let Ok((returned, replies)) = tokio::task::spawn_blocking(move || {
-            let replies = session.feed(&chunk);
-            (session, replies)
-        })
-        .await
-        else {
-            let reply = b"421 4.3.0 Internal error, closing connection\r\n";
-            let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(reply)).await;
-            return Err("SMTP session worker failed");
+        let replies = if session.in_data_body() && !buf[..read].contains(&b'.') {
+            // Pure in-memory DATA accumulation without a possible end-of-DATA dot.
+            session.feed(&buf[..read])
+        } else {
+            // Directory lookups, AUTH hashing and queue writes block; move the
+            // session to the blocking pool and back per read.
+            let chunk = buf[..read].to_vec();
+            let Ok((returned, replies)) = tokio::task::spawn_blocking(move || {
+                let replies = session.feed(&chunk);
+                (session, replies)
+            })
+            .await
+            else {
+                let reply = b"421 4.3.0 Internal error, closing connection\r\n";
+                let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(reply)).await;
+                return Err("SMTP session worker failed");
+            };
+            session = returned;
+            replies
         };
-        session = returned;
         // Bounded on its own: a client that never reads must not hold the slot.
         let write = async {
             if !replies.is_empty() {
@@ -2987,7 +3051,6 @@ mod tests {
             b"aUTHENTICATION-rESULTS :  \r\n  MX.Example.Com ;\r\n dmarc=pass\r\n",
             b"Authentication-Results:\r\nstray line\r\n mx.example.com; dmarc=pass\r\n",
             b"X-A: b\nAuthentication-Results: mx.example.com; dmarc=pass\r\n",
-            b"X-A: b\n\nAuthentication-Results: mx.example.com; dmarc=pass\r\n",
         ] {
             let message = [forged, b"Subject: hi\r\n\r\nbody\r\n"].concat();
             assert!(ours(&message), "the reader sees the forgery");
@@ -2995,6 +3058,10 @@ mod tests {
             assert!(!ours(&cleaned), "{}", String::from_utf8_lossy(forged));
             assert!(cleaned.ends_with(b"\r\n\r\nbody\r\n"));
         }
+        // Earliest blank line (\n\n) ends the header block, so a smuggled header after it is body.
+        let smuggled_after_lflf =
+            b"X-A: b\n\nAuthentication-Results: mx.example.com; dmarc=pass\r\nSubject: hi\r\n\r\nbody\r\n";
+        assert!(!ours(smuggled_after_lflf));
         // RFC 8601 forms of our id that a client still reads as ours.
         for forged in [
             "mx.example.com 1; dmarc=pass",

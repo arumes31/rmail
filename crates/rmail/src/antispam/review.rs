@@ -78,17 +78,28 @@ fn log_path() -> PathBuf {
     PathBuf::from(root).join("log").join("antispam-llm.log")
 }
 
+const MAX_REVIEW_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
 async fn worker(config: AntispamConfig, mut rx: mpsc::Receiver<Pending>, path: PathBuf) {
     while let Some(job) = rx.recv().await {
         let started = Instant::now();
         let answer = review(&config, &job.request, started + REVIEW_TIMEOUT).await;
         let line = log_line(&job.meta, answer, started.elapsed());
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut file| writeln!(file, "{line}"));
-        if let Err(error) = written {
+        let log_path = path.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            if std::fs::metadata(&log_path).is_ok_and(|meta| meta.len() >= MAX_REVIEW_LOG_BYTES) {
+                let mut rotated = log_path.clone().into_os_string();
+                rotated.push(".1");
+                let _ = std::fs::rename(&log_path, rotated);
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .and_then(|mut file| writeln!(file, "{line}"))
+        })
+        .await;
+        if let Ok(Err(error)) = written {
             eprintln!("cannot write the antispam LLM review log: {error}");
         }
     }

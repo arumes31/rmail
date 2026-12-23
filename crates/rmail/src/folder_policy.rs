@@ -170,15 +170,21 @@ pub fn folder_id(root: &Path, folder: &str, create: bool) -> Option<String> {
         return None;
     }
     let id = crate::util::random_hex(16)?;
-    // Two first saves at once: the first file written wins.
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    let temp = dir.join(format!(".{ID_FILE}.{id}.tmp"));
+    // Stage, fsync, and hard-link atomically so concurrent startups never read an empty file.
+    let staged = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
-    {
-        use std::io::Write;
-        file.write_all(id.as_bytes()).ok()?;
+        .open(&temp)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(id.as_bytes())?;
+            file.sync_all()
+        });
+    if staged.is_ok() {
+        let _ = std::fs::hard_link(&temp, &path);
     }
+    let _ = std::fs::remove_file(&temp);
     read()
 }
 
@@ -461,9 +467,22 @@ async fn current_policies(
 pub async fn run(
     pool: sqlx::PgPool,
     mail_root: PathBuf,
+    mut lock: Option<crate::instance_lock::InstanceLock>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     loop {
+        let held = crate::instance_lock::try_acquire(&mut lock).await;
+        if !held {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return Ok(());
+                    }
+                }
+                _ = tokio::time::sleep(INTERVAL) => {}
+            }
+            continue;
+        }
         let keys: Result<Vec<String>, _> = sqlx::query_scalar(
             "SELECT key FROM rmail.server_settings \
              WHERE key LIKE 'user-prefs:%' \

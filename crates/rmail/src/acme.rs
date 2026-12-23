@@ -281,6 +281,7 @@ pub struct AcmeManager {
     issuing: tokio::sync::Mutex<()>,
     running: AtomicBool,
     trigger: tokio::sync::Notify,
+    instance_lock: tokio::sync::Mutex<Option<crate::instance_lock::InstanceLock>>,
 }
 
 impl AcmeManager {
@@ -318,7 +319,12 @@ impl AcmeManager {
             issuing: tokio::sync::Mutex::new(()),
             running: AtomicBool::new(false),
             trigger: tokio::sync::Notify::new(),
+            instance_lock: tokio::sync::Mutex::new(None),
         }))
+    }
+
+    pub async fn set_instance_lock(&self, lock: crate::instance_lock::InstanceLock) {
+        *self.instance_lock.lock().await = Some(lock);
     }
 
     /// In-memory http-01 tokens; merge `tokens().router()` into a plain HTTP router.
@@ -609,6 +615,17 @@ impl AcmeManager {
             if *stop.borrow() {
                 return Ok(());
             }
+            let held = {
+                let mut lock = self.instance_lock.lock().await;
+                crate::instance_lock::try_acquire(&mut lock).await
+            };
+            if !held {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    _ = stop.wait_for(|stop| *stop) => return Ok(()),
+                }
+                continue;
+            }
             let check = self.check(force);
             tokio::pin!(check);
             let outcome = tokio::select! {
@@ -653,8 +670,9 @@ impl AcmeManager {
     }
 }
 
-/// How long shutdown waits for a running ACME order to finish and clean up.
-const STOP_GRACE: Duration = Duration::from_secs(20);
+/// How long shutdown waits for a running ACME order to finish and clean up
+/// (kept inside `main.rs`'s 12s service shutdown timeout).
+const STOP_GRACE: Duration = Duration::from_secs(8);
 
 enum Cleanup {
     Token(String),

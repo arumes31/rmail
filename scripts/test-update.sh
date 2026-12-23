@@ -11,7 +11,7 @@ set -eu
 cd "$(dirname "$0")/.."
 unset RMAIL_BACKUPS BACKUP_AGE_RECIPIENT
 
-PG_IMAGE=postgres:18-bookworm@sha256:bbf83594798e144bff365a9c191c5d779f181fb3135902064ab8ff11918020fc
+PG_IMAGE=postgres:18-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
 hex() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
 ID=$(hex | cut -c1-8)
 P=rmail-updtest-$ID

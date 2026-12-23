@@ -101,62 +101,66 @@ pub fn execute(
                 return Err("invalid quota configuration".into());
             }
             let mut config = load_or_default(store)?;
+            let normalized = crate::maildir_sink::quota_address(address);
             config
                 .users
-                .retain(|(known, _)| !known.eq_ignore_ascii_case(address));
-            config.users.push((address.clone(), *limit));
+                .retain(|(known, _)| crate::maildir_sink::quota_address(known) != normalized);
+            config.users.push((normalized.clone(), *limit));
             config
                 .validate()
                 .map_err(|_| "invalid quota configuration")?;
             store
                 .save_config(&config)
                 .map_err(|error| error.to_string())?;
-            writeln!(out, "user {address} {limit}").map_err(|_| "write failed")?;
+            writeln!(out, "user {normalized} {limit}").map_err(|_| "write failed")?;
             Ok(())
         }
         QuotaCommand::RemoveUser { address } => {
             let mut config = load_or_default(store)?;
             let before = config.users.len();
+            let normalized = crate::maildir_sink::quota_address(address);
             config
                 .users
-                .retain(|(known, _)| !known.eq_ignore_ascii_case(address));
+                .retain(|(known, _)| crate::maildir_sink::quota_address(known) != normalized);
             if config.users.len() == before {
                 return Err(format!("no user quota for {address}"));
             }
             store
                 .save_config(&config)
                 .map_err(|error| error.to_string())?;
-            writeln!(out, "removed user {address}").map_err(|_| "write failed")?;
+            writeln!(out, "removed user {normalized}").map_err(|_| "write failed")?;
             Ok(())
         }
         QuotaCommand::SetDomain { domain, limit } => {
             let mut config = load_or_default(store)?;
+            let normalized = crate::maildir_sink::quota_domain(domain);
             config
                 .domains
-                .retain(|(known, _)| !known.eq_ignore_ascii_case(domain));
-            config.domains.push((domain.clone(), *limit));
+                .retain(|(known, _)| crate::maildir_sink::quota_domain(known) != normalized);
+            config.domains.push((normalized.clone(), *limit));
             config
                 .validate()
                 .map_err(|_| "invalid quota configuration")?;
             store
                 .save_config(&config)
                 .map_err(|error| error.to_string())?;
-            writeln!(out, "domain {domain} {limit}").map_err(|_| "write failed")?;
+            writeln!(out, "domain {normalized} {limit}").map_err(|_| "write failed")?;
             Ok(())
         }
         QuotaCommand::RemoveDomain { domain } => {
             let mut config = load_or_default(store)?;
             let before = config.domains.len();
+            let normalized = crate::maildir_sink::quota_domain(domain);
             config
                 .domains
-                .retain(|(known, _)| !known.eq_ignore_ascii_case(domain));
+                .retain(|(known, _)| crate::maildir_sink::quota_domain(known) != normalized);
             if config.domains.len() == before {
                 return Err(format!("no domain quota for {domain}"));
             }
             store
                 .save_config(&config)
                 .map_err(|error| error.to_string())?;
-            writeln!(out, "removed domain {domain}").map_err(|_| "write failed")?;
+            writeln!(out, "removed domain {normalized}").map_err(|_| "write failed")?;
             Ok(())
         }
         QuotaCommand::SetWarn { percent } => {
@@ -277,7 +281,7 @@ pub fn refresh_state(store: &QuotaStore, mail_root: &Path) -> Result<QuotaReport
     // CLI edits (`rmail quota set-user`) go live with the next refresh; the
     // edit lock keeps it from installing over a concurrent API save.
     let config = {
-        let _edit = crate::maildir_sink::quota_edit_lock();
+        let _edit = crate::maildir_sink::quota_edit_lock(store.root());
         let config = match store.load_config() {
             Ok(config) => config,
             Err(QuotaStoreError::Missing) => QuotaConfig::default(),
@@ -309,6 +313,7 @@ pub async fn refresh_loop(
     store_dir: PathBuf,
     mail_root: PathBuf,
     interval: Duration,
+    mut lock: Option<crate::instance_lock::InstanceLock>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
     validate_refresh_interval(interval).map_err(str::to_owned)?;
@@ -317,14 +322,22 @@ pub async fn refresh_loop(
         if *stop.borrow() {
             break;
         }
-        match refresh_state(&store, &mail_root) {
-            Ok(report) => eprintln!(
-                "quota state refreshed: users={} domains={} total={}",
-                report.users.len(),
-                report.domains.len(),
-                report.total_bytes
-            ),
-            Err(error) => eprintln!("quota state refresh failed: {error}"),
+        if crate::instance_lock::try_acquire(&mut lock).await {
+            let scanned = {
+                let store = store.clone();
+                let mail_root = mail_root.clone();
+                tokio::task::spawn_blocking(move || refresh_state(&store, &mail_root)).await
+            };
+            match scanned {
+                Ok(Ok(report)) => eprintln!(
+                    "quota state refreshed: users={} domains={} total={}",
+                    report.users.len(),
+                    report.domains.len(),
+                    report.total_bytes
+                ),
+                Ok(Err(error)) => eprintln!("quota state refresh failed: {error}"),
+                Err(_) => eprintln!("quota state refresh failed: task panicked"),
+            }
         }
         tokio::select! {
             changed = stop.changed() => {
@@ -364,7 +377,11 @@ pub async fn quota_notice_pass(
     queue: &(dyn crate::alias_forward::AliasForwarder + Send + Sync),
     hostname: &str,
 ) -> Result<usize, &'static str> {
-    let state = match store.load_state() {
+    let store_read = store.clone();
+    let state = match tokio::task::spawn_blocking(move || store_read.load_state())
+        .await
+        .map_err(|_| "quota state unreadable")?
+    {
         Ok(state) => state,
         Err(QuotaStoreError::Missing) => return Ok(0),
         Err(_) => return Err("quota state unreadable"),
@@ -448,22 +465,25 @@ pub async fn quota_notice_loop(
     queue: std::sync::Arc<dyn crate::alias_forward::AliasForwarder + Send + Sync>,
     wake: std::sync::Arc<tokio::sync::Notify>,
     hostname: String,
+    mut lock: Option<crate::instance_lock::InstanceLock>,
     mut stop: watch::Receiver<bool>,
-) {
+) -> Result<(), &'static str> {
     let Ok(store) = QuotaStore::open(&store_dir) else {
         eprintln!("quota notices off: QUOTA_STORE_DIR cannot be opened");
-        return;
+        return Ok(());
     };
     loop {
-        match quota_notice_pass(&store, &pool, queue.as_ref(), &hostname).await {
-            Ok(0) => {}
-            Ok(_) => wake.notify_one(),
-            Err(error) => eprintln!("quota notices skipped: {error}"),
+        if crate::instance_lock::try_acquire(&mut lock).await {
+            match quota_notice_pass(&store, &pool, queue.as_ref(), &hostname).await {
+                Ok(0) => {}
+                Ok(_) => wake.notify_one(),
+                Err(error) => eprintln!("quota notices skipped: {error}"),
+            }
         }
         tokio::select! {
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
-                    return;
+                    return Ok(());
                 }
             }
             _ = tokio::time::sleep(NOTICE_INTERVAL) => {}
@@ -545,6 +565,7 @@ mod tests {
             store.root().to_path_buf(),
             mail,
             MIN_REFRESH_INTERVAL,
+            None,
             stop_rx,
         ));
         let mut state = None;
@@ -580,6 +601,7 @@ mod tests {
                 store.root().to_path_buf(),
                 root.path().join("missing-mail"),
                 Duration::ZERO,
+                None,
                 stop_rx
             )
             .await
@@ -592,6 +614,7 @@ mod tests {
                 root.path().join("missing-store"),
                 root.path().join("missing-mail"),
                 MIN_REFRESH_INTERVAL,
+                None,
                 stop_rx
             )
             .await

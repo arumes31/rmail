@@ -5,7 +5,6 @@
 //! deterministic `name=value` document suitable for a stats socket or
 //! monitoring scrape. It performs no I/O and stores no message content.
 
-use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,29 +172,6 @@ impl DovecotStats {
     pub fn connection_guard(self: &std::sync::Arc<Self>, service: Service) -> ConnectionGuard {
         ConnectionGuard::open(self.clone(), service)
     }
-
-    /// Deterministic `name=value` document. Line count is fixed (11 per service
-    /// plus the total) so a caller can bound the socket write by construction.
-    pub fn render(&self) -> String {
-        let mut out = String::with_capacity(1024);
-        for service in Service::ALL {
-            let name = service.as_str();
-            let _ = writeln!(
-                out,
-                "{name}_connections={}\n{name}_open={}\n{name}_peak={}\n{name}_logins={}\n{name}_auth_success={}\n{name}_auth_failure={}\n{name}_delivered={}\n{name}_deferred={}\n{name}_rejected={}",
-                self.get(service, Counter::Connections),
-                self.open_connections(service),
-                self.peak_connections(service),
-                self.get(service, Counter::Logins),
-                self.get(service, Counter::AuthSuccess),
-                self.get(service, Counter::AuthFailure),
-                self.get(service, Counter::Delivered),
-                self.get(service, Counter::Deferred),
-                self.get(service, Counter::Rejected),
-            );
-        }
-        out
-    }
 }
 
 impl std::fmt::Debug for DovecotStats {
@@ -271,28 +247,6 @@ mod tests {
         assert_eq!(stats.peak_connections(Service::Lmtp), 1);
         assert_eq!(stats.open_connections(Service::Lmtp), 1);
         assert_eq!(stats.get(Service::Imap, Counter::Connections), 2);
-    }
-
-    #[test]
-    fn render_is_fixed_and_deterministic() {
-        let stats = DovecotStats::new();
-        stats.connection_opened(Service::Imap);
-        stats.increment(Service::Imap, Counter::Logins, 1);
-        stats.increment(Service::Imap, Counter::AuthFailure, 1);
-        stats.increment(Service::Lmtp, Counter::Delivered, 4);
-        let rendered = stats.render();
-        assert!(rendered.contains("imap_connections=1\n"), "{rendered}");
-        assert!(rendered.contains("imap_open=1\n"), "{rendered}");
-        assert!(rendered.contains("imap_peak=1\n"), "{rendered}");
-        assert!(rendered.contains("imap_logins=1\n"), "{rendered}");
-        assert!(rendered.contains("imap_auth_failure=1\n"), "{rendered}");
-        assert!(rendered.contains("lmtp_delivered=4\n"), "{rendered}");
-        assert!(rendered.contains("sieve_connections=0\n"), "{rendered}");
-        assert!(rendered.contains("sieve_rejected=0\n"), "{rendered}");
-        let lines = rendered.lines().count();
-        assert_eq!(lines, Service::ALL.len() * 9);
-        assert!(rendered.bytes().all(|byte| byte.is_ascii()));
-        assert!(rendered.len() < 4096);
     }
 
     #[test]

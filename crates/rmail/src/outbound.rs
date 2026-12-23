@@ -181,7 +181,7 @@ pub async fn plan_deliveries(
     })
 }
 
-async fn plan_domain(
+pub(crate) async fn plan_domain(
     domain: &str,
     resolver: &dyn DnsResolver,
     limits: OutboundLimits,

@@ -504,14 +504,6 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Handle::current().block_on(future)
 }
 
-fn or_null(map: Map<String, Value>) -> Value {
-    if map.is_empty() {
-        Value::Null
-    } else {
-        Value::Object(map)
-    }
-}
-
 /// The request's credential binding: push subscriptions are only seen by the
 /// credential that created them (RFC 8620 7.2.1). A webmail sign-in adds a
 /// line naming its session (a binding has no control characters), so the
@@ -594,7 +586,11 @@ type Row = (String, String, bool, String, Option<Vec<String>>, i64);
 pub(super) fn push_get(context: &mut Context, args: &Args) -> Result<Value, Value> {
     let pool = pool(context)?;
     let credential = credential(context)?;
-    let ids = ids_arg(args)?;
+    let ids = ids_arg(args)?.map(|ids| {
+        ids.into_iter()
+            .map(|id| super::resolve_id(context, &id))
+            .collect::<Vec<_>>()
+    });
     let properties = match args.get("properties") {
         None | Some(Value::Null) => PROPERTIES.iter().map(|p| (*p).to_owned()).collect(),
         Some(Value::Array(items)) => {
@@ -721,12 +717,12 @@ pub(super) fn push_set(context: &mut Context, args: &Args) -> Result<Value, Valu
         })
         .collect();
     Ok(json!({
-        "created": or_null(created),
-        "updated": or_null(updated),
+        "created": super::or_null(created),
+        "updated": super::or_null(updated),
         "destroyed": if gone.is_empty() { Value::Null } else { json!(gone) },
-        "notCreated": or_null(not_created),
-        "notUpdated": or_null(not_updated),
-        "notDestroyed": or_null(not_destroyed),
+        "notCreated": super::or_null(not_created),
+        "notUpdated": super::or_null(not_updated),
+        "notDestroyed": super::or_null(not_destroyed),
     }))
 }
 
@@ -1240,8 +1236,8 @@ async fn deliver(
             let _ = sqlx::query(
                 "UPDATE rmail.jmap_push_subscriptions
                  SET paused_until = clock_timestamp() + make_interval(secs => $3),
-                     pushed = CASE WHEN pushed = $2 THEN NULL ELSE pushed END
-                 WHERE id = $1",
+                     pushed = NULL
+                 WHERE id = $1 AND pushed = $2",
             )
             .bind(&id)
             .bind(&body)

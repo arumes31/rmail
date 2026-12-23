@@ -44,8 +44,9 @@ http-body-util = "0.1.5"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
 time = { version = "0.3.55", default-features = false, features = ["std"] }
 jiff = { version = "1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
-# Passkey (WebAuthn) sign-in; pure Rust crypto since 0.6 (no OpenSSL). No danger-* features.
-webauthn-rs = { version = "=0.6.3", default-features = false, features = ["conditional-ui"] }
+# Passkey (WebAuthn) sign-in; pure Rust crypto since 0.6 (no OpenSSL).
+# danger-allow-state-serialisation is used strictly for server-side single-use Postgres ceremony state (never sent to clients).
+webauthn-rs = { version = "=0.6.3", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"] }
 # QR codes for phone setup links, rendered as SVG on the server (no image crates).
 qrcode = { version = "=0.15.0", default-features = false, features = ["std", "svg"] }
 # IMAP COMPRESS=DEFLATE (RFC 4978): raw deflate, pure Rust backend (miniz_oxide), no C zlib.

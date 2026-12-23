@@ -27,13 +27,13 @@ use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 
 use crate::dns::DnsResolver;
-use crate::outbound::{DomainPlan, OutboundLimits, RecipientStatus, TlsPolicy, plan_deliveries};
+use crate::outbound::{DomainPlan, OutboundLimits, RecipientStatus, TlsPolicy};
 use crate::queue_spool::{QueueJob, RecipientOutcome, TLS_DEFERRAL_STATUS};
 
 pub const MAX_REPLY_BYTES: usize = 16 * 1024;
@@ -536,8 +536,10 @@ impl SmtpClient {
                         .transaction(&mut *stream, sender, recipients, message, deadline)
                         .await
                     {
-                        Ok(result) => {
-                            self.release(key, stream).await;
+                        Ok((result, reusable)) => {
+                            if reusable {
+                                self.release(key, stream).await;
+                            }
                             return DomainDelivery {
                                 target: Some(target.host.clone()),
                                 statuses: result,
@@ -579,8 +581,10 @@ impl SmtpClient {
                     .transaction(&mut *stream, sender, recipients, message, deadline)
                     .await
                 {
-                    Ok(result) => {
-                        self.release(pool_mode_key(&base, mode), stream).await;
+                    Ok((result, reusable)) => {
+                        if reusable {
+                            self.release(pool_mode_key(&base, mode), stream).await;
+                        }
                         return DomainDelivery {
                             target: Some(target.host.clone()),
                             statuses: result,
@@ -671,6 +675,7 @@ impl SmtpClient {
         let _ = self.read_reply(&mut *stream).await;
         result
             .map_err(reason)?
+            .0
             .pop()
             .ok_or_else(|| "no reply for the recipient".to_owned())
     }
@@ -897,6 +902,8 @@ impl SmtpClient {
         }
     }
 
+    /// Returns `(recipient_statuses, reusable)`. When the final reply fails or
+    /// times out, `reusable` is `false` so the desynchronized stream is dropped.
     async fn transaction<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
         &self,
         stream: &mut S,
@@ -904,7 +911,7 @@ impl SmtpClient {
         recipients: &[String],
         message: &[u8],
         deadline: Instant,
-    ) -> Result<Vec<RecipientStatus>, SessionFailure> {
+    ) -> Result<(Vec<RecipientStatus>, bool), SessionFailure> {
         use std::ops::ControlFlow;
         // Everything up to the final dot runs under the domain's deadline;
         // once the dot is out the peer may accept, so nothing cancels that.
@@ -913,16 +920,14 @@ impl SmtpClient {
                 ControlFlow::Break(statuses) => return Ok(ControlFlow::Break(statuses)),
                 ControlFlow::Continue(state) => state,
             };
-            let body = dot_stuffed(message, self.limits.max_message_bytes)?;
-            self.send(stream, &body[..body.len() - b".\r\n".len()])
-                .await?;
+            self.send_dot_stuffed(stream, message).await?;
             Ok(ControlFlow::Continue((statuses, accepted)))
         };
         let (mut statuses, accepted) =
             match tokio::time::timeout_at(deadline.into(), before_dot).await {
                 Err(_) => return Err(SessionFailure::Retryable(DEADLINE_STATUS.to_owned())),
                 Ok(Err(failure)) => return Err(failure),
-                Ok(Ok(ControlFlow::Break(statuses))) => return Ok(statuses),
+                Ok(Ok(ControlFlow::Break(statuses))) => return Ok((statuses, true)),
                 Ok(Ok(ControlFlow::Continue(state))) => state,
             };
         self.send(stream, b".\r\n").await?;
@@ -938,14 +943,17 @@ impl SmtpClient {
         {
             Ok(reply) => reply,
             Err(SessionFailure::Retryable(reason) | SessionFailure::Permanent(reason)) => {
-                return Ok(statuses
-                    .into_iter()
-                    .chain(statuses_for_accepted(
-                        &accepted,
-                        RecipientOutcome::Deferred,
-                        &reason,
-                    ))
-                    .collect());
+                return Ok((
+                    statuses
+                        .into_iter()
+                        .chain(statuses_for_accepted(
+                            &accepted,
+                            RecipientOutcome::Deferred,
+                            &reason,
+                        ))
+                        .collect(),
+                    false,
+                ));
             }
         };
         let (outcome, status) = match code {
@@ -961,7 +969,39 @@ impl SmtpClient {
         };
         statuses.extend(statuses_for_accepted(&accepted, outcome, &status));
         statuses.sort_by(|a, b| a.address.cmp(&b.address));
-        Ok(statuses)
+        Ok((statuses, true))
+    }
+
+    async fn send_dot_stuffed<S: AsyncWrite + Unpin + ?Sized>(
+        &self,
+        stream: &mut S,
+        message: &[u8],
+    ) -> Result<(), SessionFailure> {
+        if message.len() > self.limits.max_message_bytes {
+            return Err(SessionFailure::Permanent(
+                "5.3.4 message too large".to_owned(),
+            ));
+        }
+        let mut buf = Vec::with_capacity(WRITE_CHUNK_BYTES);
+        let mut line_start = true;
+        for &byte in message {
+            if line_start && byte == b'.' {
+                buf.push(b'.');
+            }
+            buf.push(byte);
+            line_start = byte == b'\n' || byte == b'\r';
+            if buf.len() >= WRITE_CHUNK_BYTES {
+                self.send(stream, &buf).await?;
+                buf.clear();
+            }
+        }
+        if !message.ends_with(b"\r\n") {
+            buf.extend_from_slice(b"\r\n");
+        }
+        if !buf.is_empty() {
+            self.send(stream, &buf).await?;
+        }
+        Ok(())
     }
 
     /// MAIL, RCPT and DATA. `Break` carries the final statuses when no
@@ -1139,21 +1179,58 @@ async fn deliver_job_within(
     tls: TlsPolicy,
     budget: Duration,
 ) -> Vec<RecipientStatus> {
-    let plan = match plan_deliveries(job, resolver, limits, tls).await {
-        Ok(plan) => plan,
-        Err(_) => {
-            return job
-                .recipients
-                .iter()
-                .map(|recipient| RecipientStatus {
-                    address: recipient.address.clone(),
-                    target: None,
-                    outcome: RecipientOutcome::Deferred,
-                    status: Some("4.4.1 outbound planning failed".to_owned()),
-                })
-                .collect();
+    if limits.validate().is_err() {
+        return job
+            .recipients
+            .iter()
+            .map(|recipient| RecipientStatus {
+                address: recipient.address.clone(),
+                target: None,
+                outcome: RecipientOutcome::Deferred,
+                status: Some("4.4.1 outbound planning failed".to_owned()),
+            })
+            .collect();
+    }
+    let mut domain_names: Vec<String> = Vec::new();
+    for recipient in &job.recipients {
+        let Some(domain) = recipient
+            .address
+            .rsplit_once('@')
+            .map(|(_, domain)| domain.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|domain| !domain.is_empty())
+        else {
+            continue;
+        };
+        if !domain_names.iter().any(|known| known == &domain) {
+            if domain_names.len() >= limits.max_domains {
+                return job
+                    .recipients
+                    .iter()
+                    .map(|recipient| RecipientStatus {
+                        address: recipient.address.clone(),
+                        target: None,
+                        outcome: RecipientOutcome::Deferred,
+                        status: Some("4.4.1 outbound planning failed".to_owned()),
+                    })
+                    .collect();
+            }
+            domain_names.push(domain);
         }
-    };
+    }
+    let mut domains = Vec::with_capacity(domain_names.len());
+    for name in domain_names {
+        // Avoid external MX/A/AAAA lookups for domains routed via a smarthost relay.
+        if client.route_for(&name).is_some() {
+            domains.push(DomainPlan {
+                domain: name,
+                targets: Vec::new(),
+                failure: None,
+            });
+        } else {
+            domains.push(crate::outbound::plan_domain(&name, resolver, limits).await);
+        }
+    }
+    let plan = crate::outbound::DeliveryPlan { tls, domains };
     let mut statuses = Vec::with_capacity(job.recipients.len());
     let budget_end = Instant::now() + budget;
     for domain in attempt_order(&plan.domains, job.attempts) {
@@ -1356,6 +1433,7 @@ fn mail_from_command(sender: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn dot_stuffed(message: &[u8], limit: usize) -> Result<Vec<u8>, SessionFailure> {
     if message.len() > limit {
         return Err(SessionFailure::Permanent(
@@ -1427,31 +1505,47 @@ async fn read_reply<S: AsyncRead + Unpin + ?Sized>(
     stream: &mut S,
     max_bytes: usize,
 ) -> Result<(u16, String), SessionFailure> {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    // SMTP replies are lockstep request/response, so buffering one reply never steals bytes from the next.
+    let mut reader = BufReader::new(stream);
     let mut total = 0usize;
     let mut code = None;
     let mut text = String::new();
     loop {
         let mut line = Vec::new();
         loop {
-            let mut byte = [0u8; 1];
-            let read = stream
-                .read(&mut byte)
+            let available = reader
+                .fill_buf()
                 .await
                 .map_err(|_| SessionFailure::Retryable("4.4.2 read failed".to_owned()))?;
-            if read == 0 {
+            if available.is_empty() {
                 return Err(SessionFailure::Retryable(
                     "4.4.2 connection closed".to_owned(),
                 ));
             }
-            total += 1;
-            if total > max_bytes {
-                return Err(SessionFailure::Retryable(
-                    "4.4.2 reply too large".to_owned(),
-                ));
-            }
-            line.push(byte[0]);
-            if line.ends_with(b"\r\n") {
-                break;
+            if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+                let take = nl + 1;
+                total += take;
+                if total > max_bytes {
+                    return Err(SessionFailure::Retryable(
+                        "4.4.2 reply too large".to_owned(),
+                    ));
+                }
+                line.extend_from_slice(&available[..take]);
+                reader.consume(take);
+                if line.ends_with(b"\r\n") {
+                    break;
+                }
+            } else {
+                let take = available.len();
+                total += take;
+                if total > max_bytes {
+                    return Err(SessionFailure::Retryable(
+                        "4.4.2 reply too large".to_owned(),
+                    ));
+                }
+                line.extend_from_slice(available);
+                reader.consume(take);
             }
         }
         if line.len() < 3 || !line[..3].iter().all(u8::is_ascii_digit) {
@@ -1496,7 +1590,7 @@ mod tests {
     use crate::outbound::{DomainFailure, DomainPlan, OutboundTarget};
     use crate::queue_spool::{QueuePolicy, RecipientState};
     use std::collections::BTreeMap;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     #[derive(Default)]
@@ -2074,7 +2168,7 @@ max_age: 600
             "mail.example.test",
             None,
             SmtpClientLimits {
-                io_timeout: Duration::from_millis(300),
+                io_timeout: Duration::from_millis(600),
                 ..SmtpClientLimits::default()
             },
         )
@@ -2084,18 +2178,18 @@ max_age: 600
             let mut buffer = vec![0u8; WRITE_CHUNK_BYTES];
             let mut total = 0;
             loop {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 match reader.read(&mut buffer).await.unwrap() {
                     0 => return total,
                     read => total += read,
                 }
             }
         });
-        // ~16 chunks at 50 ms each: well beyond one io_timeout in total.
-        let body = vec![b'x'; 16 * WRITE_CHUNK_BYTES];
+        // ~20 chunks at 40 ms each: beyond one io_timeout in total with CI headroom.
+        let body = vec![b'x'; 20 * WRITE_CHUNK_BYTES];
         let started = Instant::now();
         client.send(&mut writer, &body).await.unwrap();
-        assert!(started.elapsed() > Duration::from_millis(300));
+        assert!(started.elapsed() > Duration::from_millis(600));
         drop(writer);
         assert_eq!(drain.await.unwrap(), body.len());
 
@@ -3014,5 +3108,40 @@ max_age: 600
                 Some("4.7.0 STARTTLS refused 454")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_final_reply_drops_stream_instead_of_pooling() {
+        let client =
+            SmtpClient::new("mail.example.test", None, SmtpClientLimits::default()).unwrap();
+        let (mut cli, mut srv) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            // MAIL FROM
+            let _ = srv.read(&mut buf).await.unwrap();
+            srv.write_all(b"250 ok\r\n").await.unwrap();
+            // RCPT TO
+            let _ = srv.read(&mut buf).await.unwrap();
+            srv.write_all(b"250 ok\r\n").await.unwrap();
+            // DATA
+            let _ = srv.read(&mut buf).await.unwrap();
+            srv.write_all(b"354 go\r\n").await.unwrap();
+            // Body + final dot, then malformed reply.
+            let _ = srv.read(&mut buf).await.unwrap();
+            srv.write_all(b"GARBAGE\r\n").await.unwrap();
+        });
+        let (statuses, reusable) = client
+            .transaction(
+                &mut cli,
+                "a@example.org",
+                &["b@example.test".into()],
+                b"Subject: x\r\n\r\nhi\r\n",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(statuses[0].outcome, RecipientOutcome::Deferred);
+        assert!(!reusable);
     }
 }

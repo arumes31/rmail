@@ -452,13 +452,12 @@ fn display_name_mismatch(value: &str, address_domain: Option<&str>) -> bool {
     if !name.contains('@') {
         return false;
     }
-    let Some((_, display_domain)) = name.rsplit_once('@') else {
-        return false;
-    };
-    match normalize_domain(display_domain.trim_end_matches('>')) {
-        Some(display_domain) => display_domain != address_domain,
-        None => false,
-    }
+    name.split(|c: char| {
+        c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '"' | '\'' | ',' | ';')
+    })
+    .filter_map(|token| token.rsplit_once('@').map(|(_, domain)| domain))
+    .filter_map(normalize_domain)
+    .any(|display_domain| display_domain != address_domain)
 }
 
 fn host_is_shortener(host: &str) -> bool {
@@ -831,6 +830,14 @@ mod tests {
         assert!(display_name_mismatch(
             "\"spoof@evil.test\" <real@ok.test>",
             Some("ok.test")
+        ));
+        assert!(display_name_mismatch(
+            "\"support@paypal.com (Official)\" <phish@evil.test>",
+            Some("evil.test")
+        ));
+        assert!(display_name_mismatch(
+            "\"PayPal <billing@paypal.com> Support\" <phish@evil.test>",
+            Some("evil.test")
         ));
     }
 }

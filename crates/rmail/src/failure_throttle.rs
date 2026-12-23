@@ -254,8 +254,12 @@ impl FailureThrottle {
 
     /// The keys of one login with their limits.
     fn login_limits<'a>(&self, keys: &'a LoginKeys, now_ms: u64) -> Vec<(&'a str, u32)> {
+        self.login_limits_with_known(keys, self.known_client(keys, now_ms))
+    }
+
+    fn login_limits_with_known<'a>(&self, keys: &'a LoginKeys, known: bool) -> Vec<(&'a str, u32)> {
         // A known client still counts toward the account, but is not refused by it.
-        let cap = if self.known_client(keys, now_ms) {
+        let cap = if known {
             u32::MAX
         } else {
             self.max_failures().saturating_mul(ACCOUNT_CAP_FACTOR)
@@ -279,7 +283,15 @@ impl FailureThrottle {
         if self.banned(keys) {
             return Err(ThrottleError::Throttled);
         }
-        let limits = self.login_limits(keys, now_ms);
+        let mut known = self.known_client(keys, now_ms);
+        if !known && keys.client.is_some() && self.known_in_db(keys).await {
+            known = true;
+            let fingerprint = self.fingerprint(&keys.client_login);
+            if let Ok(mut slots) = self.known.lock() {
+                slots[fingerprint as usize % KNOWN_SLOTS] = (fingerprint, now_ms);
+            }
+        }
+        let limits = self.login_limits_with_known(keys, known);
         self.reserve_all(&limits, now_ms)?;
         match self.reserve_in_db(&limits).await {
             Some(false) => {
@@ -292,6 +304,27 @@ impl FailureThrottle {
             }
             None => Ok(()),
         }
+    }
+
+    async fn known_in_db(&self, keys: &LoginKeys) -> bool {
+        let Some(shared) = self.shared.get() else {
+            return false;
+        };
+        let hash = shared.key(&keys.client_login);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM rmail.login_known_clients \
+                 WHERE scope = $1 AND pair_hash = $2 AND expires_at > now())",
+            )
+            .bind(shared.namespace)
+            .bind(hash)
+            .fetch_one(&shared.pool),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false)
     }
 
     /// [`Self::reserve`] for one key, then in the shared counters when
@@ -402,6 +435,28 @@ impl FailureThrottle {
             let fingerprint = self.fingerprint(&keys.client_login);
             if let Ok(mut known) = self.known.lock() {
                 known[fingerprint as usize % KNOWN_SLOTS] = (fingerprint, now_ms);
+            }
+            if let Some(shared) = self.shared.get() {
+                let pool = shared.pool.clone();
+                let scope = shared.namespace;
+                let hash = shared.key(&keys.client_login);
+                let ttl_secs = i64::try_from(KNOWN_CLIENT_MS / 1000).unwrap_or(2_592_000);
+                shared.runtime.spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        sqlx::query(
+                            "INSERT INTO rmail.login_known_clients(scope, pair_hash, expires_at) \
+                             VALUES($1, $2, clock_timestamp() + make_interval(secs => $3)) \
+                             ON CONFLICT (scope, pair_hash) DO UPDATE \
+                             SET expires_at = EXCLUDED.expires_at",
+                        )
+                        .bind(scope)
+                        .bind(hash)
+                        .bind(ttl_secs)
+                        .execute(&pool),
+                    )
+                    .await;
+                });
             }
         }
         self.clear(&keys.client_login);

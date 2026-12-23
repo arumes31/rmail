@@ -322,13 +322,6 @@ body.adm {
   line-height: 16px;
 }
 
-.adm-pagehead__actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
-}
-
 /* List surface */
 .adm-toolbar {
   display: flex;
@@ -635,6 +628,8 @@ body.adm {
 }
 
 .adm-details__more {
+  display: flex;
+  gap: 8px;
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px solid var(--mt-border-light);
@@ -844,12 +839,6 @@ body.adm {
   color: var(--mt-text-tertiary);
   font-size: 10.5px;
   line-height: 14px;
-}
-
-.adm-field__readonly {
-  padding-top: 5px;
-  color: var(--mt-text-secondary);
-  font-size: 12px;
 }
 
 .adm-form__notice {
@@ -1076,11 +1065,6 @@ body.adm {
 
 .adm-form--dialog {
   border: 0;
-}
-
-.adm-details__more {
-  display: flex;
-  gap: 8px;
 }
 
 /* End-user quarantine page (/quarantine/) */

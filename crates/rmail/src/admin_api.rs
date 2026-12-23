@@ -69,6 +69,8 @@ pub struct AdminApiParts {
     pub tls: Option<Arc<TlsAdminState>>,
     /// Monitoring thresholds. `None` keeps the thresholds route absent.
     pub thresholds: Option<Thresholds>,
+    /// Optional pre-built thresholds state (shared with settings reload).
+    pub thresholds_state: Option<Arc<ThresholdsWebState>>,
     /// Where operator settings (thresholds) are kept; `None` keeps them in memory.
     pub settings_pool: Option<sqlx::PgPool>,
     /// Overview, maintenance mode and reloads. `None` keeps those routes absent.
@@ -128,7 +130,13 @@ pub fn router(parts: AdminApiParts) -> Result<Router, AdminApiError> {
         );
         router = router.merge(quarantine.router());
     }
-    if let Some(thresholds) = parts.thresholds {
+    if let Some(state) = parts.thresholds_state {
+        if parts.settings_pool.is_some() {
+            let loading = state.clone();
+            tokio::spawn(async move { loading.load().await });
+        }
+        router = router.merge(state.router());
+    } else if let Some(thresholds) = parts.thresholds {
         let mut state = ThresholdsWebState::new(
             parts.spool.clone(),
             parts.daily.clone(),
@@ -337,6 +345,7 @@ mod tests {
             connections: None,
             tls: None,
             thresholds: None,
+            thresholds_state: None,
             settings_pool: None,
             ops: None,
         }

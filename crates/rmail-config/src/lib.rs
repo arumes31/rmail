@@ -499,6 +499,17 @@ impl Config {
             None
         };
         let acme = acme::acme_config(&lookup, &mail_hostname, tls.as_ref(), npm_sync.is_some())?;
+        if let Some(bind) = acme.as_ref().and_then(|a| a.http_bind)
+            && bind.port() != 0
+            && binds
+                .iter()
+                .any(|(_, earlier)| earlier.as_ref() == Some(&bind))
+        {
+            return Err(error(
+                "ACME_HTTP_BIND",
+                "must differ from other active listener addresses",
+            ));
+        }
         Ok(Self {
             http_bind,
             health_bind,

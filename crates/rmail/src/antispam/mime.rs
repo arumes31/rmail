@@ -33,7 +33,7 @@ pub fn parts_from_message(message: &[u8], envelope: &Envelope<'_>) -> SnapshotPa
     };
     let first = |name: &str| values(name).into_iter().next();
 
-    let leaves = crate::mime::parts(message);
+    let (leaves, _) = crate::mime::parts_meta_text(message);
     // Every text part a client shows, not just the first: a harmless first
     // part, or a file name on the only one, must not hide the rest.
     let shown = crate::mime::shown_text_parts(message);
@@ -79,11 +79,11 @@ pub fn parts_from_message(message: &[u8], envelope: &Envelope<'_>) -> SnapshotPa
     };
     let attachments = leaves
         .iter()
-        .filter(|part| part.attachment)
-        .map(|part| AttachmentDescriptor {
+        .filter(|(part, _)| part.attachment)
+        .map(|(part, size)| AttachmentDescriptor {
             name: part.filename.clone().unwrap_or_default(),
             media_type: part.media_type.clone(),
-            size: part.body.len() as u64,
+            size: *size,
             sha256: None,
         })
         .collect();

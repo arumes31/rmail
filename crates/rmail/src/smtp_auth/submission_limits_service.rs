@@ -63,7 +63,7 @@ impl SmtpAuthenticator {
         }
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .recheck_permits
+            .limit_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SubmissionLimitError::Busy)?;
@@ -167,7 +167,7 @@ impl SmtpAuthenticator {
         }
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .recheck_permits
+            .limit_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SubmissionLimitError::Busy)?;
@@ -241,7 +241,7 @@ impl SmtpAuthenticator {
         }
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .recheck_permits
+            .limit_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SubmissionLimitError::Busy)?;
@@ -300,7 +300,7 @@ impl SmtpAuthenticator {
         }
         let deadline = Instant::now() + self.policy.total_timeout;
         let _permit = self
-            .recheck_permits
+            .limit_permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| SubmissionLimitError::Busy)?;

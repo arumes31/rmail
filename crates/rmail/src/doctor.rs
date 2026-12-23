@@ -132,8 +132,27 @@ pub async fn run(inputs: &Inputs) -> Vec<Finding> {
     findings.push(secrets(inputs.pool.as_ref()).await);
     findings.extend(tls(inputs).await);
     findings.extend(dns(inputs).await);
-    findings.extend(disks(inputs));
-    findings.push(backups(inputs.backup_dir.as_deref()));
+    let data_dir = inputs.data_dir.clone();
+    let backup_dir = inputs.backup_dir.clone();
+    let (disk_findings, backup_finding) = tokio::task::spawn_blocking(move || {
+        (
+            disks(&data_dir, backup_dir.as_deref()),
+            backups(backup_dir.as_deref()),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            vec![finding(
+                "Disk data",
+                "warn",
+                "the disk check did not finish",
+            )],
+            finding("Backups", "warn", "the backup check did not finish"),
+        )
+    });
+    findings.extend(disk_findings);
+    findings.push(backup_finding);
     findings.push(queue(inputs.queue.clone()).await);
     findings.extend(sidecars().await);
     findings.push(alerting(inputs.pool.as_ref()).await);
@@ -281,7 +300,7 @@ pub(crate) async fn hosted_domains(pool: &PgPool) -> Result<Vec<String>, ()> {
             "SELECT name FROM rmail.admin_domain_list() WHERE NOT coalesce(disabled, false)
              ORDER BY name LIMIT $1",
         )
-        .bind(MAX_DOMAINS)
+        .bind(MAX_DOMAINS + 1)
         .fetch_all(pool),
     )
     .await
@@ -312,7 +331,7 @@ async fn dns(inputs: &Inputs) -> Vec<Finding> {
         Ok(domains) if domains.is_empty() => {
             findings.push(finding("Domains", "warn", "no hosted domain").hint("Add a domain."))
         }
-        Ok(domains) if domains.len() as i64 >= MAX_DOMAINS => findings.push(
+        Ok(domains) if domains.len() as i64 > MAX_DOMAINS => findings.push(
             finding(
                 "Domains",
                 "warn",
@@ -323,7 +342,11 @@ async fn dns(inputs: &Inputs) -> Vec<Finding> {
         Ok(_) => {}
         Err(()) => findings.push(finding("Domains", "warn", "the domain list cannot be read")),
     }
-    for domain in domains.unwrap_or_default() {
+    for domain in domains
+        .unwrap_or_default()
+        .into_iter()
+        .take(MAX_DOMAINS as usize)
+    {
         let (health, dkim) = tokio::join!(
             crate::dns_health::evaluate_domain(dns, &domain),
             crate::setup_test::dkim_check(dns, &domain),
@@ -350,17 +373,15 @@ async fn dns(inputs: &Inputs) -> Vec<Finding> {
     findings
 }
 
-fn disks(inputs: &Inputs) -> Vec<Finding> {
+fn disks(data_dir: &Path, backup_dir: Option<&Path>) -> Vec<Finding> {
     let minimum = crate::ops_checks::min_free_bytes().unwrap_or(1 << 30);
-    let mut paths = vec![("Disk data", inputs.data_dir.clone())];
-    if let Some(dir) = &inputs.backup_dir {
-        paths.push(("Disk backups", dir.clone()));
+    let mut paths = vec![("Disk data", data_dir)];
+    if let Some(dir) = backup_dir {
+        paths.push(("Disk backups", dir));
     }
     paths
         .into_iter()
-        .map(|(name, path)| {
-            disk_finding(name, &path, crate::ops_checks::disk_report(&path, minimum))
-        })
+        .map(|(name, path)| disk_finding(name, path, crate::ops_checks::disk_report(path, minimum)))
         .collect()
 }
 
@@ -506,7 +527,11 @@ fn queue_finding(active: usize, deferred: usize, oldest: Option<u64>) -> Finding
 }
 
 async fn sidecars() -> Vec<Finding> {
-    let env = |key: &str| std::env::var(key).is_ok();
+    let env = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    };
     let probe = |name: &'static str, configured: bool, disabled: bool| async move {
         if disabled {
             return finding(name, "ok", "disabled");
@@ -586,16 +611,26 @@ fn secrets_finding(
 
 async fn alerting(pool: Option<&PgPool>) -> Finding {
     let stored = match pool {
-        Some(pool) => tokio::time::timeout(
+        Some(pool) => match tokio::time::timeout(
             DB_TIMEOUT,
-            crate::admin_settings::startup_setting(pool, crate::alerting::SETTINGS_KEY),
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT value FROM rmail.server_settings WHERE key = $1",
+            )
+            .bind(crate::alerting::SETTINGS_KEY)
+            .fetch_optional(pool),
         )
         .await
-        .ok()
-        .flatten(),
-        None => None,
+        {
+            Ok(Ok(value)) => Ok(value),
+            _ => Err(()),
+        },
+        None => Err(()),
     };
-    alerting_finding(stored.and_then(|v| serde_json::from_value(v).ok()))
+    match stored {
+        Ok(value) => alerting_finding(value.and_then(|v| serde_json::from_value(v).ok())),
+        Err(()) => finding("Alerting", "warn", "the alerting settings cannot be read")
+            .hint("Check database reachability and permissions."),
+    }
 }
 
 fn alerting_finding(settings: Option<crate::alerting::Settings>) -> Finding {

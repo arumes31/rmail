@@ -21,6 +21,7 @@
     publicKey.user.id = fromB64url(publicKey.user.id);
     for (const item of publicKey.excludeCredentials || []) item.id = fromB64url(item.id);
     const credential = await navigator.credentials.create({ publicKey });
+    if (!credential) throw Object.assign(new Error("No passkey returned."), { name: "NotAllowedError" });
     return {
       id: credential.id,
       rawId: toB64url(credential.rawId),
@@ -39,6 +40,7 @@
     publicKey.challenge = fromB64url(publicKey.challenge);
     for (const item of publicKey.allowCredentials || []) item.id = fromB64url(item.id);
     const credential = await navigator.credentials.get({ publicKey });
+    if (!credential) throw Object.assign(new Error("No passkey returned."), { name: "NotAllowedError" });
     const response = credential.response;
     return {
       id: credential.id,

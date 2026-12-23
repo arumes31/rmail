@@ -292,7 +292,11 @@ pub(super) fn account(context: &Context) -> Value {
 }
 
 pub(super) fn mailbox_get(context: &mut Context, args: &Args) -> MethodResult {
-    let ids = ids_arg(args)?;
+    let ids = ids_arg(args)?.map(|ids| {
+        ids.into_iter()
+            .map(|id| super::resolve_id(context, &id))
+            .collect::<Vec<_>>()
+    });
     let properties = properties_arg(args, "properties", MAILBOX_PROPERTIES)?;
     let (list, state, not_found) = mailboxes(&context.mailbox, ids.as_deref())?;
     let list: Vec<Value> = list
@@ -494,6 +498,9 @@ impl Candidate<'_> {
     fn header(&mut self) -> &[String; 4] {
         let (message, budget, spent) = (self.message, &mut *self.budget, &mut *self.spent);
         self.header.get_or_insert_with(|| {
+            if *spent {
+                return Default::default();
+            }
             let head = crate::webmail::head_of(message);
             if !charge(budget, spent, head.len() as u64) {
                 return Default::default();
@@ -533,7 +540,7 @@ impl Candidate<'_> {
     }
 }
 
-fn matches(filter: &Value, candidate: &mut Candidate) -> bool {
+fn matches(filter: &Value, candidate: &mut Candidate, created: &Map<String, Value>) -> bool {
     let Some(object) = filter.as_object() else {
         return false;
     };
@@ -542,7 +549,7 @@ fn matches(filter: &Value, candidate: &mut Candidate) -> bool {
         let mut results = conditions
             .into_iter()
             .flatten()
-            .map(|condition| matches(condition, candidate));
+            .map(|condition| matches(condition, candidate, created));
         return match operator {
             "AND" => results.all(|hit| hit),
             "OR" => results.any(|hit| hit),
@@ -550,10 +557,15 @@ fn matches(filter: &Value, candidate: &mut Candidate) -> bool {
         };
     }
     // The folder first: it needs no read at all.
-    if object
-        .get("inMailbox")
-        .is_some_and(|id| mailbox_id(candidate.folder) != id.as_str().unwrap_or_default())
-    {
+    if object.get("inMailbox").is_some_and(|id| {
+        let raw = id.as_str().unwrap_or_default();
+        let resolved = raw
+            .strip_prefix('#')
+            .and_then(|key| created.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or(raw);
+        mailbox_id(candidate.folder) != resolved
+    }) {
         return false;
     }
     object.iter().all(|(key, value)| {
@@ -618,6 +630,9 @@ pub(super) fn email_query(context: &mut Context, args: &Args) -> MethodResult {
     let mut hits: Vec<(u64, &String)> = Vec::new();
     let mut spent = false;
     for (id, (folder, message)) in &index.emails {
+        if spent {
+            break;
+        }
         let keep = filter.is_none_or(|filter| {
             let mut candidate = Candidate {
                 mailbox: &context.mailbox,
@@ -628,7 +643,7 @@ pub(super) fn email_query(context: &mut Context, args: &Args) -> MethodResult {
                 header: None,
                 text: None,
             };
-            matches(filter, &mut candidate)
+            matches(filter, &mut candidate, &context.created)
         });
         if keep {
             hits.push((arrival(message), id));
@@ -845,7 +860,11 @@ fn email_object(
         object["textBody"] = describe(&text_body);
         object["htmlBody"] = describe(&html_body);
         object["attachments"] = describe(&attachments);
-        object["hasAttachment"] = Value::Bool(parts.iter().any(crate::webmail::listed_attachment));
+        object["hasAttachment"] = Value::Bool(
+            attachments
+                .iter()
+                .any(|&i| parts[i].attachment || parts[i].content_id.is_none()),
+        );
         let preview = text_body.first().map_or_else(String::new, |&i| {
             let text = if parts[i].media_type == "text/html" {
                 crate::sieve_exec::html_text(&parts[i].text())
@@ -1074,7 +1093,7 @@ fn update_email(
             ("mailboxIds", None, _) => {
                 boxes = true_keys(value, "mailboxIds")?
                     .iter()
-                    .map(|id| mailbox_name(id).unwrap_or_default())
+                    .map(|id| mailbox_name(&super::resolve_id(context, id)).unwrap_or_default())
                     .collect();
             }
             ("keywords", Some(key), Value::Bool(true)) => {
@@ -1084,10 +1103,10 @@ fn update_email(
                 wanted.remove(&key.to_ascii_lowercase());
             }
             ("mailboxIds", Some(id), Value::Bool(true)) => {
-                boxes.insert(mailbox_name(&id).unwrap_or_default());
+                boxes.insert(mailbox_name(&super::resolve_id(context, &id)).unwrap_or_default());
             }
             ("mailboxIds", Some(id), Value::Null) => {
-                boxes.remove(&mailbox_name(&id).unwrap_or_default());
+                boxes.remove(&mailbox_name(&super::resolve_id(context, &id)).unwrap_or_default());
             }
             ("keywords" | "mailboxIds", Some(_), _) => {
                 return Err(set_error("invalidPatch", "expected true or null", &[path]));
@@ -1156,12 +1175,13 @@ fn update_email(
         done.push((update.mode, update.flags));
     }
     if result.is_ok() && target != folder {
-        result = crate::webmail::move_and_learn(
+        result = crate::webmail::move_and_learn_opts(
             &mut context.mailbox,
             context.learner.as_ref(),
             folder,
             &[message.uid],
             &target,
+            false,
         )
         .map(|_| ());
     }
@@ -1320,23 +1340,16 @@ pub(super) fn email_set(context: &mut Context, args: &Args) -> MethodResult {
         }
     }
     let new_state = index(&context.mailbox, &mut context.index)?.state.clone();
-    let or_null = |map: Map<String, Value>| {
-        if map.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(map)
-        }
-    };
     Ok(json!({
         "accountId": account(context),
         "oldState": old_state,
         "newState": new_state,
-        "created": or_null(created),
-        "updated": or_null(updated),
+        "created": super::or_null(created),
+        "updated": super::or_null(updated),
         "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-        "notCreated": or_null(not_created),
-        "notUpdated": or_null(not_updated),
-        "notDestroyed": or_null(not_destroyed),
+        "notCreated": super::or_null(not_created),
+        "notUpdated": super::or_null(not_updated),
+        "notDestroyed": super::or_null(not_destroyed),
     }))
 }
 

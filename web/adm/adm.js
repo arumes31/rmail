@@ -20,6 +20,7 @@
     "reporting/mailboxusage",
   ]);
   const domainSession = () => session.role === "domain";
+  const canWrite = () => session.role !== "viewer";
 
   const state = {
     route: "dashboard",
@@ -887,7 +888,7 @@
         }
       })
     );
-    form.appendChild(actions);
+    if (canWrite()) form.appendChild(actions);
     main.appendChild(form);
 
     const box = section("component reloads");
@@ -1281,27 +1282,32 @@
         : "{count} messages are removed from the queue and will not be delivered.";
       showConfirm("Delete queued messages?", t(message, { count: ids.length }), "Delete", () => bulkAction("/queue/bulk", action, ids));
     };
+    const visiblePicked = () => rows.filter(matchesSearch).filter((row) => picked.has(row.id)).map((row) => row.id);
     main.appendChild(
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "Retry now", icon: "Send", run: retry },
-          {
-            label: "Retry all",
-            icon: "SendMirrored",
-            run: async () => {
-              try {
-                const result = await api("/queue/retry-all", "POST");
-                toast(`${result.retried} message(s) will be retried now.`);
-                render();
-              } catch (error) {
-                handleError(error);
-              }
-            },
-          },
-          { label: "Remove", icon: "Delete", run: remove },
-          { label: "Retry selected", icon: "Send", run: () => bulk("retry", [...picked]) },
-          { label: "Delete selected", icon: "Delete", run: () => bulk("delete", [...picked]) },
+          ...(canWrite()
+            ? [
+                { label: "Retry now", icon: "Send", run: retry },
+                {
+                  label: "Retry all",
+                  icon: "SendMirrored",
+                  run: async () => {
+                    try {
+                      const result = await api("/queue/retry-all", "POST");
+                      toast(`${result.retried} message(s) will be retried now.`);
+                      render();
+                    } catch (error) {
+                      handleError(error);
+                    }
+                  },
+                },
+                { label: "Remove", icon: "Delete", run: remove },
+                { label: "Retry selected", icon: "Send", run: () => bulk("retry", visiblePicked()) },
+                { label: "Delete selected", icon: "Delete", run: () => bulk("delete", visiblePicked()) },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -1421,11 +1427,15 @@
     };
     const actions = [
       { label: "Refresh", icon: "Refresh", run: render },
-      { label: "Release", icon: "MailForward", run: act("release", "Release messages?", "{count} messages are delivered to their recipients.", "Release", false) },
-      { label: "Delete", icon: "Delete", run: act("delete", "Delete held messages?", "{count} messages are deleted permanently.", "Delete", true) },
+      ...(canWrite()
+        ? [
+            { label: "Release", icon: "MailForward", run: act("release", "Release messages?", "{count} messages are delivered to their recipients.", "Release", false) },
+            { label: "Delete", icon: "Delete", run: act("delete", "Delete held messages?", "{count} messages are deleted permanently.", "Delete", true) },
+          ]
+        : []),
     ];
     // Allow entries are admin-wide, so domain admins do not get this action.
-    if (!domainSession()) {
+    if (canWrite() && !domainSession()) {
       actions.push({
         label: "Release and allow sender",
         icon: "CheckMark",
@@ -1532,10 +1542,14 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "New", icon: "Add", run: () => ruleDialog() },
-          { label: "From template", icon: "Copy", run: () => templateDialog(data.templates || []) },
-          { label: "Edit", icon: "Edit", run: () => (selected() ? ruleDialog(selected().rule) : toast("Select a rule first.", "warning")) },
-          { label: "Delete", icon: "Delete", run: remove },
+          ...(canWrite()
+            ? [
+                { label: "New", icon: "Add", run: () => ruleDialog() },
+                { label: "From template", icon: "Copy", run: () => templateDialog(data.templates || []) },
+                { label: "Edit", icon: "Edit", run: () => (selected() ? ruleDialog(selected().rule) : toast("Select a rule first.", "warning")) },
+                { label: "Delete", icon: "Delete", run: remove },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -1639,7 +1653,7 @@
         }
       })
     );
-    panel.appendChild(actions);
+    if (canWrite()) panel.appendChild(actions);
     return panel;
   }
 
@@ -1820,8 +1834,12 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "New", icon: "Add", run: listDialog },
-          { label: "Remove", icon: "Delete", run: remove },
+          ...(canWrite()
+            ? [
+                { label: "New", icon: "Add", run: listDialog },
+                { label: "Remove", icon: "Delete", run: remove },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -1923,7 +1941,7 @@
         }
       })
     );
-    form.appendChild(actions);
+    if (canWrite()) form.appendChild(actions);
     main.appendChild(form);
     main.appendChild(await spamDomainPanel(current));
     main.appendChild(await greylistPanel());
@@ -1943,7 +1961,7 @@
     form.appendChild(node("div", "adm-form__notice", t("The first message from an unknown sending network to a recipient is deferred (451); real mail servers retry and get through, most spam bots do not. Allow-listed IP addresses and private networks are never delayed.")));
     const enabled = checkbox(form, "Greylist new senders", data.enabled);
     const delay = field(form, "Delay (seconds)", input("number", String(data.delay_secs)), "30 to 3600; 300 is common.");
-    form.appendChild(node("div", "adm-form__notice", `Remembered now: ${data.passed} passed and ${data.pending} waiting sender/recipient pairs, ${data.networks} known networks.`));
+    form.appendChild(node("div", "adm-form__notice", t("Remembered now: {passed} passed and {pending} waiting sender/recipient pairs, {networks} known networks.", { passed: data.passed, pending: data.pending, networks: data.networks })));
     const actions = node("div", "adm-form__actions");
     actions.appendChild(
       button("Save", "mt-btn mt-btn--primary", async () => {
@@ -1956,7 +1974,7 @@
         }
       })
     );
-    form.appendChild(actions);
+    if (canWrite()) form.appendChild(actions);
     panel.appendChild(form);
     return panel;
   }
@@ -2028,7 +2046,7 @@
     };
     const actions = node("div", "adm-form__actions");
     actions.append(button("Add or change domain", "mt-btn", edit), button("Remove domain", "mt-btn", removeDialog));
-    panel.appendChild(actions);
+    if (canWrite()) panel.appendChild(actions);
     return panel;
   }
 
@@ -2069,9 +2087,13 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "New key", icon: "Add", run: () => dkimDialog(selected()) },
-          { label: "Activate", icon: "CheckMark", run: activate },
-          { label: "Delete", icon: "Delete", run: remove },
+          ...(canWrite()
+            ? [
+                { label: "New key", icon: "Add", run: () => dkimDialog(selected()) },
+                { label: "Activate", icon: "CheckMark", run: activate },
+                { label: "Delete", icon: "Delete", run: remove },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -2131,9 +2153,9 @@
     };
     const domainActions = [
       { label: "Refresh", icon: "Refresh", run: render },
-      ...(!domainSession() ? [{ label: "New", icon: "Add", run: () => domainDialog() }] : []),
-      { label: "Edit", icon: "Edit", run: () => (selected() ? domainDialog(selected()) : toast("Select a domain first.", "warning")) },
-      ...(!domainSession() ? [{ label: "Remove", icon: "Delete", run: remove }] : []),
+      ...(canWrite() && !domainSession() ? [{ label: "New", icon: "Add", run: () => domainDialog() }] : []),
+      ...(canWrite() ? [{ label: "Edit", icon: "Edit", run: () => (selected() ? domainDialog(selected()) : toast("Select a domain first.", "warning")) }] : []),
+      ...(canWrite() && !domainSession() ? [{ label: "Remove", icon: "Delete", run: remove }] : []),
     ];
     main.appendChild(toolbar(domainActions, true, () => view.update()));
     const view = listView(
@@ -2196,7 +2218,9 @@
     const wrapper = node("div", "adm-form adm-form--dialog");
     const name = field(wrapper, "Domain", input("text", row ? row.name : ""));
     name.readOnly = Boolean(row);
-    const disabled = checkbox(wrapper, "Disabled (reject mail for this domain)", row ? row.domain.disabled : false);
+    const disabled = !(row && domainSession())
+      ? checkbox(wrapper, "Disabled (reject mail for this domain)", row ? row.domain.disabled : false)
+      : null;
     const catchAll = field(wrapper, "Catch-all address", input("email", row ? row.domain.catch_all || "" : ""), "Mail to unknown addresses of this domain goes here. Leave empty to reject it.");
     showDialog({
       title: row ? `Edit ${row.name}` : "New accepted domain",
@@ -2208,7 +2232,7 @@
           return false;
         }
         try {
-          if (!(row && domainSession())) {
+          if (!(row && domainSession()) && disabled) {
             await api("/domains", "POST", { name: name.value.trim(), disabled: disabled.checked });
           }
           const previous = row ? row.domain.catch_all || "" : "";
@@ -2561,19 +2585,23 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "New", icon: "Add", run: () => mailboxDialog() },
           { label: "Open", icon: "View", run: open },
-          { label: "Edit", icon: "Edit", run: () => (selected() ? mailboxDialog(selected()) : toast("Select a mailbox first.", "warning")) },
-          { label: "Enable", icon: "CheckMark", run: need(setState(false)) },
-          { label: "Disable", icon: "Blocked", run: need(setState(true)) },
-          { label: "Set quota", icon: "Database", run: need(setQuota) },
-          { label: "Add to group", icon: "Group", run: need(addToGroup) },
-          { label: "Delete", icon: "Delete", run: need(remove) },
-          { label: "Sign out everywhere", icon: "SignOut", run: () => (selected() ? signOutEverywhere(selected().address) : toast("Select a mailbox first.", "warning")) },
-          ...(!domainSession()
+          ...(canWrite()
             ? [
-                { label: "Empty", icon: "Archive", run: empty },
-                { label: "Import CSV", icon: "Upload", run: importDialog },
+                { label: "New", icon: "Add", run: () => mailboxDialog() },
+                { label: "Edit", icon: "Edit", run: () => (selected() ? mailboxDialog(selected()) : toast("Select a mailbox first.", "warning")) },
+                { label: "Enable", icon: "CheckMark", run: need(setState(false)) },
+                { label: "Disable", icon: "Blocked", run: need(setState(true)) },
+                { label: "Set quota", icon: "Database", run: need(setQuota) },
+                { label: "Add to group", icon: "Group", run: need(addToGroup) },
+                { label: "Delete", icon: "Delete", run: need(remove) },
+                { label: "Sign out everywhere", icon: "SignOut", run: () => (selected() ? signOutEverywhere(selected().address) : toast("Select a mailbox first.", "warning")) },
+                ...(!domainSession()
+                  ? [
+                      { label: "Empty", icon: "Archive", run: empty },
+                      { label: "Import CSV", icon: "Upload", run: importDialog },
+                    ]
+                  : []),
               ]
             : []),
         ],
@@ -2594,7 +2622,7 @@
       (row, pane) => {
         pane.textContent = "";
         detailHead(pane, row.name, row.address, row.state);
-        const used = usage.get(row.address);
+        const used = usage.get(String(row.address).toLowerCase());
         detailSection(pane, "mailbox", [
           ["Type", row.type],
           ["Forwards to", row.box.redirect_to || "-"],
@@ -2618,13 +2646,17 @@
     const path = `/mailboxes/${encodeURIComponent(address)}`;
     const [detail, usage] = await Promise.all([api(`${path}/detail`), quotaUsage()]);
     const box = detail.mailbox;
-    const used = usage.get(address);
+    const used = usage.get(String(address).toLowerCase());
     main.appendChild(
       toolbar([
         { label: "Back to mailboxes", icon: "ChevronLeft", run: () => { state.mailbox = null; render(); } },
         { label: "Refresh", icon: "Refresh", run: render },
-        { label: "Edit", icon: "Edit", run: () => mailboxDialog({ address, box }) },
-        { label: "Sign out everywhere", icon: "SignOut", run: () => signOutEverywhere(address) },
+        ...(canWrite()
+          ? [
+              { label: "Edit", icon: "Edit", run: () => mailboxDialog({ address, box }) },
+              { label: "Sign out everywhere", icon: "SignOut", run: () => signOutEverywhere(address) },
+            ]
+          : []),
         ...(session.role === "admin" && !box.disabled && !box.redirect_only
           ? [{ label: "Sign in as this user", icon: "Contact", run: () => impersonate(address) }]
           : []),
@@ -2668,7 +2700,7 @@
       ["Devices", async (pane) => {
         if (domainSession()) return adminOnly(pane);
         const data = await api("/mobile/devices").catch(() => null);
-        const devices = ((data && data.devices) || []).filter((d) => String(d.address).toLowerCase() === address);
+        const devices = ((data && data.devices) || []).filter((d) => String(d.address).toLowerCase() === address.toLowerCase());
         if (!devices.length) return note(pane, "No phone or tablet syncs this mailbox over ActiveSync.");
         pane.appendChild(buildTable(
           [{ key: "device", label: "Device" }, { key: "type", label: "Type" }, { key: "lastSeen", label: "Last sync" }, { key: "state", label: "State", status: true }],
@@ -2682,7 +2714,7 @@
       ["Sign-ins", async (pane) => {
         if (domainSession()) return adminOnly(pane);
         const data = await api("/logins").catch(() => null);
-        const records = ((data && data.records) || []).filter((r) => String(r.user).toLowerCase() === address);
+        const records = ((data && data.records) || []).filter((r) => String(r.user).toLowerCase() === address.toLowerCase());
         note(pane, "IMAP and ManageSieve sign-ins since the last restart.");
         if (!records.length) return;
         pane.appendChild(buildTable(
@@ -2695,31 +2727,36 @@
         if (box.redirect_only) return note(pane, "Forward-only addresses have no mailbox to share.");
         for (const member of detail.shares) {
           const row = node("div", "adm-details__field");
-          row.append(node("div", "adm-details__value", member), button("Remove", "mt-btn", async () => {
+          row.append(node("div", "adm-details__value", member));
+          if (canWrite()) {
+            row.appendChild(button("Remove", "mt-btn", async () => {
+              try {
+                await api(`${path}/shares/${encodeURIComponent(member)}`, "DELETE");
+                toast("Access removed.");
+                render();
+              } catch (error) {
+                handleError(error);
+              }
+            }));
+          }
+          pane.appendChild(row);
+        }
+        if (canWrite()) {
+          const form = node("div", "adm-form");
+          const member = field(form, "Give access to", input("email", ""), "Address of another mailbox.");
+          const actions = node("div", "adm-form__actions");
+          actions.appendChild(button("Grant access", "mt-btn mt-btn--primary", async () => {
             try {
-              await api(`${path}/shares/${encodeURIComponent(member)}`, "DELETE");
-              toast("Access removed.");
+              await api(`${path}/shares`, "POST", { member: member.value.trim() });
+              toast("Access granted.");
               render();
             } catch (error) {
               handleError(error);
             }
           }));
-          pane.appendChild(row);
+          form.appendChild(actions);
+          pane.appendChild(form);
         }
-        const form = node("div", "adm-form");
-        const member = field(form, "Give access to", input("email", ""), "Address of another mailbox.");
-        const actions = node("div", "adm-form__actions");
-        actions.appendChild(button("Grant access", "mt-btn mt-btn--primary", async () => {
-          try {
-            await api(`${path}/shares`, "POST", { member: member.value.trim() });
-            toast("Access granted.");
-            render();
-          } catch (error) {
-            handleError(error);
-          }
-        }));
-        form.appendChild(actions);
-        pane.appendChild(form);
         if (detail.can_open.length) detailSection(pane, "this mailbox can open", detail.can_open.map((name) => ["", name]));
       }],
       ["App passwords", async (pane) => {
@@ -2731,37 +2768,42 @@
           for (const entry of list) {
             const row = node("div", "adm-details__field");
             const info = t("{name} - created {created}, last used {used}", { name: entry.name, created: fmtTime(entry.created), used: entry.last_used ? fmtTime(entry.last_used) : t("never") });
-            row.append(node("div", "adm-details__value", info), button("Revoke", "mt-btn", () => {
-              showConfirm("Revoke app password?", t("The app using \"{name}\" stops signing in.", { name: entry.name }), "Revoke", async () => {
-                try {
-                  await api(`${path}/app-passwords/${entry.id}`, "DELETE");
-                  toast("App password revoked.");
-                  render();
-                } catch (error) {
-                  handleError(error);
-                  return false;
-                }
-              });
-            }));
+            row.append(node("div", "adm-details__value", info));
+            if (canWrite()) {
+              row.appendChild(button("Revoke", "mt-btn", () => {
+                showConfirm("Revoke app password?", t("The app using \"{name}\" stops signing in.", { name: entry.name }), "Revoke", async () => {
+                  try {
+                    await api(`${path}/app-passwords/${entry.id}`, "DELETE");
+                    toast("App password revoked.");
+                    render();
+                  } catch (error) {
+                    handleError(error);
+                    return false;
+                  }
+                });
+              }));
+            }
             pane.appendChild(row);
           }
         } else {
           note(pane, "No app passwords.");
         }
-        const form = node("div", "adm-form");
-        const name = field(form, "Name", input("text", ""), "Which app or device it is for, for example \"phone\".");
-        const actions = node("div", "adm-form__actions");
-        actions.appendChild(button("Create app password", "mt-btn mt-btn--primary", async () => {
-          try {
-            const result = await api(`${path}/app-passwords`, "POST", { name: name.value.trim() });
-            showConfirm("Copy the app password now", t("{password}\n\nEnter it in the app instead of the mailbox password. It will not be shown again.", { password: result.password }), "Done", () => true, false);
-            render();
-          } catch (error) {
-            handleError(error);
-          }
-        }));
-        form.appendChild(actions);
-        pane.appendChild(form);
+        if (canWrite()) {
+          const form = node("div", "adm-form");
+          const name = field(form, "Name", input("text", ""), "Which app or device it is for, for example \"phone\".");
+          const actions = node("div", "adm-form__actions");
+          actions.appendChild(button("Create app password", "mt-btn mt-btn--primary", async () => {
+            try {
+              const result = await api(`${path}/app-passwords`, "POST", { name: name.value.trim() });
+              showConfirm("Copy the app password now", t("{password}\n\nEnter it in the app instead of the mailbox password. It will not be shown again.", { password: result.password }), "Done", () => true, false);
+              render();
+            } catch (error) {
+              handleError(error);
+            }
+          }));
+          form.appendChild(actions);
+          pane.appendChild(form);
+        }
       }],
     ];
     const bar = node("div", "adm-secnav");
@@ -2877,7 +2919,7 @@
     });
     const actions = node("div", "adm-form__actions");
     actions.appendChild(save);
-    form.appendChild(actions);
+    if (canWrite()) form.appendChild(actions);
     main.appendChild(form);
   }
 
@@ -2943,7 +2985,7 @@
     const days = document.createElement("select");
     days.className = "mt-select";
     for (const value of ["1", "7", "14", "30"]) {
-      const option = node("option", "", `${value} day${value === "1" ? "" : "s"}`);
+      const option = node("option", "", t(value === "1" ? "{count} day" : "{count} days", { count: value }));
       option.value = value;
       option.selected = value === traceFilter.days;
       days.appendChild(option);
@@ -3245,7 +3287,7 @@
         else handleError(error);
       }
     });
-    form.appendChild(save);
+    if (canWrite()) form.appendChild(save);
     panel.appendChild(form);
     return panel;
   }
@@ -3432,7 +3474,7 @@
       }
     });
     actions.append(test, result);
-    form.appendChild(actions);
+    if (canWrite()) form.appendChild(actions);
     main.appendChild(form);
   }
 
@@ -3445,7 +3487,7 @@
       value: item.value,
       env: item.env || "fixed",
     }));
-    main.appendChild(node("div", "adm-form__notice", "These settings come from the server's environment. To change one, set the listed variable and restart the server; \"fixed\" values are built in."));
+    main.appendChild(node("div", "adm-form__notice", t("These settings come from the server's environment. To change one, set the listed variable and restart the server; \"fixed\" values are built in.")));
     main.appendChild(buildTable([
       { key: "setting", label: "Setting", width: "40%" },
       { key: "value", label: "Current value", width: "30%" },
@@ -3471,7 +3513,7 @@
         }
       })
     );
-    form.appendChild(actions);
+    if (canWrite()) form.appendChild(actions);
     settings.appendChild(form);
     main.appendChild(settings);
 
@@ -3497,7 +3539,10 @@
         }
       }, false);
     };
-    listBox.appendChild(toolbar([{ label: "Refresh", icon: "Refresh", run: render }, { label: "Clear", icon: "Delete", run: clear }], true, () => view.update()));
+    listBox.appendChild(toolbar([
+      { label: "Refresh", icon: "Refresh", run: render },
+      ...(canWrite() ? [{ label: "Clear", icon: "Delete", run: clear }] : []),
+    ], true, () => view.update()));
     const view = listView(
       [
         { key: "ip", label: "Client address", width: "45%" },
@@ -3525,7 +3570,7 @@
     const submit = button("Look up", "mt-btn mt-btn--primary");
     submit.type = "submit";
     actions.appendChild(submit);
-    form.appendChild(actions);
+    if (canWrite()) form.appendChild(actions);
     const results = node("div");
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -3968,10 +4013,12 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          {
-            label: "New",
-            icon: "Add",
-            run: () => {
+          ...(canWrite()
+            ? [
+                {
+                  label: "New",
+                  icon: "Add",
+                  run: () => {
               const wrapper = node("div", "adm-form adm-form--dialog");
               const name = field(wrapper, "Name", input("text", ""), "What the token is for, for example \"backup script\".");
               const days = field(wrapper, "Valid for (days)", input("number", "90"), "1 to 366 days. The token stops working when it expires or when you are disabled.");
@@ -4020,6 +4067,8 @@
               });
             },
           },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -4064,7 +4113,7 @@
       : "Accounts without an authenticator app or passkey can then only set one up after signing in. You need one on your own account to turn this on.")));
     const mfaActions = node("div", "adm-form__actions");
     mfaActions.appendChild(button("Save", "mt-btn mt-btn--primary", () => save({ require_mfa: required.checked }, "Two-factor setting saved.")));
-    mfaForm.appendChild(mfaActions);
+    if (canWrite()) mfaForm.appendChild(mfaActions);
     mfa.appendChild(mfaForm);
     main.appendChild(mfa);
 
@@ -4077,7 +4126,7 @@
     if (settings.allowlist_disabled) allowForm.appendChild(node("div", "adm-form__notice", t("ADMIN_IP_ALLOWLIST=off in the server environment: the list is ignored.")));
     const allowActions = node("div", "adm-form__actions");
     allowActions.appendChild(button("Save", "mt-btn mt-btn--primary", () => save({ allowlist: list.value.split(/[\s,]+/).filter(Boolean) }, "Allowlist saved.")));
-    allowForm.appendChild(allowActions);
+    if (canWrite()) allowForm.appendChild(allowActions);
     allow.appendChild(allowForm);
     main.appendChild(allow);
 
@@ -4091,7 +4140,7 @@
     lockActions.appendChild(button("Save", "mt-btn mt-btn--primary", () => save({
       lockout: { attempts: Number(attempts.value), window_secs: Number(windowSecs.value), ban_secs: Number(banSecs.value) },
     }, "Lockout settings saved.")));
-    lockForm.appendChild(lockActions);
+    if (canWrite()) lockForm.appendChild(lockActions);
     lock.appendChild(lockForm);
     main.appendChild(lock);
 
@@ -4235,7 +4284,11 @@
     domains.className = "mt-select";
     domains.multiple = true;
     domains.size = 6;
-    const names = ((await api("/domains").catch(() => ({ domains: [] }))).domains || []).map((d) => d.name);
+    let domainsError = false;
+    const names = ((await api("/domains").catch(() => {
+      domainsError = true;
+      return { domains: [] };
+    })).domains || []).map((d) => d.name);
     for (const name of new Set([...names, ...(current?.domains || [])])) {
       const option = node("option", "", name);
       option.value = name;
@@ -4244,6 +4297,7 @@
     }
     const box = node("div");
     field(box, "Domains", domains, "Hold Ctrl (or Cmd) to choose several.");
+    if (domainsError) box.appendChild(node("div", "adm-form__notice", t("Could not load accepted domains.")));
     wrapper.appendChild(box);
     const sync = () => (box.hidden = role.value !== "domain");
     role.addEventListener("change", sync);
@@ -4302,36 +4356,40 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "New", icon: "Add", run: () => adminDialog(null, save) },
-          { label: "Reset password", icon: "Permissions", run: need((row) => adminDialog(row, save)) },
-          {
-            label: "Change role",
-            icon: "Org",
-            run: need((row) => roleDialog(row, save)),
-          },
-          { label: "Notice address", icon: "Mail", run: need((row) => notifyDialog(row, save)) },
-          {
-            label: "Enable / disable",
-            icon: "Blocked",
-            run: need((row) => save({ username: row.id, disabled: !row.admin.disabled }, row.admin.disabled ? "Admin enabled." : "Admin disabled.")),
-          },
-          {
-            label: "Delete",
-            icon: "Delete",
-            run: need((row) =>
-              showConfirm("Delete admin?", `${row.id} can no longer sign in to the admin center.`, "Delete", async () => {
-                try {
-                  await api(`/admins/${encodeURIComponent(row.id)}`, "DELETE");
-                  state.selectedId = null;
-                  toast("Admin deleted.");
-                  render();
-                } catch (error) {
-                  handleError(error);
-                  return false;
-                }
-              })
-            ),
-          },
+          ...(canWrite()
+            ? [
+                { label: "New", icon: "Add", run: () => adminDialog(null, save) },
+                { label: "Reset password", icon: "Permissions", run: need((row) => adminDialog(row, save)) },
+                {
+                  label: "Change role",
+                  icon: "Org",
+                  run: need((row) => roleDialog(row, save)),
+                },
+                { label: "Notice address", icon: "Mail", run: need((row) => notifyDialog(row, save)) },
+                {
+                  label: "Enable / disable",
+                  icon: "Blocked",
+                  run: need((row) => save({ username: row.id, disabled: !row.admin.disabled }, row.admin.disabled ? "Admin enabled." : "Admin disabled.")),
+                },
+                {
+                  label: "Delete",
+                  icon: "Delete",
+                  run: need((row) =>
+                    showConfirm("Delete admin?", `${row.id} can no longer sign in to the admin center.`, "Delete", async () => {
+                      try {
+                        await api(`/admins/${encodeURIComponent(row.id)}`, "DELETE");
+                        state.selectedId = null;
+                        toast("Admin deleted.");
+                        render();
+                      } catch (error) {
+                        handleError(error);
+                        return false;
+                      }
+                    })
+                  ),
+                },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -4372,14 +4430,21 @@
     });
   }
 
-  function adminDialog(row, save) {
+  async function adminDialog(row, save) {
     const wrapper = node("div", "adm-form adm-form--dialog");
     const username = field(wrapper, "Username", input("text", row ? row.id : ""), "Lowercase letters, digits, dot, dash and underscore. Not an email address.");
     username.readOnly = Boolean(row);
     const password = field(wrapper, row ? "New password" : "Password", input("password", ""), "At least 12 characters.");
     password.autocomplete = "new-password";
     let readRole = null;
-    if (!row) roleFields(wrapper, null).then((read) => (readRole = read), handleError);
+    if (!row) {
+      try {
+        readRole = await roleFields(wrapper, null);
+      } catch (error) {
+        handleError(error);
+        return;
+      }
+    }
     showDialog({
       title: row ? `Reset password for ${row.id}` : "New admin account",
       body: wrapper,
@@ -4440,9 +4505,13 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "New", icon: "Add", run: () => groupDialog() },
-          { label: "Edit", icon: "Edit", run: () => (selected() ? groupDialog(selected()) : toast("Select an alias or group first.", "warning")) },
-          { label: "Delete", icon: "Delete", run: remove },
+          ...(canWrite()
+            ? [
+                { label: "New", icon: "Add", run: () => groupDialog() },
+                { label: "Edit", icon: "Edit", run: () => (selected() ? groupDialog(selected()) : toast("Select an alias or group first.", "warning")) },
+                { label: "Delete", icon: "Delete", run: remove },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -4529,6 +4598,7 @@
     field(wrapper, "Mailboxes (CSV)", text, "One mailbox per line: address, display name, password (12+ characters, empty keeps the current one), optional forward addresses separated by ;. Existing mailboxes are updated.");
     const file = document.createElement("input");
     file.type = "file";
+    file.disabled = !canWrite();
     file.accept = ".csv,text/csv,text/plain";
     file.addEventListener("change", async () => {
       if (file.files[0]) text.value = await file.files[0].text();
@@ -4667,25 +4737,29 @@
     main.appendChild(
       toolbar([
         { label: "Refresh", icon: "Refresh", run: render },
-        { label: "Add mailbox quota", icon: "Add", primary: true, run: () => quotaDialog("user") },
-        { label: "Add domain quota", icon: "Add", run: () => quotaDialog("domain") },
-        {
-          label: "Recalculate usage",
-          icon: "Sync",
-          run: async () => {
-            try {
-              const summary = await api("/quota/refresh", "POST");
-              toast(`Usage recalculated: ${summary.users} mailboxes, ${fmtBytes(summary.total_bytes)}.`);
-              render();
-            } catch (error) {
-              handleError(error);
-            }
-          },
-        },
+        ...(canWrite() ? [{ label: "Add mailbox quota", icon: "Add", primary: true, run: () => quotaDialog("user") }] : []),
+        ...(canWrite() && !domainSession()
+          ? [
+              { label: "Add domain quota", icon: "Add", run: () => quotaDialog("domain") },
+              {
+                label: "Recalculate usage",
+                icon: "Sync",
+                run: async () => {
+                  try {
+                    const summary = await api("/quota/refresh", "POST");
+                    toast(`Usage recalculated: ${summary.users} mailboxes, ${fmtBytes(summary.total_bytes)}.`);
+                    render();
+                  } catch (error) {
+                    handleError(error);
+                  }
+                },
+              },
+            ]
+          : []),
       ])
     );
     if (data.state) main.appendChild(buildMetrics([["Total usage", fmtBytes(usage.total_bytes)], ["Warning threshold", `${data.warn_percent} %`]]));
-    else main.appendChild(node("div", "adm-form__notice", "No usage has been calculated yet. Use \"Recalculate usage\" to scan the mail store."));
+    else main.appendChild(node("div", "adm-form__notice", t("No usage has been calculated yet. Use \"Recalculate usage\" to scan the mail store.")));
 
     const users = (data.users || []).map((user) => {
       const used = find(usage.users, "address", user.address);
@@ -4730,7 +4804,7 @@
         (row, pane) => {
           detailHead(pane, row.name, `Limit ${row.limit}`, row.state === "-" ? "" : row.state);
           detailSection(pane, "usage", [["Limit", row.limit], ["Used", row.used], ["State", row.state]]);
-          pane.appendChild(actions("user", row));
+          if (canWrite()) pane.appendChild(actions("user", row));
         }
       ).element
     );
@@ -4750,7 +4824,7 @@
         (row, pane) => {
           detailHead(pane, row.name, `Limit ${row.limit}`, row.state === "-" ? "" : row.state);
           detailSection(pane, "usage", [["Limit", row.limit], ["Used", row.used], ["Mailboxes", row.mailboxes], ["State", row.state]]);
-          pane.appendChild(actions("domain", row));
+          if (canWrite() && !domainSession()) pane.appendChild(actions("domain", row));
         }
       ).element
     );
@@ -4762,6 +4836,7 @@
       const notifySection = node("div", "adm-form__section");
       notifySection.appendChild(node("h3", "", t("notice mails")));
       const box = checkbox(notifySection, "Mail users when their mailbox reaches 80 % and 95 % of its quota", notify.enabled);
+      box.disabled = !canWrite();
       let confirmed = Boolean(notify.enabled);
       box.addEventListener("change", async () => {
         // Disabled while saving: one request at a time.
@@ -4780,27 +4855,29 @@
       notifySection.appendChild(node("div", "adm-field__help", t("One mail per crossing, not repeated while the mailbox stays above it. Uses the usage of the last recalculation.")));
       form.appendChild(notifySection);
     }
-    const warnSection = node("div", "adm-form__section");
-    warnSection.appendChild(node("h3", "", t("warning threshold")));
-    const warn = field(warnSection, "Warn at (% of limit)", input("number", data.warn_percent), "Mailboxes above this share of their limit are reported as warning.");
-    warn.min = "1";
-    warn.max = "100";
-    form.appendChild(warnSection);
-    const formActions = node("div", "adm-form__actions");
-    formActions.appendChild(
-      button("Save", "mt-btn mt-btn--primary", async () => {
-        try {
-          await api("/quota/warn", "POST", { warn_percent: Number(warn.value) });
-          toast("Warning threshold saved.");
-          render();
-        } catch (error) {
-          handleError(error);
-        }
-      })
-    );
-    form.appendChild(formActions);
+    if (canWrite() && !domainSession()) {
+      const warnSection = node("div", "adm-form__section");
+      warnSection.appendChild(node("h3", "", t("warning threshold")));
+      const warn = field(warnSection, "Warn at (% of limit)", input("number", data.warn_percent), "Mailboxes above this share of their limit are reported as warning.");
+      warn.min = "1";
+      warn.max = "100";
+      form.appendChild(warnSection);
+      const formActions = node("div", "adm-form__actions");
+      formActions.appendChild(
+        button("Save", "mt-btn mt-btn--primary", async () => {
+          try {
+            await api("/quota/warn", "POST", { warn_percent: Number(warn.value) });
+            toast("Warning threshold saved.");
+            render();
+          } catch (error) {
+            handleError(error);
+          }
+        })
+      );
+      form.appendChild(formActions);
+    }
     form.addEventListener("submit", (event) => event.preventDefault());
-    main.appendChild(form);
+    if (form.children.length) main.appendChild(form);
   }
 
   function quotaDialog(kind, row) {
@@ -4865,7 +4942,7 @@
     for (const [value, label] of [["junk", "Deliver to the Junk folder"], ["reject", "Refuse the message (554)"]]) {
       const option = document.createElement("option");
       option.value = value;
-      option.textContent = label;
+      option.textContent = t(label);
       option.selected = data.action === value;
       action.appendChild(option);
     }
@@ -4883,7 +4960,7 @@
         }
       })
     );
-    form.appendChild(actions);
+    if (canWrite()) form.appendChild(actions);
     main.appendChild(form);
   }
 
@@ -4891,6 +4968,7 @@
     const host = node("div");
     const file = document.createElement("input");
     file.type = "file";
+    file.disabled = !canWrite();
     file.accept = ".xml,.gz,application/xml,application/gzip";
     file.setAttribute("aria-label", t("DMARC report file"));
     file.addEventListener("change", async () => {
@@ -4990,41 +5068,45 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "Block", icon: "Blocked", run: need((row) => block(row, true)) },
-          { label: "Allow", icon: "CheckMark", run: need((row) => block(row, false)) },
-          {
-            label: "Remove partnership",
-            icon: "Delete",
-            run: need((row) =>
-              showConfirm("Remove partnership?", `${row.device} of ${row.address} syncs all mail again from the start. A blocked device is allowed again.`, "Remove", async () => {
-                try {
-                  await api(`/mobile/devices?address=${encodeURIComponent(row.address)}&device=${encodeURIComponent(row.device)}`, "DELETE");
-                  state.selectedId = null;
-                  toast("Partnership removed.");
-                  render();
-                } catch (error) {
-                  handleError(error);
-                  return false;
-                }
-              })
-            ),
-          },
-          {
-            label: "Remote wipe",
-            icon: "Warning",
-            run: need((row) =>
-              showConfirm("Wipe this device?", `At its next sync, ${row.device} of ${row.address} is told to erase itself (for a lost phone; some apps only remove the account). It is blocked afterwards.`, "Wipe", async () => {
-                try {
-                  await api("/mobile/devices/wipe", "POST", { address: row.address, device: row.device });
-                  toast("Wipe requested; it runs at the next sync.");
-                  render();
-                } catch (error) {
-                  handleError(error);
-                  return false;
-                }
-              })
-            ),
-          },
+          ...(canWrite()
+            ? [
+                { label: "Block", icon: "Blocked", run: need((row) => block(row, true)) },
+                { label: "Allow", icon: "CheckMark", run: need((row) => block(row, false)) },
+                {
+                  label: "Remove partnership",
+                  icon: "Delete",
+                  run: need((row) =>
+                    showConfirm("Remove partnership?", `${row.device} of ${row.address} syncs all mail again from the start. A blocked device is allowed again.`, "Remove", async () => {
+                      try {
+                        await api(`/mobile/devices?address=${encodeURIComponent(row.address)}&device=${encodeURIComponent(row.device)}`, "DELETE");
+                        state.selectedId = null;
+                        toast("Partnership removed.");
+                        render();
+                      } catch (error) {
+                        handleError(error);
+                        return false;
+                      }
+                    })
+                  ),
+                },
+                {
+                  label: "Remote wipe",
+                  icon: "Warning",
+                  run: need((row) =>
+                    showConfirm("Wipe this device?", `At its next sync, ${row.device} of ${row.address} is told to erase itself (for a lost phone; some apps only remove the account). It is blocked afterwards.`, "Wipe", async () => {
+                      try {
+                        await api("/mobile/devices/wipe", "POST", { address: row.address, device: row.device });
+                        toast("Wipe requested; it runs at the next sync.");
+                        render();
+                      } catch (error) {
+                        handleError(error);
+                        return false;
+                      }
+                    })
+                  ),
+                },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -5070,7 +5152,7 @@
         }
       })
     );
-    form.appendChild(actions);
+    if (canWrite()) form.appendChild(actions);
     panel.appendChild(form);
     main.appendChild(panel);
   }
@@ -5105,20 +5187,24 @@
     main.appendChild(
       toolbar([
         { label: "Refresh", icon: "Refresh", run: render },
-        {
-          label: "Back up now",
-          icon: "Upload",
-          run: async () => {
-            try {
-              await api("/backups", "POST");
-              toast("Backup started. Refresh to see when it is done.");
-              render();
-            } catch (error) {
-              if (error.status === 409) toast(error.message, "warning");
-              else handleError(error);
-            }
-          },
-        },
+        ...(canWrite()
+          ? [
+              {
+                label: "Back up now",
+                icon: "Upload",
+                run: async () => {
+                  try {
+                    await api("/backups", "POST");
+                    toast("Backup started. Refresh to see when it is done.");
+                    render();
+                  } catch (error) {
+                    if (error.status === 409) toast(error.message, "warning");
+                    else handleError(error);
+                  }
+                },
+              },
+            ]
+          : []),
       ])
     );
     const verify = data.verify;
@@ -5174,7 +5260,9 @@
   }
 
   // Restore from one backup into the live folders; messages still there are skipped.
+  let backupSeq = 0;
   async function browseBackup(host, name) {
+    const seq = ++backupSeq;
     host.textContent = "";
     const base = `/backups/${encodeURIComponent(name)}`;
     const wrap = section("restore");
@@ -5188,16 +5276,19 @@
         else handleError(error);
       }
     };
-    wrap.appendChild(
-      toolbar([{ label: "Verify this backup", icon: "Health", run: () => job("/verify", undefined, "Verification started. Refresh to see the result.") }])
-    );
+    if (canWrite()) {
+      wrap.appendChild(
+        toolbar([{ label: "Verify this backup", icon: "Health", run: () => job("/verify", undefined, "Verification started. Refresh to see the result.") }])
+      );
+    }
     let mailboxes;
     try {
       mailboxes = (await api(`${base}/mailboxes`)).mailboxes || [];
     } catch (error) {
-      handleError(error);
+      if (seq === backupSeq) handleError(error);
       return;
     }
+    if (seq !== backupSeq) return;
     if (!mailboxes.length) {
       wrap.appendChild(node("div", "adm-listempty", t("This backup holds no mailboxes.")));
       return;
@@ -5231,9 +5322,10 @@
       try {
         page = await api(`${base}/messages${params}${params ? "&" : "?"}limit=50`);
       } catch (error) {
-        handleError(error);
+        if (seq === backupSeq) handleError(error);
         return;
       }
+      if (seq !== backupSeq) return;
       rows = rows.concat((page.messages || []).map((m) => ({ id: m.name, date: m.date, from: m.from, subject: m.subject, size: fmtBytes(m.bytes) })));
       cursor = page.next;
       listHost.textContent = "";
@@ -5254,9 +5346,10 @@
       try {
         folders = (await api(`${base}/folders${queryString({ mailbox: mailboxPick.value })}`)).folders || [];
       } catch (error) {
-        handleError(error);
+        if (seq === backupSeq) handleError(error);
         return;
       }
+      if (seq !== backupSeq) return;
       folderPick.textContent = "";
       for (const f of folders) {
         const option = node("option", "", `${f.name} (${f.messages})`);
@@ -5268,16 +5361,20 @@
     actions.appendChild(
       toolbar([
         { label: "Search", icon: "Search", run: () => showPage(false) },
-        {
-          label: "Restore selected",
-          icon: "Download",
-          run: () => {
-            if (!checks.size) return toast("Select messages first.", "warning");
-            restoreJob({ mailbox: mailboxPick.value, folder: folderPick.value, messages: [...checks] }, t("{count} messages", { count: checks.size }));
-          },
-        },
-        { label: "Restore folder", icon: "Download", run: () => restoreJob({ mailbox: mailboxPick.value, folder: folderPick.value }, t("All messages of this folder")) },
-        { label: "Restore mailbox", icon: "Download", run: () => restoreJob({ mailbox: mailboxPick.value }, t("All messages of this mailbox")) },
+        ...(canWrite()
+          ? [
+              {
+                label: "Restore selected",
+                icon: "Download",
+                run: () => {
+                  if (!checks.size) return toast("Select messages first.", "warning");
+                  restoreJob({ mailbox: mailboxPick.value, folder: folderPick.value, messages: [...checks] }, t("{count} messages", { count: checks.size }));
+                },
+              },
+              { label: "Restore folder", icon: "Download", run: () => restoreJob({ mailbox: mailboxPick.value, folder: folderPick.value }, t("All messages of this folder")) },
+              { label: "Restore mailbox", icon: "Download", run: () => restoreJob({ mailbox: mailboxPick.value }, t("All messages of this mailbox")) },
+            ]
+          : []),
       ])
     );
     mailboxPick.addEventListener("change", showFolders);
@@ -5340,20 +5437,24 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "New", icon: "Add", run: () => edit(null) },
-          { label: "Edit", icon: "Edit", run: () => (selected() ? edit(selected()) : toast("Select a domain first.", "warning")) },
-          {
-            label: "Delete",
-            icon: "Delete",
-            run: () => {
-              const row = selected();
-              if (!row) return toast("Select a domain first.", "warning");
-              showConfirm("Delete remote domain?", `${row.domain} falls back to the * entry.`, "Delete", () => {
-                state.selectedId = null;
-                return save(domains.filter((_, index) => index !== row.id), "Remote domain deleted.");
-              });
-            },
-          },
+          ...(canWrite()
+            ? [
+                { label: "New", icon: "Add", run: () => edit(null) },
+                { label: "Edit", icon: "Edit", run: () => (selected() ? edit(selected()) : toast("Select a domain first.", "warning")) },
+                {
+                  label: "Delete",
+                  icon: "Delete",
+                  run: () => {
+                    const row = selected();
+                    if (!row) return toast("Select a domain first.", "warning");
+                    showConfirm("Delete remote domain?", `${row.domain} falls back to the * entry.`, "Delete", () => {
+                      state.selectedId = null;
+                      return save(domains.filter((_, index) => index !== row.id), "Remote domain deleted.");
+                    });
+                  },
+                },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -5433,20 +5534,24 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "New", icon: "Add", run: () => edit(null) },
-          { label: "Edit", icon: "Edit", run: () => (selected() ? edit(selected()) : toast("Select a share first.", "warning")) },
-          {
-            label: "Remove",
-            icon: "Delete",
-            run: () => {
-              const row = selected();
-              if (!row) return toast("Select a share first.", "warning");
-              showConfirm("Remove share?", `${row.address} loses access to ${row.owner}'s ${row.what}.`, "Remove", () => {
-                state.selectedId = null;
-                return send("DELETE", row.share, "Share removed.");
-              });
-            },
-          },
+          ...(canWrite()
+            ? [
+                { label: "New", icon: "Add", run: () => edit(null) },
+                { label: "Edit", icon: "Edit", run: () => (selected() ? edit(selected()) : toast("Select a share first.", "warning")) },
+                {
+                  label: "Remove",
+                  icon: "Delete",
+                  run: () => {
+                    const row = selected();
+                    if (!row) return toast("Select a share first.", "warning");
+                    showConfirm("Remove share?", `${row.address} loses access to ${row.owner}'s ${row.what}.`, "Remove", () => {
+                      state.selectedId = null;
+                      return send("DELETE", row.share, "Share removed.");
+                    });
+                  },
+                },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -5540,20 +5645,24 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "New", icon: "Add", run: create },
-          { label: "Run again", icon: "Sync", run: () => (selected() ? rerun(selected()) : toast("Select a job first.", "warning")) },
-          {
-            label: "Delete",
-            icon: "Delete",
-            run: () => {
-              const row = selected();
-              if (!row) return toast("Select a job first.", "warning");
-              showConfirm("Delete migration job?", `The copied mail stays in ${row.mailbox}.`, "Delete", () => {
-                state.selectedId = null;
-                return call(`/migration/${encodeURIComponent(row.id)}`, "DELETE", null, "Migration job deleted.");
-              });
-            },
-          },
+          ...(canWrite()
+            ? [
+                { label: "New", icon: "Add", run: create },
+                { label: "Run again", icon: "Sync", run: () => (selected() ? rerun(selected()) : toast("Select a job first.", "warning")) },
+                {
+                  label: "Delete",
+                  icon: "Delete",
+                  run: () => {
+                    const row = selected();
+                    if (!row) return toast("Select a job first.", "warning");
+                    showConfirm("Delete migration job?", `The copied mail stays in ${row.mailbox}.`, "Delete", () => {
+                      state.selectedId = null;
+                      return call(`/migration/${encodeURIComponent(row.id)}`, "DELETE", null, "Migration job deleted.");
+                    });
+                  },
+                },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -5642,20 +5751,24 @@
       toolbar(
         [
           { label: "Refresh", icon: "Refresh", run: render },
-          { label: "New", icon: "Add", run: () => edit(null) },
-          { label: "Edit", icon: "Edit", run: () => (selected() ? edit(selected()) : toast("Select a connector first.", "warning")) },
-          {
-            label: "Delete",
-            icon: "Delete",
-            run: () => {
-              const row = selected();
-              if (!row) return toast("Select a connector first.", "warning");
-              showConfirm("Delete send connector?", `Mail for ${row.domain} goes directly to the recipient's mail servers again.`, "Delete", () => {
-                state.selectedId = null;
-                return saveAll(routes.filter((_, index) => index !== row.id), "Send connector deleted.");
-              });
-            },
-          },
+          ...(canWrite()
+            ? [
+                { label: "New", icon: "Add", run: () => edit(null) },
+                { label: "Edit", icon: "Edit", run: () => (selected() ? edit(selected()) : toast("Select a connector first.", "warning")) },
+                {
+                  label: "Delete",
+                  icon: "Delete",
+                  run: () => {
+                    const row = selected();
+                    if (!row) return toast("Select a connector first.", "warning");
+                    showConfirm("Delete send connector?", `Mail for ${row.domain} goes directly to the recipient's mail servers again.`, "Delete", () => {
+                      state.selectedId = null;
+                      return saveAll(routes.filter((_, index) => index !== row.id), "Send connector deleted.");
+                    });
+                  },
+                },
+              ]
+            : []),
         ],
         true,
         () => view.update()
@@ -5683,7 +5796,7 @@
   }
 
   async function loadStatus(main) {
-    const [status, thresholds, system] = await Promise.all([
+    const [status, system, thresholds] = await Promise.all([
       api("/status"),
       api("/system").catch(() => null),
       api("/status/thresholds").catch((error) => (error.notConfigured ? null : Promise.reject(error))),
@@ -5707,10 +5820,12 @@
       state.breaches = thresholds.breaches || [];
       updateBadge();
       main.appendChild(thresholdPanel(thresholds));
-      const change = node("button", "mt-btn", t("Edit thresholds"));
-      change.type = "button";
-      change.addEventListener("click", () => thresholdDialog(thresholds.thresholds || {}));
-      main.appendChild(change);
+      if (canWrite()) {
+        const change = node("button", "mt-btn", t("Edit thresholds"));
+        change.type = "button";
+        change.addEventListener("click", () => thresholdDialog(thresholds.thresholds || {}));
+        main.appendChild(change);
+      }
     }
     const daily = [];
     for (const bucket of status.daily || []) {
@@ -5820,7 +5935,7 @@
         });
       })
     );
-    form.appendChild(actions);
+    if (canWrite()) form.appendChild(actions);
     const current = node("div");
     main.append(current, form);
     // ACME is the single certificate writer when enabled; manual upload is off.
@@ -5872,15 +5987,15 @@
       const line = node("div", "adm-field");
       const box = node("div", "adm-field__control");
       box.appendChild(node("span", "", value === null || value === undefined || value === "" ? "-" : String(value)));
-      line.append(node("span", "adm-field__label", labelText), box);
+      line.append(node("span", "adm-field__label", t(labelText)), box);
       part.appendChild(line);
     };
     row("Challenge", status.provider ? `${status.challenge} (${status.provider})` : status.challenge);
     row("Domains", (status.domains || []).join(", "));
-    row("Certificate valid until", status.not_after ? `${fmtTime(status.not_after)} (${status.days_remaining} days)` : "-");
-    row("Renew before", `${status.renew_before_days} days`);
+    row("Certificate valid until", status.not_after ? `${fmtTime(status.not_after)} (${t("{count} days", { count: status.days_remaining })})` : "-");
+    row("Renew before", t("{count} days", { count: status.renew_before_days }));
     row("Last attempt", fmtTime(status.last_attempt));
-    row("Last result", status.running ? "running" : status.last_result);
+    row("Last result", status.running ? t("running") : status.last_result);
     if (status.last_error) row("Last error", status.last_error);
     row("Next check", fmtTime(status.next_check));
     panel.appendChild(part);
@@ -5899,7 +6014,7 @@
         }, false);
       })
     );
-    panel.appendChild(actions);
+    if (canWrite()) panel.appendChild(actions);
     main.appendChild(panel);
     return true;
   }
@@ -5940,7 +6055,7 @@
         });
       })
     );
-    form.appendChild(actions);
+    if (canWrite()) form.appendChild(actions);
     main.appendChild(form);
   }
 

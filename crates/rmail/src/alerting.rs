@@ -468,6 +468,7 @@ pub struct AlertState {
     writes: tokio::sync::Mutex<()>,
     /// Bumped by every save: a pass started under older settings stops.
     generation: AtomicU64,
+    instance_lock: tokio::sync::Mutex<Option<crate::instance_lock::InstanceLock>>,
 }
 
 fn breach_if(rule: &str, on: bool, observed: Option<(bool, String)>) -> Option<(String, Check)> {
@@ -510,6 +511,33 @@ impl AlertState {
             saved: AtomicBool::new(false),
             writes: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
+            instance_lock: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub async fn set_instance_lock(&self, lock: crate::instance_lock::InstanceLock) {
+        *self.instance_lock.lock().await = Some(lock);
+    }
+
+    /// Re-read alerting settings from the database (called on admin settings reload).
+    pub async fn reload(&self) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        let stored = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT value FROM rmail.server_settings WHERE key = $1",
+        )
+        .bind(SETTINGS_KEY)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|value| serde_json::from_value::<Settings>(value).ok())
+        .filter(|settings| settings.validate().is_ok());
+        let _writes = self.writes.lock().await;
+        if let Some(stored) = stored {
+            *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = stored;
+            self.generation.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -563,10 +591,16 @@ impl AlertState {
         // restart announces a condition that is still breached once more (the
         // operator notices persist theirs); persist it too if that annoys.
         loop {
-            // A slow check (a hanging sidecar) must not hold up shutdown either.
-            tokio::select! {
-                () = self.pass() => {}
-                _ = stop.changed() => return Ok(()),
+            let held = {
+                let mut lock = self.instance_lock.lock().await;
+                crate::instance_lock::try_acquire(&mut lock).await
+            };
+            if held {
+                // A slow check (a hanging sidecar) must not hold up shutdown either.
+                tokio::select! {
+                    () = self.pass() => {}
+                    _ = stop.changed() => return Ok(()),
+                }
             }
             tokio::select! {
                 changed = stop.changed() => {

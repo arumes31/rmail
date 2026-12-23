@@ -826,53 +826,69 @@ pub struct TimeRangeFilter {
 
 impl TimeRangeFilter {
     pub fn matches(&self, ics: &str) -> bool {
+        let lines = crate::itip::unfold(ics);
         // shortcut: recurrences are not expanded, so any series matches;
         // over-reporting is safe, dropping an event is not.
-        if ics
-            .lines()
+        if lines
+            .iter()
             .any(|l| l.starts_with("RRULE") || l.starts_with("RDATE"))
         {
             return true;
         }
-        // DTSTART/DTEND of the first event or task, not of a VTIMEZONE.
-        let (mut dtstart, mut dtend, mut inside) = (None, None, false);
-        for line in ics.lines() {
-            if line.starts_with("BEGIN:VEVENT") || line.starts_with("BEGIN:VTODO") {
-                inside = true;
-            } else if line.starts_with("END:VEVENT") || line.starts_with("END:VTODO") {
-                break;
-            } else if inside && dtstart.is_none() && line.starts_with("DTSTART") {
-                dtstart = Some(line);
-            } else if inside && dtend.is_none() && line.starts_with("DTEND") {
-                dtend = Some(line);
-            }
-        }
         // The value of such a line, a `TZID=` local time as UTC like the
-        // query's bounds. None (unknown zone): the event is kept.
+        // query's bounds. None (empty or unknown zone): the event is kept.
         let utc = |line: &str| -> Option<String> {
             let (head, value) = line.split_once(':')?;
             let value = value.trim();
-            let Some(tzid) = head.split(';').find_map(|p| p.strip_prefix("TZID=")) else {
+            if value.is_empty() {
+                return None;
+            }
+            let params = head.split_once(';').map_or("", |(_, p)| p);
+            let Some(tzid) = crate::freebusy::tzid_param(params) else {
                 return Some(value.to_owned());
             };
-            let zone = crate::ical_tz::file_zone(ics, tzid.trim_matches('"'))?;
+            let zone = crate::ical_tz::file_zone(ics, tzid)?;
             crate::ical_tz::instant_in(value, &zone).map(crate::ical_tz::utc_value)
         };
-        let Some(ev_start) = dtstart.and_then(utc) else {
-            return true;
+        let block_matches = |dtstart: Option<&str>, dtend: Option<&str>| {
+            let Some(ev_start) = dtstart.and_then(utc) else {
+                return true;
+            };
+            if let Some(ref query_end) = self.end
+                && ev_start.as_str() >= query_end.as_str()
+            {
+                return false;
+            }
+            // Without DTEND (DURATION or none) the end is unknown: keep it.
+            if let (Some(ev_end), Some(query_start)) = (dtend.and_then(utc), &self.start)
+                && ev_end.as_str() < query_start.as_str()
+            {
+                return false;
+            }
+            true
         };
-        if let Some(ref query_end) = self.end
-            && ev_start.as_str() >= query_end.as_str()
-        {
-            return false;
+        let (mut dtstart, mut dtend, mut inside, mut saw_block) = (None, None, false, false);
+        for line in &lines {
+            if line.eq_ignore_ascii_case("BEGIN:VEVENT") || line.eq_ignore_ascii_case("BEGIN:VTODO")
+            {
+                inside = true;
+                saw_block = true;
+                dtstart = None;
+                dtend = None;
+            } else if line.eq_ignore_ascii_case("END:VEVENT")
+                || line.eq_ignore_ascii_case("END:VTODO")
+            {
+                if inside && block_matches(dtstart, dtend) {
+                    return true;
+                }
+                inside = false;
+            } else if inside && dtstart.is_none() && line.starts_with("DTSTART") {
+                dtstart = Some(line.as_str());
+            } else if inside && dtend.is_none() && line.starts_with("DTEND") {
+                dtend = Some(line.as_str());
+            }
         }
-        // Without DTEND (DURATION or none) the end is unknown: keep it.
-        if let (Some(ev_end), Some(query_start)) = (dtend.and_then(utc), &self.start)
-            && ev_end.as_str() < query_start.as_str()
-        {
-            return false;
-        }
-        true
+        !saw_block
     }
 }
 
@@ -899,8 +915,9 @@ pub struct AddressbookPropFilter {
 
 impl AddressbookPropFilter {
     pub fn matches(&self, vcf: &str) -> bool {
-        for line in vcf.lines() {
-            let key = line.split(&[':', ';'][..]).next().unwrap_or("").trim();
+        for line in crate::itip::unfold(vcf) {
+            let raw_key = line.split(&[':', ';'][..]).next().unwrap_or("").trim();
+            let key = raw_key.rsplit('.').next().unwrap_or(raw_key);
             if key.eq_ignore_ascii_case(&self.name) {
                 if let Some(ref tm) = self.text_match {
                     let val = line.split_once(':').map(|(_, v)| v).unwrap_or("");

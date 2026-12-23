@@ -32,21 +32,78 @@ const PROPERTIES: &[&str] = &[
     "mdnBlobIds",
 ];
 
-/// Recent submissions by account, newest last.
-pub(super) type Submissions = std::sync::Mutex<std::collections::HashMap<String, VecDeque<Value>>>;
+/// Maximum accounts retained in the in-memory submissions cache.
+const MAX_ACCOUNTS: usize = 1000;
+/// In-memory submission entries expire after this long without writes.
+const TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
-fn with_store<T>(context: &Context, work: impl FnOnce(&mut VecDeque<Value>) -> T) -> T {
+/// Recent submissions by account, with last-write timestamp, newest last.
+pub(super) type Submissions =
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, VecDeque<Value>)>>;
+
+fn read_store<T>(context: &Context, work: impl FnOnce(Option<&VecDeque<Value>>) -> T) -> T {
+    let store = context
+        .state
+        .submissions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    let list = store
+        .get(&context.account)
+        .filter(|(updated, _)| now.duration_since(*updated) < TTL)
+        .map(|(_, list)| list);
+    work(list)
+}
+
+fn push_store(context: &Context, object: Value) {
     let mut store = context
         .state
         .submissions
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    work(store.entry(context.account.clone()).or_default())
+    let now = std::time::Instant::now();
+    store.retain(|_, (updated, _)| now.duration_since(*updated) < TTL);
+    if store.len() >= MAX_ACCOUNTS
+        && !store.contains_key(&context.account)
+        && let Some(oldest) = store
+            .iter()
+            .min_by_key(|(_, (updated, _))| *updated)
+            .map(|(k, _)| k.clone())
+    {
+        store.remove(&oldest);
+    }
+    let (updated, list) = store
+        .entry(context.account.clone())
+        .or_insert_with(|| (now, VecDeque::new()));
+    *updated = now;
+    list.push_back(object);
+    if list.len() > KEEP {
+        list.pop_front();
+    }
+}
+
+fn destroy_store(context: &Context, id: &str) -> bool {
+    let mut store = context
+        .state
+        .submissions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_, list)) = store.get_mut(&context.account) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|s| s["id"] != id);
+    let gone = list.len() < before;
+    if list.is_empty() {
+        store.remove(&context.account);
+    }
+    gone
 }
 
 fn state(context: &Context) -> String {
-    let ids = with_store(context, |list| {
-        list.iter()
+    let ids = read_store(context, |list| {
+        list.into_iter()
+            .flatten()
             .filter_map(|s| s["id"].as_str().map(str::to_owned))
             .collect::<Vec<_>>()
             .join(",")
@@ -161,7 +218,10 @@ fn send(context: &mut Context, item: &Args) -> Result<Value, Value> {
         refusal["invalidRecipients"] = json!(invalid);
         return Err(refusal);
     }
-    if !crate::dkim::from_address(&raw).is_some_and(|from| from.eq_ignore_ascii_case(&identity)) {
+    if crate::dkim::from_count(&raw) != 1
+        || crate::dkim::from_has_multiple_mailboxes(&raw)
+        || !crate::dkim::from_address(&raw).is_some_and(|from| from.eq_ignore_ascii_case(&identity))
+    {
         return Err(set_error(
             "forbiddenFrom",
             "the From address must be the identity's",
@@ -195,14 +255,6 @@ fn send(context: &mut Context, item: &Args) -> Result<Value, Value> {
         "dsnBlobIds": [],
         "mdnBlobIds": [],
     }))
-}
-
-fn or_null(map: Map<String, Value>) -> Value {
-    if map.is_empty() {
-        Value::Null
-    } else {
-        Value::Object(map)
-    }
 }
 
 /// EmailSubmission/set: create sends; update cannot unsend; destroy forgets
@@ -247,12 +299,7 @@ pub(super) fn submission_set(context: &mut Context, args: &Args) -> Result<Value
                         "undoStatus": "final",
                     }),
                 );
-                with_store(context, |list| {
-                    list.push_back(object);
-                    if list.len() > KEEP {
-                        list.pop_front();
-                    }
-                });
+                push_store(context, object);
             }
             Err(error) => {
                 not_created.insert(key.clone(), error);
@@ -269,11 +316,7 @@ pub(super) fn submission_set(context: &mut Context, args: &Args) -> Result<Value
     let (mut destroyed, mut not_destroyed) = (Vec::new(), Map::new());
     for id in destroy {
         let id = resolve_id(context, &id);
-        let gone = with_store(context, |list| {
-            let before = list.len();
-            list.retain(|s| s["id"] != id.as_str());
-            list.len() < before
-        });
+        let gone = destroy_store(context, &id);
         if gone {
             destroyed.push(id);
         } else {
@@ -296,12 +339,12 @@ pub(super) fn submission_set(context: &mut Context, args: &Args) -> Result<Value
         "accountId": account(context),
         "oldState": old_state,
         "newState": state(context),
-        "created": or_null(created),
+        "created": super::or_null(created),
         "updated": null,
         "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-        "notCreated": or_null(not_created),
-        "notUpdated": or_null(not_updated),
-        "notDestroyed": or_null(not_destroyed),
+        "notCreated": super::or_null(not_created),
+        "notUpdated": super::or_null(not_updated),
+        "notDestroyed": super::or_null(not_destroyed),
     });
     if !email_update.is_empty() || !email_destroy.is_empty() {
         let mut email_args = Map::new();
@@ -318,9 +361,15 @@ pub(super) fn submission_set(context: &mut Context, args: &Args) -> Result<Value
 }
 
 pub(super) fn submission_get(context: &mut Context, args: &Args) -> Result<Value, Value> {
-    let ids = ids_arg(args)?;
+    let ids = ids_arg(args)?.map(|ids| {
+        ids.into_iter()
+            .map(|id| resolve_id(context, &id))
+            .collect::<Vec<_>>()
+    });
     let properties = properties_arg(args, "properties", PROPERTIES)?;
-    let all = with_store(context, |list| list.iter().cloned().collect::<Vec<_>>());
+    let all = read_store(context, |list| {
+        list.into_iter().flatten().cloned().collect::<Vec<_>>()
+    });
     let list: Vec<Value> = all
         .iter()
         .filter(|s| {
@@ -354,8 +403,12 @@ pub(super) fn submission_query(context: &mut Context, args: &Args) -> Result<Val
         .map_err(|_| invalid("position must not be negative"))?;
     let limit = usize::try_from(int_arg(args, "limit")?.unwrap_or(KEEP as i64))
         .map_err(|_| invalid("limit must not be negative"))?;
-    let ids: Vec<Value> = with_store(context, |list| {
-        list.iter().rev().map(|s| s["id"].clone()).collect()
+    let ids: Vec<Value> = read_store(context, |list| {
+        list.into_iter()
+            .flatten()
+            .rev()
+            .map(|s| s["id"].clone())
+            .collect()
     });
     let total = ids.len();
     let page: Vec<Value> = ids.into_iter().skip(position).take(limit).collect();

@@ -1,4 +1,4 @@
-//! Bounded reputation state: karma, known senders and guard counters.
+//! Bounded reputation state: karma and known senders.
 //!
 //! State is in-memory and caller-owned (karma and known senders can be
 //! snapshotted to a file under the data directory); time is an explicit `u64` second
@@ -9,8 +9,6 @@
 //! - [`KarmaStore`] keeps one integer score per key with half-life decay and a
 //!   hard TTL; expired entries are dropped and the map is capped.
 //! - [`KnownSenders`] is a bounded, expiring, case-insensitive address set.
-//! - [`GuardCounters`] counts hits in a fixed window and de-duplicates one
-//!   notice per key and window.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -79,6 +77,7 @@ struct KarmaEntry {
 pub struct KarmaStore {
     limits: ReputationLimits,
     entries: HashMap<String, KarmaEntry>,
+    last_prune: u64,
 }
 
 impl KarmaStore {
@@ -87,6 +86,7 @@ impl KarmaStore {
         Ok(Self {
             limits,
             entries: HashMap::new(),
+            last_prune: 0,
         })
     }
 
@@ -101,7 +101,12 @@ impl KarmaStore {
     /// Add `delta` at `now` and return the new raw (undecayed) score.
     pub fn record(&mut self, key: &str, delta: i64, now: u64) -> Result<i64, ReputationError> {
         validate_key(key)?;
-        self.prune(now);
+        if self.entries.len() >= self.limits.max_entries
+            || now.saturating_sub(self.last_prune) >= 60
+        {
+            self.prune(now);
+            self.last_prune = now;
+        }
         if !self.entries.contains_key(key)
             && self.entries.len() >= self.limits.max_entries
             && let Some(oldest) = self
@@ -199,6 +204,7 @@ pub struct KnownSenders {
     max_entries: usize,
     ttl_secs: u64,
     entries: HashMap<String, u64>,
+    last_prune: u64,
 }
 
 impl KnownSenders {
@@ -213,6 +219,7 @@ impl KnownSenders {
             max_entries,
             ttl_secs,
             entries: HashMap::new(),
+            last_prune: 0,
         })
     }
 
@@ -227,7 +234,10 @@ impl KnownSenders {
     /// Record `address` as known; addresses are case-insensitive.
     pub fn add(&mut self, address: &str, now: u64) -> Result<(), ReputationError> {
         let address = normalize_address(address)?;
-        self.prune(now);
+        if self.entries.len() >= self.max_entries || now.saturating_sub(self.last_prune) >= 60 {
+            self.prune(now);
+            self.last_prune = now;
+        }
         if !self.entries.contains_key(&address)
             && self.entries.len() >= self.max_entries
             && let Some(oldest) = self
@@ -303,9 +313,7 @@ pub fn save_known_senders(
         .lock()
         .map_err(|_| std::io::Error::other("known senders lock poisoned"))?
         .snapshot();
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(tmp, path)
+    crate::util::write_atomic(path, text.as_bytes(), 0o600)
 }
 
 /// Load a file written by [`save_known_senders`]; a missing file is empty and
@@ -343,76 +351,6 @@ pub async fn persist_loop(
         if stopping {
             return Ok(());
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct GuardEntry {
-    window_start: u64,
-    hits: u64,
-}
-
-/// Fixed-window hit counters.
-#[derive(Debug)]
-pub struct GuardCounters {
-    max_entries: usize,
-    window_secs: u64,
-    entries: HashMap<String, GuardEntry>,
-}
-
-impl GuardCounters {
-    pub fn new(max_entries: usize, window_secs: u64) -> Result<Self, ReputationError> {
-        if !(1..=MAX_ENTRIES_CEILING).contains(&max_entries)
-            || window_secs == 0
-            || window_secs > MAX_TTL_SECS
-        {
-            return Err(ReputationError::InvalidLimits);
-        }
-        Ok(Self {
-            max_entries,
-            window_secs,
-            entries: HashMap::new(),
-        })
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Increment and return the hit count inside the current window.
-    pub fn hit(&mut self, key: &str, now: u64) -> Result<u64, ReputationError> {
-        validate_key(key)?;
-        self.prune(now);
-        if !self.entries.contains_key(key)
-            && self.entries.len() >= self.max_entries
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.window_start)
-                .map(|(key, _)| key.clone())
-        {
-            self.entries.remove(&oldest);
-        }
-        let entry = self.entries.entry(key.to_owned()).or_insert(GuardEntry {
-            window_start: now,
-            hits: 0,
-        });
-        if now.saturating_sub(entry.window_start) >= self.window_secs {
-            entry.window_start = now;
-            entry.hits = 0;
-        }
-        entry.hits = entry.hits.saturating_add(1);
-        Ok(entry.hits)
-    }
-
-    pub fn prune(&mut self, now: u64) {
-        let window = self.window_secs;
-        self.entries
-            .retain(|_, entry| now.saturating_sub(entry.window_start) < window);
     }
 }
 
@@ -527,18 +465,6 @@ mod tests {
     }
 
     #[test]
-    fn guard_counts_reset_per_window() {
-        let mut guard = GuardCounters::new(2, 10).unwrap();
-        assert_eq!(guard.hit("user", 0).unwrap(), 1);
-        assert_eq!(guard.hit("user", 5).unwrap(), 2);
-        assert_eq!(guard.hit("user", 10).unwrap(), 1);
-        assert_eq!(guard.hit("b", 11).unwrap(), 1);
-        assert_eq!(guard.hit("c", 12).unwrap(), 1);
-        assert_eq!(guard.len(), 2);
-        assert_eq!(guard.hit("user", 1_000).unwrap(), 1);
-    }
-
-    #[test]
     fn limits_are_validated() {
         assert!(limits().validate().is_ok());
         for bad in [
@@ -565,10 +491,6 @@ mod tests {
                 Some(ReputationError::InvalidLimits)
             );
         }
-        assert_eq!(
-            GuardCounters::new(1, 0).err(),
-            Some(ReputationError::InvalidLimits)
-        );
     }
 
     #[test]

@@ -190,6 +190,14 @@ jobs:
             --entrypoint sh aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
             -c 'cat > /tmp/image.tar && trivy image --input /tmp/image.tar --scanners vuln \
               --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress'
+      - name: Build and Trivy-scan import image
+        run: |
+          version=$(sh scripts/version.sh)
+          docker build --target import --build-arg RMAIL_VERSION="$version" -t "$RMAIL_DEVICE_IMAGE-import" .
+          docker save "$RMAIL_DEVICE_IMAGE-import" | docker run --rm -i -v rmail-trivy-cache:/root/.cache \
+            --entrypoint sh aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
+            -c 'cat > /tmp/image.tar && trivy image --input /tmp/image.tar --scanners vuln \
+              --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress'
       - name: Remove the run's image
         if: always()
-        run: docker image rm -f "$RMAIL_DEVICE_IMAGE" || true
+        run: docker image rm -f "$RMAIL_DEVICE_IMAGE" "$RMAIL_DEVICE_IMAGE-import" || true

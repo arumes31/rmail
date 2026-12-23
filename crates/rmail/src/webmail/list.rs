@@ -190,7 +190,7 @@ pub(super) async fn messages(
     let folder = query.folder.unwrap_or_else(|| "INBOX".into());
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(50).clamp(1, MAX_PAGE);
-    let address = state.users.signed_in(&headers).unwrap_or_default();
+    let address = state.mailbox_address(&headers).unwrap_or_default();
     let mut owner = match &state.pool {
         Some(pool) => identity_list(pool, &address).await,
         None => vec![address],
@@ -481,22 +481,23 @@ pub(super) async fn search(
     let shared = state.clone();
     let run = SearchRun::start(&shared.search_runs, &user);
     let stop = run.stop.clone();
-    let response = blocking(move || {
-        // The previous search sees its stop flag within one message.
-        let mut slot = state.searches.try_acquire(&user);
-        for _ in 0..SEARCH_SLOT_WAITS {
-            if slot.is_some() || stop.load(Ordering::Relaxed) {
-                break;
-            }
-            std::thread::sleep(SEARCH_SLOT_WAIT);
-            slot = state.searches.try_acquire(&user);
+    // The previous search sees its stop flag within one message; wait asynchronously
+    // so queued searches do not park blocking OS threads.
+    let mut slot = state.searches.try_acquire(&user);
+    for _ in 0..SEARCH_SLOT_WAITS {
+        if slot.is_some() || stop.load(Ordering::Relaxed) {
+            break;
         }
-        let Some(_slot) = slot else {
-            return Err(reply(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many searches are running; try again in a moment",
-            ));
-        };
+        tokio::time::sleep(SEARCH_SLOT_WAIT).await;
+        slot = state.searches.try_acquire(&user);
+    }
+    let Some(_slot) = slot else {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many searches are running; try again in a moment",
+        );
+    };
+    let response = blocking(move || {
         if let Some(name) = &terms.folder {
             // `in:sent` names the folder as listed, any case.
             folder = mailbox

@@ -488,10 +488,19 @@ fn check_from(
         .is_some_and(|domain| own_domain.is_some_and(|own| own.eq_ignore_ascii_case(&domain))))
 }
 
-/// Serializes the final limit check, publish and charge of every submission
-/// in this process, so parallel sessions cannot both take the last slot.
-// shortcut: process-wide; several rmail instances on one database would need a SQL check-and-charge.
-static LIMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Sharded per-sender lock so parallel 50 MiB submissions from different users
+/// do not serialize globally.
+// shortcut: process-local shards; multi-instance strict daily limits need a SQL check-and-charge.
+static LIMIT_LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+
+fn limit_lock_for(sender: &str) -> &'static std::sync::Mutex<()> {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in sender.to_ascii_lowercase().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    &LIMIT_LOCKS[(hash as usize) % LIMIT_LOCKS.len()]
+}
 
 /// Check, publish and charge as one step under `lock`. Nothing is charged
 /// when the check or the publish fails; the charge itself cannot refuse an
@@ -965,10 +974,9 @@ impl RecipientSink for SubmitSink {
 impl SubmitSink {
     fn accept_inner(&mut self, recipients: &[String], message: &[u8]) -> DeliveryResult {
         // A user must not be able to route a colleague's copy into Junk.
-        let stripped = crate::spam_policy::strip_spam_headers(message);
         let stripped =
-            crate::mx::strip_own_authentication_results(&stripped, &self.services.authserv_id);
-        let message = stripped.as_slice();
+            crate::spam_policy::strip_spam_and_own_auth(message, &self.services.authserv_id);
+        let message = stripped.as_ref();
         let Some(account) = self.account.as_ref() else {
             return DeliveryResult::Failed(Failure::new(530, "5.7.0", "Authentication required"));
         };
@@ -1056,10 +1064,12 @@ impl SubmitSink {
             if outcome.quarantine {
                 prefix.insert_str(0, crate::quarantine_store::POLICY_HOLD);
             }
-            let mut held = prefix.into_bytes();
-            held.extend_from_slice(message);
-            ruled = held;
-            message = &ruled;
+            if !prefix.is_empty() {
+                let mut held = prefix.into_bytes();
+                held.extend_from_slice(message);
+                ruled = held;
+                message = &ruled;
+            }
             if outcome.quarantine {
                 // shortcut: held outbound mail is queued unsigned on release; sign before holding if DKIM matters for held mail.
                 return match self
@@ -1114,10 +1124,11 @@ impl SubmitSink {
         if targets.is_empty() {
             return DeliveryResult::Delivered;
         }
-        // The final limit check and the charge bracket the publish under one
-        // lock, so parallel sessions cannot overrun a day limit together.
+        // The final limit check and the charge bracket the publish under the
+        // sender's shard lock so distinct users never serialize globally.
+        let lock = limit_lock_for(self.account.as_ref().map_or("", |a| a.address.as_str()));
         let published = reserve_and_publish(
-            &LIMIT_LOCK,
+            lock,
             || self.limit_failure(&targets),
             || {
                 match self.send_at {

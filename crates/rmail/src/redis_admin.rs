@@ -191,9 +191,10 @@ const DEL_BATCH: usize = 500;
 const SCAN_COUNT: usize = 500;
 
 /// Concrete RESP adapter reusing the bounded stats client conventions: one TCP
-/// connection per flush, optional AUTH (`REDIS_ADMIN_PASSWORD`), no shell.
+/// connection per flush, lazy DNS resolution per connect, optional AUTH
+/// (`REDIS_ADMIN_PASSWORD`), no shell.
 pub struct RedisFlushClient {
-    address: SocketAddr,
+    target: RedisStatsTarget,
     timeout: Duration,
     password: Option<String>,
 }
@@ -203,19 +204,8 @@ impl RedisFlushClient {
         if timeout < MIN_TIMEOUT || timeout > MAX_TIMEOUT {
             return Err(RedisAdminError::Timeout);
         }
-        let lookup = timeout_at(
-            Instant::now() + timeout,
-            tokio::net::lookup_host((target.host.as_str(), target.port)),
-        )
-        .await
-        .map_err(|_| RedisAdminError::Timeout)?
-        .map_err(|_| RedisAdminError::Unavailable)?;
-        let address = lookup
-            .into_iter()
-            .next()
-            .ok_or(RedisAdminError::Unavailable)?;
         Ok(Self {
-            address,
+            target,
             timeout,
             password: None,
         })
@@ -226,12 +216,19 @@ impl RedisFlushClient {
         self
     }
 
-    pub fn address(&self) -> SocketAddr {
-        self.address
-    }
-
     async fn connect(&self, deadline: Instant) -> Result<TcpStream, RedisAdminError> {
-        let mut stream = timeout_at(deadline, TcpStream::connect(self.address))
+        let lookup = timeout_at(
+            deadline,
+            tokio::net::lookup_host((self.target.host.as_str(), self.target.port)),
+        )
+        .await
+        .map_err(|_| RedisAdminError::Timeout)?
+        .map_err(|_| RedisAdminError::Unavailable)?;
+        let address: SocketAddr = lookup
+            .into_iter()
+            .next()
+            .ok_or(RedisAdminError::Unavailable)?;
+        let mut stream = timeout_at(deadline, TcpStream::connect(address))
             .await
             .map_err(|_| RedisAdminError::Timeout)?
             .map_err(|_| RedisAdminError::Unavailable)?;
@@ -379,7 +376,8 @@ impl std::fmt::Debug for RedisFlushClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("RedisFlushClient")
-            .field("address", &self.address)
+            .field("host", &self.target.host)
+            .field("port", &self.target.port)
             .field("timeout", &self.timeout)
             .finish()
     }

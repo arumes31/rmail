@@ -494,46 +494,65 @@ async fn list_mailboxes(
         Ok(rows) => rows,
         Err(error) => return db_error(error),
     };
-    // Extras are best effort: the list still loads without them.
-    let seen = crate::last_seen::all(&state.pool).await.unwrap_or_default();
-    let expiry = expiries(&state.pool).await;
-    let shared: std::collections::HashSet<String> =
-        sqlx::query_scalar("SELECT DISTINCT mailbox FROM rmail.mailbox_shares")
-            .fetch_all(&state.pool)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-    let resources: std::collections::HashMap<String, (String, Option<i32>)> =
-        sqlx::query_as::<_, (String, String, Option<i32>)>(
-            "SELECT address, kind, capacity FROM rmail.mailbox_resources",
-        )
-        .fetch_all(&state.pool)
-        .await
-        .unwrap_or_default()
+    let rows: Vec<_> = rows
         .into_iter()
-        .map(|(address, kind, capacity)| (address, (kind, capacity)))
-        .collect();
-    let mailboxes: Vec<MailboxRow> = rows
-        .iter()
         .filter(|row| {
             scope
                 .as_ref()
                 .is_none_or(|scope| address_allowed(scope, row.get("address")))
         })
-        .map(|row| {
+        .collect();
+    let keys: Vec<String> = rows
+        .iter()
+        .map(|row| row.get::<String, _>("address").to_ascii_lowercase())
+        .collect();
+    // Extras are best effort: the list still loads without them.
+    let seen = crate::last_seen::for_addresses(&state.pool, &keys)
+        .await
+        .unwrap_or_default();
+    let expiry = expiries_for(&state.pool, &keys).await;
+    let shared: std::collections::HashSet<String> = if keys.is_empty() {
+        Default::default()
+    } else {
+        sqlx::query_scalar(
+            "SELECT DISTINCT mailbox FROM rmail.mailbox_shares WHERE mailbox = ANY($1)",
+        )
+        .bind(&keys)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+    };
+    let resources: std::collections::HashMap<String, (String, Option<i32>)> = if keys.is_empty() {
+        Default::default()
+    } else {
+        sqlx::query_as::<_, (String, String, Option<i32>)>(
+            "SELECT address, kind, capacity FROM rmail.mailbox_resources WHERE address = ANY($1)",
+        )
+        .bind(&keys)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(address, kind, capacity)| (address, (kind, capacity)))
+        .collect()
+    };
+    let mailboxes: Vec<MailboxRow> = rows
+        .iter()
+        .zip(&keys)
+        .map(|(row, key)| {
             let mut mailbox = mailbox_row(row);
-            let key = mailbox.address.to_ascii_lowercase();
-            if let Some((at, via)) = seen.get(&key) {
+            if let Some((at, via)) = seen.get(key) {
                 mailbox.last_seen = Some(*at);
                 mailbox.last_seen_via = Some(via.clone());
             }
-            if let Some((at, expired)) = expiry.get(&key) {
+            if let Some((at, expired)) = expiry.get(key) {
                 mailbox.expires_at = Some(*at);
                 mailbox.expired = *expired;
             }
-            mailbox.shared = shared.contains(&key);
-            if let Some((kind, capacity)) = resources.get(&key) {
+            mailbox.shared = shared.contains(key);
+            if let Some((kind, capacity)) = resources.get(key) {
                 mailbox.resource = Some(kind.clone());
                 mailbox.capacity = *capacity;
             }
@@ -543,12 +562,19 @@ async fn list_mailboxes(
     Json(json!({ "mailboxes": mailboxes })).into_response()
 }
 
-/// address -> (expiry unix seconds, passed)
-async fn expiries(pool: &PgPool) -> std::collections::HashMap<String, (i64, bool)> {
+/// address -> (expiry unix seconds, passed) for `addresses`.
+async fn expiries_for(
+    pool: &PgPool,
+    addresses: &[String],
+) -> std::collections::HashMap<String, (i64, bool)> {
+    if addresses.is_empty() {
+        return Default::default();
+    }
     sqlx::query_as::<_, (String, i64, bool)>(
         "SELECT address, extract(epoch FROM expires_at)::bigint, expires_at <= now() \
-         FROM rmail.alias_expiry",
+         FROM rmail.alias_expiry WHERE address = ANY($1)",
     )
+    .bind(addresses)
     .fetch_all(pool)
     .await
     .unwrap_or_default()
@@ -565,6 +591,19 @@ async fn upsert_mailbox(
 ) -> Response {
     authorize!(state, headers);
     let address = request.address.trim().to_ascii_lowercase();
+    // Setting a password or forwarding target persists past a stolen session.
+    let sets_password = request.password.as_deref().is_some_and(|p| !p.is_empty());
+    let sets_redirect = request
+        .redirect_to
+        .as_deref()
+        .is_some_and(|r| !r.trim().is_empty());
+    if (sets_password || sets_redirect)
+        && state.admin_sessions.as_ref().is_some_and(|sessions| {
+            sessions.recently_verified(&headers, crate::failure_throttle::now_ms()) == Some(false)
+        })
+    {
+        return reply(StatusCode::FORBIDDEN, "reauth_required");
+    }
     // A domain admin cannot hand out the legacy mailbox admin flag either.
     if let Some(scope) = domain_scope(&headers)
         && (!address_allowed(&scope, &address) || request.domain_admin == Some(true))
@@ -1222,15 +1261,14 @@ async fn mailbox_detail(
             })
         })
         .collect();
-    if let Some((at, via)) = crate::last_seen::all(&state.pool)
-        .await
-        .unwrap_or_default()
-        .remove(&address)
-    {
+    if let Some((at, via)) = crate::last_seen::one(&state.pool, &address).await {
         mailbox.last_seen = Some(at);
         mailbox.last_seen_via = Some(via);
     }
-    if let Some((at, expired)) = expiries(&state.pool).await.remove(&address) {
+    if let Some((at, expired)) = expiries_for(&state.pool, std::slice::from_ref(&address))
+        .await
+        .remove(&address)
+    {
         mailbox.expires_at = Some(at);
         mailbox.expired = expired;
     }
@@ -1270,25 +1308,28 @@ async fn mailbox_detail(
             .ok()
             .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|at| at.as_secs());
-        // Read-only view of the user's filter script, at most 64 KiB. The
-        // store treats names case-insensitively (see remove_address_data).
+        // Read-only view of the user's filter script, at most 64 KiB. Try
+        // the exact lower-case name first before falling back to a directory scan.
         let script = sieve_dir.as_ref().and_then(|dir| {
-            let path = std::fs::read_dir(dir)
-                .ok()?
-                .flatten()
-                .find(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&sieve_name)
-                })?
-                .path();
+            let direct = std::fs::File::open(dir.join(&sieve_name));
+            let file = match direct {
+                Ok(file) => file,
+                Err(_) => {
+                    let path = std::fs::read_dir(dir)
+                        .ok()?
+                        .flatten()
+                        .find(|entry| {
+                            entry
+                                .file_name()
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(&sieve_name)
+                        })?
+                        .path();
+                    std::fs::File::open(path).ok()?
+                }
+            };
             let mut text = String::new();
-            std::fs::File::open(path)
-                .ok()?
-                .take(64 * 1024)
-                .read_to_string(&mut text)
-                .ok()?;
+            file.take(64 * 1024).read_to_string(&mut text).ok()?;
             Some(text)
         });
         (created, script)
@@ -1426,7 +1467,7 @@ async fn impersonate(
             "the audit log is unavailable, not signed in",
         );
     }
-    let Some(code) = users.impersonation_code(&address, &admin) else {
+    let Some(code) = users.impersonation_code(&address, &admin).await else {
         return reply(StatusCode::SERVICE_UNAVAILABLE, "try again in a minute");
     };
     Json(json!({ "code": code })).into_response()
@@ -2358,6 +2399,7 @@ fn archived_at(name: &str) -> Option<u64> {
 /// Daily sweep of `deleted-mail/` beside `mail_root` (see [`purge_deleted_mail`]).
 pub async fn purge_deleted_mail_loop(
     mail_root: std::path::PathBuf,
+    mut lock: Option<crate::instance_lock::InstanceLock>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     let archive_root = mail_root
@@ -2365,13 +2407,15 @@ pub async fn purge_deleted_mail_loop(
         .ok_or("mail root has no parent directory")?
         .join("deleted-mail");
     loop {
-        let root = archive_root.clone();
-        let swept = tokio::task::spawn_blocking(move || {
-            purge_deleted_mail(&root, DELETED_MAIL_RETENTION, crate::util::unix_now())
-        })
-        .await;
-        if !matches!(swept, Ok(Ok(_))) {
-            eprintln!("rmail: deleted-mail purge failed");
+        if crate::instance_lock::try_acquire(&mut lock).await {
+            let root = archive_root.clone();
+            let swept = tokio::task::spawn_blocking(move || {
+                purge_deleted_mail(&root, DELETED_MAIL_RETENTION, crate::util::unix_now())
+            })
+            .await;
+            if !matches!(swept, Ok(Ok(_))) {
+                eprintln!("rmail: deleted-mail purge failed");
+            }
         }
         tokio::select! {
             changed = stop.changed() => {

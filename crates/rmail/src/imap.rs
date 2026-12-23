@@ -32,7 +32,7 @@
 //! all bounded before allocation where practical. Malformed input produces a
 //! tagged (or untagged when no safe tag exists) BAD response and never panics.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
 
@@ -114,7 +114,7 @@ impl Default for ImapLimits {
             max_sequence_ranges: 100_000,
             max_search_terms: 128,
             max_search_depth: 8,
-            max_response_bytes: 67_108_864,
+            max_response_bytes: 100_663_296,
             max_tag_bytes: 64,
             max_mailbox_name_bytes: 1_024,
             max_flag_bytes: 128,
@@ -141,7 +141,7 @@ impl ImapLimits {
             || !in_range(self.max_sequence_ranges, 1, 100_000)
             || !in_range(self.max_search_terms, 1, 4_096)
             || !in_range(self.max_search_depth, 1, 64)
-            || !in_range(self.max_response_bytes, 64, 67_108_864)
+            || !in_range(self.max_response_bytes, 64, 100_663_296)
             || !in_range(self.max_tag_bytes, 1, 1_024)
             || !in_range(self.max_mailbox_name_bytes, 1, 65_536)
             || !in_range(self.max_flag_bytes, 1, 4_096)
@@ -528,10 +528,19 @@ pub trait Mailbox {
     ) -> Result<(), MailboxError> {
         Err(MailboxError::Unavailable)
     }
+    /// Cheap change watermark `(max_changed, count)` to skip full scans when
+    /// no annotation changed.
+    fn annotation_watermark(&self) -> Result<(i64, i64), MailboxError> {
+        Err(MailboxError::Unavailable)
+    }
     /// Change counters of every annotation the user can read, to tell
     /// changes by other sessions (NOTIFY AnnotationChange).
     fn annotation_versions(&self) -> Result<crate::imap_annotate::Versions, MailboxError> {
         Err(MailboxError::Unavailable)
+    }
+    /// File modification stamp for `rmail-metadata` / `rmail-metadata-server`.
+    fn metadata_stamp(&self, _mailbox: Option<&str>) -> Option<std::time::SystemTime> {
+        None
     }
 }
 
@@ -733,6 +742,10 @@ impl Mailbox for InMemoryMailbox {
             }
         }
         Ok(())
+    }
+
+    fn annotation_watermark(&self) -> Result<(i64, i64), MailboxError> {
+        self.annotations.watermark("", IN_MEMORY_USER)
     }
 
     fn annotation_versions(&self) -> Result<crate::imap_annotate::Versions, MailboxError> {
@@ -991,19 +1004,6 @@ impl Authenticator for InMemoryAuthenticator {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DenyAllAuthenticator;
-
-impl Authenticator for DenyAllAuthenticator {
-    fn authenticate(
-        &self,
-        _username: &str,
-        _password: &[u8],
-    ) -> Result<Option<AuthIdentity>, AuthError> {
-        Ok(None)
-    }
-}
-
 /// Result of decoding one complete command, before command-specific parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RawCommand {
@@ -1160,9 +1160,15 @@ impl CommandDecoder {
                     .iter()
                     .position(|byte| *byte == b'\n')
                 {
+                    let skipped = &self.buf[self.start..self.start + position];
+                    let skipped = skipped.strip_suffix(b"\r").unwrap_or(skipped);
+                    let chained = matches!(trailing_literal(skipped), Some(Ok(m)) if m.non_sync);
                     self.start += position + 1;
                     self.skip_line = false;
                     self.compact();
+                    if chained {
+                        return Some(DecodeEvent::Fatal(None, "Invalid literal"));
+                    }
                     continue;
                 }
                 self.buf.clear();
@@ -1209,18 +1215,23 @@ impl CommandDecoder {
                 }
             };
 
+            if self.tag.is_none() {
+                self.tag = tag_hint_from_line(&line);
+            }
+            let raw_marker = trailing_literal(&line);
             self.command_bytes = self.command_bytes.saturating_add(line.len() + 2);
             if self.command_bytes > limits.max_command_bytes {
+                if let Some(Ok(marker)) = raw_marker
+                    && marker.non_sync
+                {
+                    return Some(self.refuse_literal(marker, limits, "Command too large"));
+                }
                 let tag = self.tag.clone();
                 self.reset_command();
                 return Some(DecodeEvent::Bad(tag, "Command too large"));
             }
 
-            if self.tag.is_none() {
-                self.tag = tag_hint_from_line(&line);
-            }
-            let marker = trailing_literal(&line);
-            let marker = match marker {
+            let marker = match raw_marker {
                 None => None,
                 Some(Ok(marker)) => Some(marker),
                 Some(Err(())) => {
@@ -1237,6 +1248,9 @@ impl CommandDecoder {
             let segment_tokens = match tokenize_line(token_source) {
                 Ok(tokens) => tokens,
                 Err(reason) => {
+                    if let Some(marker) = marker.filter(|m| m.non_sync) {
+                        return Some(self.refuse_literal(marker, limits, reason));
+                    }
                     let tag = self.tag.clone();
                     self.reset_command();
                     return Some(DecodeEvent::Bad(tag, reason));
@@ -2108,7 +2122,7 @@ impl ParseError {
 /// `utf8`: UTF8=ACCEPT or IMAP4rev2 is enabled, so mailbox names arrive in
 /// UTF-8 and are converted to the stored modified UTF-7.
 fn parse_command(
-    raw: &RawCommand,
+    mut raw: RawCommand,
     limits: &ImapLimits,
     utf8: bool,
 ) -> Result<CommandRequest, ParseError> {
@@ -2123,6 +2137,7 @@ fn parse_command(
         return Err(ParseError::invalid("Invalid tag"));
     }
     let tag = tag.clone();
+    let mut append_msg_pos = None;
     let mut cursor = Cursor::new(&raw.tokens[1..], limits);
     cursor.utf8 = utf8;
     let verb = cursor.atom()?.to_ascii_uppercase();
@@ -2331,8 +2346,12 @@ fn parse_command(
                 cursor.next();
                 cursor.expect_lparen()?;
             }
+            let msg_index = cursor.position + 1;
             let message = match cursor.next() {
-                Some(Token::String(bytes)) if !bytes.is_empty() => bytes.clone(),
+                Some(Token::String(bytes)) if !bytes.is_empty() => {
+                    append_msg_pos = Some(msg_index);
+                    Vec::new()
+                }
                 _ => return Err(ParseError::invalid("APPEND needs a message literal")),
             };
             if utf8 && !matches!(cursor.next(), Some(Token::RParen)) {
@@ -2432,6 +2451,12 @@ fn parse_command(
         _ => return Err(ParseError::invalid("Unknown command")),
     };
     cursor.expect_end()?;
+    let mut command = command;
+    if let (Command::Append { message, .. }, Some(pos)) = (&mut command, append_msg_pos)
+        && let Some(Token::String(bytes)) = raw.tokens.get_mut(pos)
+    {
+        *message = std::mem::take(bytes);
+    }
     Ok(CommandRequest { tag, command })
 }
 
@@ -3113,11 +3138,14 @@ impl<'a> Cursor<'a> {
         Ok(items)
     }
 
-    /// A METADATA entry name (RFC 5464 3.2).
-    fn metadata_entry(&mut self) -> Result<String, ParseError> {
+    /// A METADATA entry name (RFC 5464 3.2); GETMETADATA also accepts the
+    /// `/private` and `/shared` roots (RFC 5464 4.2).
+    fn metadata_entry(&mut self, allow_root: bool) -> Result<String, ParseError> {
         let name = String::from_utf8(self.astring()?)
             .map_err(|_| ParseError::invalid("Invalid entry name"))?;
-        if !crate::imap_metadata::valid_entry(&name) {
+        let is_root = allow_root
+            && (name.eq_ignore_ascii_case("/private") || name.eq_ignore_ascii_case("/shared"));
+        if !is_root && !crate::imap_metadata::valid_entry(&name) {
             return Err(ParseError::invalid("Invalid entry name"));
         }
         Ok(name.to_ascii_lowercase())
@@ -3155,14 +3183,14 @@ impl<'a> Cursor<'a> {
         if matches!(self.peek(), Some(Token::LParen)) {
             self.next();
             while !self.peek_rparen() {
-                entries.push(self.metadata_entry()?);
+                entries.push(self.metadata_entry(true)?);
                 if entries.len() > crate::imap_metadata::MAX_ENTRIES {
                     return Err(ParseError::invalid("Too many entries"));
                 }
             }
             self.next();
         } else {
-            entries.push(self.metadata_entry()?);
+            entries.push(self.metadata_entry(true)?);
         }
         if entries.is_empty() {
             return Err(ParseError::invalid("Missing entry"));
@@ -3181,7 +3209,7 @@ impl<'a> Cursor<'a> {
         self.expect_lparen()?;
         let mut changes = Vec::new();
         while !self.peek_rparen() {
-            let entry = self.metadata_entry()?;
+            let entry = self.metadata_entry(false)?;
             let value = match self.next() {
                 Some(Token::Atom(atom)) if atom.eq_ignore_ascii_case("NIL") => None,
                 Some(Token::String(value)) => Some(value.clone()),
@@ -3515,7 +3543,11 @@ pub(crate) fn parse_internal_date(value: &str) -> Option<std::time::SystemTime> 
     let day = search_day(date)? - 719_468; // days since 1970-01-01
     let parts: Vec<i64> = time
         .split(':')
-        .map(|p| p.parse().ok())
+        .map(|p| {
+            (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| p.parse().ok())
+                .flatten()
+        })
         .collect::<Option<_>>()?;
     let [h, m, s] = parts[..] else { return None };
     let sign = match zone.as_bytes().first()? {
@@ -3523,7 +3555,11 @@ pub(crate) fn parse_internal_date(value: &str) -> Option<std::time::SystemTime> 
         b'-' => -1,
         _ => return None,
     };
-    let zone: i64 = zone.get(1..).filter(|z| z.len() == 4)?.parse().ok()?;
+    let zone: i64 = zone
+        .get(1..)
+        .filter(|z| z.len() == 4 && z.bytes().all(|b| b.is_ascii_digit()))?
+        .parse()
+        .ok()?;
     if h > 23 || m > 59 || s > 60 || zone % 100 > 59 {
         return None;
     }
@@ -3790,8 +3826,8 @@ fn parse_section(inside: &str, limits: &ImapLimits) -> Result<Section, ParseErro
                 .and_then(|value| value.strip_suffix(')'))
                 .ok_or_else(|| ParseError::invalid("Invalid header field list"))?;
             let mut fields_out = Vec::new();
-            for field in fields.split_whitespace() {
-                validate_header_field(field)?;
+            for field in parse_header_field_list(fields)? {
+                validate_header_field(&field)?;
                 let field = field.to_ascii_uppercase();
                 if !fields_out
                     .iter()
@@ -3815,12 +3851,68 @@ fn parse_section(inside: &str, limits: &ImapLimits) -> Result<Section, ParseErro
     Err(ParseError::invalid("Unsupported fetch section"))
 }
 
+fn parse_header_field_list(raw: &str) -> Result<Vec<String>, ParseError> {
+    let mut fields = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut value = Vec::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    b'\\' => {
+                        i += 1;
+                        let Some(&escaped) = bytes.get(i) else {
+                            return Err(ParseError::invalid("Invalid header field"));
+                        };
+                        if !matches!(escaped, b'"' | b'\\') {
+                            return Err(ParseError::invalid("Invalid header field"));
+                        }
+                        value.push(escaped);
+                        i += 1;
+                    }
+                    b => {
+                        value.push(b);
+                        i += 1;
+                    }
+                }
+            }
+            if !closed {
+                return Err(ParseError::invalid("Invalid header field"));
+            }
+            let s = String::from_utf8(value)
+                .map_err(|_| ParseError::invalid("Invalid header field"))?;
+            fields.push(s);
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            fields.push(raw[start..i].to_owned());
+        }
+    }
+    Ok(fields)
+}
+
 fn validate_header_field(field: &str) -> Result<(), ParseError> {
     if field.is_empty()
         || field.len() > 64
         || !field
             .bytes()
-            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b':' | b'(' | b')'))
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b':' | b'(' | b')' | b'"'))
     {
         return Err(ParseError::invalid("Invalid header field"));
     }
@@ -3873,18 +3965,16 @@ fn extract_header_fields(header: &[u8], fields: &[String], invert: bool) -> Vec<
     output
 }
 
-fn header_value<'a>(header: &'a [u8], field: &str) -> Option<&'a [u8]> {
-    for line in header_lines(header) {
-        if header_field_name(line).is_some_and(|name| name.eq_ignore_ascii_case(field)) {
-            let colon = line.iter().position(|byte| *byte == b':')?;
-            let mut start = colon + 1;
-            while start < line.len() && matches!(line[start], b' ' | b'\t') {
-                start += 1;
-            }
-            return Some(&line[start..]);
-        }
+fn same_mailbox(a: &str, b: &str) -> bool {
+    a == b || (a.eq_ignore_ascii_case("INBOX") && b.eq_ignore_ascii_case("INBOX"))
+}
+
+fn canonical_inbox(name: String) -> String {
+    if name.eq_ignore_ascii_case("INBOX") {
+        "INBOX".to_owned()
+    } else {
+        name
     }
-    None
 }
 
 #[derive(Debug)]
@@ -3972,7 +4062,12 @@ pub struct ImapSession<M: Mailbox, A: Authenticator> {
     /// Annotation change counters last seen, while annotation changes are
     /// reported (SELECT (ANNOTATE), NOTIFY AnnotationChange).
     annotation_seen: Option<crate::imap_annotate::Versions>,
+    annotation_watermark: Option<(i64, i64)>,
+    /// Set by the listener on disconnect/timeout to abort running SEARCH loops.
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
+
+type MetadataCacheEntry = (Option<std::time::SystemTime>, BTreeMap<String, Vec<u8>>);
 
 /// A NOTIFY SET and what the client was last told, to report differences.
 struct NotifyState {
@@ -3985,8 +4080,9 @@ struct NotifyState {
     /// Last STATUS line sent (or baseline) per watched mailbox, with the
     /// change token it was taken at.
     status: BTreeMap<String, (Option<Vec<std::time::SystemTime>>, Vec<u8>)>,
-    /// Annotations per mailbox (`None`: server) for the metadata events.
-    metadata: BTreeMap<Option<String>, BTreeMap<String, Vec<u8>>>,
+    /// Annotations per mailbox (`None`: server) for the metadata events,
+    /// gated by file modification timestamp.
+    metadata: BTreeMap<Option<String>, MetadataCacheEntry>,
 }
 
 struct SnapshotCache {
@@ -4063,6 +4159,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             sieve: None,
             contexts: Vec::new(),
             annotation_seen: None,
+            annotation_watermark: None,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             snapshot_cache: std::sync::Mutex::new(None),
             condstore: false,
             qresync: false,
@@ -4073,6 +4171,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             compressed: false,
             notify: None,
         })
+    }
+
+    /// Flag shared with the session listener so disconnects cancel in-flight SEARCH.
+    pub fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.cancel.clone()
     }
 
     /// Train the spam filter when the user moves mail into or out of Junk.
@@ -4458,11 +4561,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     }
 
     fn dispatch(&mut self, raw: RawCommand) -> Vec<Vec<u8>> {
-        match parse_command(&raw, &self.limits, self.utf8) {
+        let tag_hint = raw.tag.clone();
+        match parse_command(raw, &self.limits, self.utf8) {
             Ok(request) => self.execute(request),
             Err(error) => {
-                let tag = raw
-                    .tag
+                let tag = tag_hint
                     .as_deref()
                     .filter(|tag| tag.len() <= self.limits.max_tag_bytes && syntactic_tag(tag))
                     .unwrap_or("*");
@@ -4613,11 +4716,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 tagged_ok(&tag, "ID completed"),
             ],
             Command::Enable(wanted) => {
-                if self.state == SessionState::NotAuthenticated {
+                if self.state != SessionState::Authenticated {
                     return vec![bad_state(&tag)];
                 }
                 let condstore = self.mailbox.extensions().condstore;
                 let mut enabled = String::from("ENABLED");
+                let mut seen: Vec<String> = Vec::new();
                 let mut out = Vec::new();
                 for name in wanted {
                     match name.as_str() {
@@ -4635,9 +4739,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                         // Unknown or unsupported extensions are not enabled.
                         _ => continue,
                     }
-                    if !enabled.ends_with(&format!(" {name}")) {
+                    if !seen.contains(&name) {
                         enabled.push(' ');
                         enabled.push_str(&name);
+                        seen.push(name);
                     }
                 }
                 out.push(untagged(&enabled));
@@ -4946,7 +5051,19 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 }
                 let target = (!mailbox.is_empty()).then_some(mailbox.as_str());
                 match self.mailbox.set_metadata(target, &changes) {
-                    Ok(()) => vec![tagged_ok(&tag, "SETMETADATA completed")],
+                    Ok(()) => {
+                        if self.notify.is_some()
+                            && let Ok(now) = self.mailbox.metadata(target)
+                        {
+                            let stamp = self.mailbox.metadata_stamp(target);
+                            if let Some(state) = self.notify.as_mut() {
+                                state
+                                    .metadata
+                                    .insert(target.map(str::to_owned), (stamp, now));
+                            }
+                        }
+                        vec![tagged_ok(&tag, "SETMETADATA completed")]
+                    }
                     Err(MailboxError::Limit) => {
                         vec![tagged_no(&tag, "[METADATA TOOMANY] Too many entries")]
                     }
@@ -4971,11 +5088,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 self.mailbox_change(&tag, "CREATE", |m| m.create_mailbox(&mailbox))
             }
             Command::Delete { mailbox } => {
-                let selected = self.selected.as_ref().is_some_and(|s| {
-                    s.name == mailbox
-                        || (s.name.eq_ignore_ascii_case("INBOX")
-                            && mailbox.eq_ignore_ascii_case("INBOX"))
-                });
+                let selected = self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|s| same_mailbox(&s.name, &mailbox));
                 let out = self.mailbox_change(&tag, "DELETE", |m| m.delete_mailbox(&mailbox));
                 let deleted = out
                     .last()
@@ -4987,12 +5103,27 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             }
             Command::Rename { from, to } => {
                 let mut out = self.mailbox_change(&tag, "RENAME", |m| m.rename_mailbox(&from, &to));
+                let ok = out
+                    .last()
+                    .is_some_and(|l| l.starts_with(format!("{tag} OK").as_bytes()));
+                if ok {
+                    let delimiter = self.mailbox.delimiter();
+                    let prefix = format!("{from}{delimiter}");
+                    if let Some(selected) = self.selected.as_mut() {
+                        if same_mailbox(&selected.name, &from) {
+                            selected.name = canonical_inbox(to.clone());
+                        } else if let Some(suffix) = selected.name.strip_prefix(&prefix) {
+                            selected.name = format!("{to}{delimiter}{suffix}");
+                        }
+                    }
+                    if let Ok(mut cache) = self.snapshot_cache.lock() {
+                        *cache = None;
+                    }
+                }
                 // RFC 9051 6.3.6: the new name's LIST with OLDNAME, so the
                 // client can tie it to the name it sent (names may be trimmed).
                 if self.rev2
-                    && out
-                        .last()
-                        .is_some_and(|l| l.starts_with(format!("{tag} OK").as_bytes()))
+                    && ok
                     && let Some(line) = self
                         .list_line(&to, false)
                         .or_else(|| self.list_line(to.trim(), false))
@@ -5280,14 +5411,17 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             }
         };
         let delimiter = self.mailbox.delimiter();
-        let is_subscribed = |name: &str| subscriptions.iter().any(|s| s == name);
+        let sub_set: HashSet<&str> = subscriptions.iter().map(String::as_str).collect();
+        let existing_map: HashMap<&str, &MailboxEntry> =
+            existing.iter().map(|e| (e.name.as_str(), e)).collect();
+        let is_subscribed = |name: &str| sub_set.contains(name);
         // Parents shown only for a subscribed child (RFC 5258 CHILDINFO).
         let mut childinfo = HashSet::new();
         let names: Vec<MailboxEntry> = if subscribed || options.select_subscribed {
             let mut names: Vec<MailboxEntry> = subscriptions
                 .iter()
                 .map(|name| {
-                    let found = existing.iter().find(|e| e.name == *name);
+                    let found = existing_map.get(name.as_str()).copied();
                     let mut attributes = found.map(|e| e.attributes.clone()).unwrap_or_default();
                     if !subscribed && found.is_none() {
                         attributes.push("\\NonExistent".to_owned());
@@ -5322,11 +5456,12 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             .filter(|pattern| !pattern.is_empty())
             .map(|pattern| resolve_list_pattern(&reference, pattern, delimiter))
             .collect();
-        let all_names: Vec<String> = if subscribed {
+        let mut all_names: Vec<String> = if subscribed {
             names.iter().map(|e| e.name.clone()).collect()
         } else {
             existing.iter().map(|e| e.name.clone()).collect()
         };
+        all_names.sort_unstable();
         let mut entries: Vec<MailboxEntry> = names
             .into_iter()
             .filter(|entry| {
@@ -5368,7 +5503,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 entry.attributes.insert(0, role.to_owned());
             }
             let prefix = format!("{}{}", entry.name, delimiter);
-            let has_children = all_names.iter().any(|n| n.starts_with(&prefix));
+            let idx = all_names.partition_point(|n| n.as_str() < prefix.as_str());
+            let has_children = all_names.get(idx).is_some_and(|n| n.starts_with(&prefix));
             if !subscribed
                 && !entry.attributes.iter().any(|a| {
                     a.eq_ignore_ascii_case("\\HasChildren")
@@ -5742,20 +5878,20 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
 
     /// After the client's own APPEND/COPY/MOVE into `mailbox`.
     fn notify_refresh_status(&mut self, mailbox: &str) {
-        let Some(flags) = self.notify.as_ref().and_then(|state| {
+        let Some((key, flags)) = self.notify.as_ref().and_then(|state| {
             state
                 .status
                 .keys()
-                .any(|name| name == mailbox)
-                .then(|| state.set.groups.iter().any(|(_, e)| e.flags))
+                .find(|name| same_mailbox(name, mailbox))
+                .map(|name| (name.clone(), state.set.groups.iter().any(|(_, e)| e.flags)))
         }) else {
             return;
         };
-        let token = self.mailbox.change_token(mailbox);
-        if let Some(line) = self.notify_status_line(mailbox, flags)
+        let token = self.mailbox.change_token(&key);
+        if let Some(line) = self.notify_status_line(&key, flags)
             && let Some(state) = self.notify.as_mut()
         {
-            state.status.insert(mailbox.to_owned(), (token, line));
+            state.status.insert(key, (token, line));
         }
     }
 
@@ -5847,11 +5983,9 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 a.eq_ignore_ascii_case("\\Noselect") || a.eq_ignore_ascii_case("\\NonExistent")
             });
             if !selectable
-                || selected.as_deref().is_some_and(|s| {
-                    s == entry.name
-                        || (s.eq_ignore_ascii_case("INBOX")
-                            && entry.name.eq_ignore_ascii_case("INBOX"))
-                })
+                || selected
+                    .as_deref()
+                    .is_some_and(|s| same_mailbox(s, &entry.name))
             {
                 continue;
             }
@@ -5892,12 +6026,16 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         state.status = status;
 
-        // RFC 5465 5.6/5.7: annotation changes, by entry name.
+        // RFC 5465 5.6/5.7: annotation changes, by entry name (capped like
+        // message watches and gated on file mtime).
         let mut targets: Vec<Option<String>> = Vec::new();
         if state.set.groups.iter().any(|(_, e)| e.server_metadata) {
             targets.push(None);
         }
         for entry in &entries {
+            if targets.len() >= MAX_NOTIFY_MAILBOXES {
+                break;
+            }
             if state.set.groups.iter().any(|(f, e)| {
                 e.mailbox_metadata
                     && self.notify_scope(f, &entry.name, &subscriptions, inboxes.as_ref())
@@ -5907,10 +6045,19 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         }
         let mut metadata = BTreeMap::new();
         for target in targets {
+            let stamp = self.mailbox.metadata_stamp(target.as_deref());
+            let previous = state.metadata.remove(&target);
+            if let Some((old_stamp, old_map)) = &previous
+                && stamp.is_some()
+                && *old_stamp == stamp
+            {
+                metadata.insert(target, (*old_stamp, old_map.clone()));
+                continue;
+            }
             let Ok(now) = self.mailbox.metadata(target.as_deref()) else {
                 continue;
             };
-            if report && let Some(before) = state.metadata.get(&target) {
+            if report && let Some((_, before)) = &previous {
                 let changed: Vec<&String> = before
                     .keys()
                     .chain(now.keys())
@@ -5932,7 +6079,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     out.push(line.into_bytes());
                 }
             }
-            metadata.insert(target, now);
+            metadata.insert(target, (stamp, now));
         }
         state.metadata = metadata;
         self.notify = Some(state);
@@ -6377,6 +6524,14 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         if message.len() > self.limits.max_message_bytes {
             return vec![tagged_no(&tag, "[LIMIT] Message too large")];
         }
+        let _large_guard = if message.len() > LARGE_OP_THRESHOLD {
+            match large_op_permits().try_acquire() {
+                Ok(permit) => Some(permit),
+                Err(_) => return vec![tagged_no(&tag, "[LIMIT] Server busy")],
+            }
+        } else {
+            None
+        };
         if let Some(refusal) = annotation_refusal(annotations) {
             return vec![tagged_no(&tag, refusal)];
         }
@@ -6413,7 +6568,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 if self
                     .selected
                     .as_ref()
-                    .is_some_and(|selected| selected.name == mailbox)
+                    .is_some_and(|selected| same_mailbox(&selected.name, &mailbox))
                 {
                     out.extend(self.mailbox_updates());
                 }
@@ -6582,7 +6737,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             return failed("[LIMIT] Response exceeds limit");
         }
         self.selected = Some(SelectedMailbox {
-            name: mailbox,
+            name: canonical_inbox(mailbox),
             read_only,
             uid_validity: snapshot.uid_validity,
             known: snapshot
@@ -6790,8 +6945,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let mut used = 0usize;
         let mut limited = false;
         let mut oversize = earlier_oversize;
-        let mut seen_now = Vec::new();
+        let mut seen_now: Vec<(u32, u32, Vec<String>)> = Vec::new();
         let mut last_key = None;
+        let has_flags_item = effective
+            .iter()
+            .any(|item| matches!(item, FetchItem::Flags));
         for (sequence, message) in view {
             let key = if uid { message.uid } else { sequence };
             if key <= after
@@ -6801,6 +6959,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 continue;
             }
             let loaded;
+            let mut full_body = false;
+            let mut _large_guard = None;
             let message = if effective.iter().any(FetchItem::needs_body) {
                 // Phones fetch headers of thousands of messages at once; for
                 // those only the header block is read, not every message.
@@ -6813,16 +6973,27 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     oversize = true;
                     continue;
                 }
+                if !headers_only && message.size > LARGE_OP_THRESHOLD as u64 {
+                    match large_op_permits().try_acquire() {
+                        Ok(permit) => _large_guard = Some(permit),
+                        Err(_) => {
+                            out.push(tagged_no(&tag, "[LIMIT] Server busy"));
+                            return out;
+                        }
+                    }
+                }
                 let loaded_message = if headers_only {
                     let mut copy = message.clone();
                     match self.mailbox.load_header(&selected.name, &mut copy) {
                         // Its header is sent rewritten if the body has NUL.
                         Ok(()) if crate::imap_mime::binary_message(&copy.raw) => {
+                            full_body = true;
                             self.with_body(&selected.name, message)
                         }
                         result => result.map(|()| copy),
                     }
                 } else {
+                    full_body = true;
                     self.with_body(&selected.name, message)
                 };
                 match loaded_message {
@@ -6843,34 +7014,18 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 message
             };
             // Every item but BINARY is sent from the NUL-free textual form
-            // (RFC 9051 4.3); RFC822.SIZE is its length, as W= records.
+            // (RFC 9051 4.3); RFC822.SIZE is its length only when the full
+            // body was loaded so header-only fetches keep the stored size.
             let textual = crate::imap_mime::textual(&message.raw).map(|raw| Message {
-                size: raw.len() as u64,
+                size: if full_body {
+                    raw.len() as u64
+                } else {
+                    message.size
+                },
                 raw,
                 ..message.clone()
             });
             let shown = textual.as_ref().unwrap_or(message);
-            let view = |item: &FetchItem| {
-                if matches!(item, FetchItem::Binary { .. }) {
-                    message
-                } else {
-                    shown
-                }
-            };
-            // ANNOTATION data, rendered once for the check and the reply.
-            let mut decoded = Vec::with_capacity(effective.len());
-            let mut annotation_bytes = 0usize;
-            for item in &effective {
-                decoded.push(match item {
-                    FetchItem::Annotation { entries, attribs } => {
-                        let values = annotations.get(&message.uid).map_or(&[][..], Vec::as_slice);
-                        let data = render_annotation(entries, attribs, values);
-                        annotation_bytes += data.len();
-                        Some(data)
-                    }
-                    _ => None,
-                });
-            }
             let mut flags = message.flags.clone();
             let wants_unpeeked_body = effective.iter().any(FetchItem::sets_seen);
             let mark_seen =
@@ -6880,17 +7035,60 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             if mark_seen {
                 bound_flags.push("\\Seen".to_owned());
             }
+            // Cache ANNOTATION, ENVELOPE, BODYSTRUCTURE, and numbered-part BODY
+            // once for both the size check and final response rendering.
+            let mut decoded = Vec::with_capacity(effective.len());
             let prefix = format!("* {sequence} FETCH (");
-            let mut bound = prefix
-                .len()
-                .saturating_add(2)
-                .saturating_add(annotation_bytes);
+            let mut bound = prefix.len().saturating_add(2);
             for item in &effective {
-                bound = bound.saturating_add(
-                    fetch_item_bound(item, view(item), &bound_flags).saturating_add(1),
-                );
+                match item {
+                    FetchItem::Annotation { entries, attribs } => {
+                        let values = annotations.get(&message.uid).map_or(&[][..], Vec::as_slice);
+                        let data = render_annotation(entries, attribs, values);
+                        bound = bound.saturating_add(data.len().saturating_add(1));
+                        decoded.push(Some(data));
+                    }
+                    FetchItem::Envelope | FetchItem::BodyStructure { .. } => {
+                        let data = render_fetch_item(item, shown, &bound_flags);
+                        bound = bound.saturating_add(data.len().saturating_add(1));
+                        decoded.push(Some(data));
+                    }
+                    FetchItem::Body { part, .. } if !part.is_empty() => {
+                        let data = render_fetch_item(item, shown, &bound_flags);
+                        bound = bound.saturating_add(data.len().saturating_add(1));
+                        decoded.push(Some(data));
+                    }
+                    FetchItem::Binary {
+                        size,
+                        part,
+                        partial,
+                        ..
+                    } => {
+                        let data = match (size, partial) {
+                            (true, _) => 24,
+                            (false, Some(partial)) => partial.count,
+                            (false, None) => message.raw.len(),
+                        };
+                        bound = bound.saturating_add(48 + 11 * part.len() + data + 1);
+                        decoded.push(None);
+                    }
+                    _ => {
+                        bound = bound.saturating_add(
+                            fetch_item_bound(item, shown, &bound_flags).saturating_add(1),
+                        );
+                        decoded.push(None);
+                    }
+                }
+            }
+            if mark_seen && !has_flags_item {
+                let extra_flags = 8 + bound_flags.iter().map(|flag| flag.len() + 1).sum::<usize>();
+                bound = bound.saturating_add(extra_flags);
             }
             if used.saturating_add(bound) > self.limits.max_response_bytes {
+                if used == 0 {
+                    oversize = true;
+                    continue;
+                }
                 limited = true;
                 break;
             }
@@ -6913,6 +7111,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 }
             }
             last_key = Some(key);
+            let mut marked_now = false;
             if mark_seen {
                 let update = FlagUpdate {
                     mode: StoreMode::Add,
@@ -6923,7 +7122,8 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                         .store_flags_at(&selected.name, message, &update)
                 {
                     flags = updated;
-                    seen_now.push((sequence, message.uid));
+                    marked_now = true;
+                    seen_now.push((sequence, message.uid, flags.clone()));
                 }
             }
             let mut response = prefix.into_bytes();
@@ -6936,13 +7136,26 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     None => response.extend_from_slice(&render_fetch_item(item, shown, &flags)),
                 }
             }
+            if marked_now && !has_flags_item {
+                if !effective.is_empty() {
+                    response.push(b' ');
+                }
+                response.extend_from_slice(&render_fetch_item(&FetchItem::Flags, shown, &flags));
+            }
             response.extend_from_slice(b")\r\n");
             used = used.saturating_add(response.len());
             out.push(response);
         }
-        if self.condstore && !seen_now.is_empty() {
-            // The implicit \Seen gave these a new mod-sequence (RFC 7162 3.2.4).
-            out.extend(self.modseq_updates(&selected.name, &seen_now));
+        if !seen_now.is_empty() {
+            for (sequence, uid, flags) in &seen_now {
+                self.note_flags(*sequence, *uid, flags);
+            }
+            if self.condstore {
+                let pairs: Vec<(u32, u32)> =
+                    seen_now.iter().map(|(seq, uid, _)| (*seq, *uid)).collect();
+                // The implicit \Seen gave these a new mod-sequence (RFC 7162 3.2.4).
+                out.extend(self.modseq_updates(&selected.name, &pairs));
+            }
         }
         if let (true, true, Some(after)) = (limited, resumable, last_key) {
             // Outlook asks for dozens of whole messages at once: send them in
@@ -7271,11 +7484,13 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     // another session's change since the last poll goes unreported; keep the
     // own write's (key, counter) pairs instead if clients miss such changes.
     fn annotation_rebaseline(&mut self) {
-        self.annotation_seen = if self.annotation_watching() {
-            self.mailbox.annotation_versions().ok()
+        if self.annotation_watching() {
+            self.annotation_watermark = self.mailbox.annotation_watermark().ok();
+            self.annotation_seen = self.mailbox.annotation_versions().ok();
         } else {
-            None
-        };
+            self.annotation_watermark = None;
+            self.annotation_seen = None;
+        }
     }
 
     /// Annotation changes since the baseline: `* n FETCH (UID u ANNOTATION
@@ -7283,8 +7498,15 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
     /// 4.4; RFC 5465 5.1) and STATUS for other watched mailboxes.
     fn annotation_changes(&mut self) -> Vec<Vec<u8>> {
         if !self.annotation_watching() {
+            self.annotation_watermark = None;
             self.annotation_seen = None;
             return Vec::new();
+        }
+        if let Ok(wm) = self.mailbox.annotation_watermark() {
+            if self.annotation_watermark == Some(wm) && self.annotation_seen.is_some() {
+                return Vec::new();
+            }
+            self.annotation_watermark = Some(wm);
         }
         let Ok(now) = self.mailbox.annotation_versions() else {
             return Vec::new();
@@ -7320,7 +7542,7 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             let numbers = self.known_numbers();
             let mut candidates = Vec::new();
             for ((mailbox, at, uid), entries) in &changed {
-                if mailbox != name || Some(*at) != validity {
+                if !same_mailbox(mailbox, name) || Some(*at) != validity {
                     continue;
                 }
                 let Some(number) = numbers.get(uid) else {
@@ -7348,7 +7570,11 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         let mut names: Vec<String> = changed
             .keys()
             .map(|(mailbox, ..)| mailbox.clone())
-            .filter(|mailbox| selected.as_ref().is_none_or(|(name, _)| name != mailbox))
+            .filter(|mailbox| {
+                selected
+                    .as_ref()
+                    .is_none_or(|(name, _)| !same_mailbox(name, mailbox))
+            })
             .filter(|mailbox| {
                 state.set.groups.iter().any(|(f, e)| {
                     e.annotation && self.notify_scope(f, mailbox, &subscriptions, inboxes.as_ref())
@@ -7815,6 +8041,15 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
             all: true,
             ..SearchReturn::default()
         })) {
+            let modseq = (uses_modseq(criteria) && !numbers.is_empty()).then_some(highest);
+            let line = esearch_line(&tag, uid, &ret, &numbers, modseq);
+            if line.len() > self.limits.max_response_bytes {
+                if ret.save {
+                    self.saved_search.clear();
+                }
+                out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
+                return out;
+            }
             if ret.save {
                 // RFC 5182 2.4: MIN/MAX alone save just those messages.
                 self.saved_search = match (ret.min, ret.max, ret.all || ret.count) {
@@ -7850,12 +8085,6 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                 && ret.partial.is_none()
             {
                 out.push(tagged_ok(&tag, "SEARCH completed"));
-                return out;
-            }
-            let modseq = (uses_modseq(criteria) && !numbers.is_empty()).then_some(highest);
-            let line = esearch_line(&tag, uid, &ret, &numbers, modseq);
-            if line.len() > self.limits.max_response_bytes {
-                out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
                 return out;
             }
             out.push(line.into_bytes());
@@ -8112,6 +8341,14 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                     .collect();
                 let modseq = (uses_modseq(criteria) && !items.is_empty()).then_some(highest);
                 if let Some(ret) = ret {
+                    let line = esearch_line(&tag, uid, &ret, &numbers, modseq);
+                    if line.len() > self.limits.max_response_bytes {
+                        if ret.save {
+                            self.saved_search.clear();
+                        }
+                        out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
+                        return out;
+                    }
                     if ret.save {
                         // `$` is a set (mailbox order); MIN/MAX alone save those.
                         let mut saved: Vec<u32> = if ret.all || ret.count || !(ret.min || ret.max) {
@@ -8163,11 +8400,6 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
                         && ret.partial.is_none()
                     {
                         out.push(tagged_ok(&tag, "SORT completed"));
-                        return out;
-                    }
-                    let line = esearch_line(&tag, uid, &ret, &numbers, modseq);
-                    if line.len() > self.limits.max_response_bytes {
-                        out.push(tagged_no(&tag, "[LIMIT] Response exceeds limit"));
                         return out;
                     }
                     out.push(line.into_bytes());
@@ -8236,6 +8468,10 @@ impl<M: Mailbox, A: Authenticator> ImapSession<M, A> {
         // Bounds the disk reads of one SEARCH (it also runs on after a disconnect).
         let mut budget = self.limits.max_search_bytes;
         for (sequence, message) in view {
+            if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                out.push(tagged_no(tag, "Search cancelled"));
+                return Err(out);
+            }
             let loaded;
             let message = if load == SearchLoad::Nothing {
                 message
@@ -8436,30 +8672,44 @@ fn sort_context_moves(
     let before = |x: &crate::imap_sort::SortItem, item: &crate::imap_sort::SortItem| {
         crate::imap_sort::order(x, item, keys).is_lt()
     };
+    let positions: HashMap<u32, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.number, i))
+        .collect();
     let mut changes = Vec::new();
     for (uid, item) in retest {
-        match (items.iter().position(|i| i.number == uid), item) {
+        match (positions.get(&uid).copied(), item) {
             (None, None) => {}
             (Some(index), Some(item)) => {
-                let old = items.remove(index);
-                if items.partition_point(|x| before(x, &item)) == index {
-                    items.insert(index, item);
+                let same_place = (index == 0 || !before(&item, &items[index - 1]))
+                    && (index + 1 == items.len() || !before(&items[index + 1], &item));
+                if same_place {
+                    items[index] = item;
                 } else {
-                    items.insert(index, old);
                     changes.push((uid, Some(item)));
                 }
             }
             (_, item) => changes.push((uid, item)),
         }
     }
+    if changes.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let changing: HashSet<u32> = changes.iter().map(|(uid, _)| *uid).collect();
     let mut removals = Vec::new();
-    for (uid, _) in &changes {
-        if let Some(index) = items.iter().position(|i| i.number == *uid) {
-            items.remove(index);
-            results.remove(uid);
-            removals.push((index + 1, *uid));
+    let mut kept = Vec::with_capacity(items.len());
+    let mut removed_count = 0usize;
+    for (i, item) in items.drain(..).enumerate() {
+        if changing.contains(&item.number) {
+            results.remove(&item.number);
+            removals.push((i + 1 - removed_count, item.number));
+            removed_count += 1;
+        } else {
+            kept.push(item);
         }
     }
+    *items = kept;
     let mut additions = Vec::new();
     for (uid, item) in changes {
         if let Some(item) = item {
@@ -8805,8 +9055,8 @@ fn append_search_text(raw: &[u8], whole: bool, depth: usize, text: &mut String) 
             text.push('\n');
         }
     }
-    let parts = crate::mime::text_parts(raw);
-    let mut complete = parts.len() < crate::mime::MAX_PARTS;
+    let (parts, truncated) = crate::mime::text_parts_checked(raw);
+    let mut complete = !truncated;
     for part in parts {
         if part.media_type.is_empty() || part.media_type.starts_with("text/") {
             text.push_str(&part.text());
@@ -8886,11 +9136,17 @@ fn search_matches_in(
         } => {
             let date = if *sent {
                 let (header, _) = crate::mime::split(&message.raw);
-                header_value(header, "DATE")
-                    .and_then(|v| std::str::from_utf8(v).ok())
-                    .and_then(search_day)
+                let fields = crate::mime::header_fields(header);
+                crate::mime::header(&fields, "date").and_then(search_day)
             } else {
-                search_day(message.internal_date.split(' ').next().unwrap_or(""))
+                search_day(
+                    message
+                        .internal_date
+                        .trim_start()
+                        .split(' ')
+                        .next()
+                        .unwrap_or(""),
+                )
             };
             date.is_some_and(|date| date.cmp(day) == *order || (*inclusive && date == *day))
         }
@@ -9561,6 +9817,29 @@ pub(crate) async fn serve_sessions<F, Fut>(
     .await;
 }
 
+const LARGE_OP_THRESHOLD: usize = 1_048_576;
+
+fn large_op_permits() -> &'static tokio::sync::Semaphore {
+    static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| tokio::sync::Semaphore::new(8))
+}
+
+fn unauth_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static PERMITS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    PERMITS
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(128)))
+        .clone()
+}
+
+struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn session_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
     static SESSIONS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
@@ -9610,6 +9889,9 @@ pub async fn serve(
             let throttle = throttle.clone();
             let shares = shares.clone();
             async move {
+                let Ok(unauth_permit) = unauth_permits().try_acquire_owned() else {
+                    return;
+                };
                 // Clients keep IMAP connections open; inactivity ends them.
                 let now = tokio::time::Instant::now();
                 let deadline = now + std::time::Duration::from_secs(24 * 3600);
@@ -9630,6 +9912,7 @@ pub async fn serve(
                     throttle,
                     shares,
                     slot,
+                    Some(unauth_permit),
                     deadline,
                 );
                 let _ = tokio::time::timeout_at(
@@ -9688,6 +9971,7 @@ async fn handle_imap_session(
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
     shares: Option<sqlx::PgPool>,
     mut slot: LoginSlot,
+    mut unauth_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
     let _stats_guard = stats.as_ref().map(|stats| {
@@ -9707,14 +9991,23 @@ async fn handle_imap_session(
             implicit_tls,
         )
     });
-    let mut mailbox = match mail_root {
-        Some(root) => crate::user_mailbox::UserMailbox::new(
-            root,
-            crate::maildir_mailbox::MaildirMailboxLimits::default(),
-        )
-        .map_err(|_| "imap maildir mail root is unavailable")?,
-        None => crate::user_mailbox::UserMailbox::disabled(),
-    };
+    let sieve_dir = std::env::var_os("SIEVE_STORE_DIR");
+    let (mut mailbox, sieve) = tokio::task::spawn_blocking(move || {
+        let mailbox = match mail_root {
+            Some(root) => crate::user_mailbox::UserMailbox::new(
+                root,
+                crate::maildir_mailbox::MaildirMailboxLimits::default(),
+            )
+            .map_err(|_| "imap maildir mail root is unavailable")?,
+            None => crate::user_mailbox::UserMailbox::disabled(),
+        };
+        let sieve = sieve_dir.and_then(|dir| {
+            crate::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir)).ok()
+        });
+        Ok::<_, &'static str>((mailbox, sieve))
+    })
+    .await
+    .map_err(|_| "imap session startup worker failed")??;
     if let Some(pool) = &shares {
         mailbox = mailbox.with_annotations(crate::imap_annotate::AnnotationStore::postgres(
             pool.clone(),
@@ -9731,9 +10024,8 @@ async fn handle_imap_session(
         .with_deferred_auth(passdb.is_some())
         .with_learner(learner)
         // The library LMTP delivery uses (process-wide, loaded once).
-        .with_sieve(std::env::var_os("SIEVE_STORE_DIR").and_then(|dir| {
-            crate::sieve_store::SieveLibrary::shared(std::path::Path::new(&dir)).ok()
-        }));
+        .with_sieve(sieve);
+    let _cancel_guard = CancelOnDrop(session.cancel_flag());
     let session = match stats {
         Some(stats) => session.with_stats(stats),
         None => session,
@@ -9761,6 +10053,7 @@ async fn handle_imap_session(
             throttle.as_deref(),
             shares.as_ref(),
             &mut slot,
+            &mut unauth_permit,
         )
         .await?;
         return Ok(());
@@ -9781,6 +10074,7 @@ async fn handle_imap_session(
         throttle.as_deref(),
         shares.as_ref(),
         &mut slot,
+        &mut unauth_permit,
     )
     .await?;
     let ImapLoopEnd::StartTls = outcome else {
@@ -9808,6 +10102,7 @@ async fn handle_imap_session(
         throttle.as_deref(),
         shares.as_ref(),
         &mut slot,
+        &mut unauth_permit,
     )
     .await?;
     Ok(())
@@ -9827,6 +10122,7 @@ async fn run_imap_session<T>(
     throttle: Option<&crate::failure_throttle::FailureThrottle>,
     shares: Option<&sqlx::PgPool>,
     slot: &mut LoginSlot,
+    unauth_permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<
     (
         ImapSession<crate::user_mailbox::UserMailbox, InMemoryAuthenticator>,
@@ -10083,6 +10379,7 @@ where
                     && session.state() != SessionState::NotAuthenticated
                 {
                     slot.commit(reserved);
+                    unauth_permit.take();
                 }
                 write_units(&mut stream, &mut deflate, responses, INACTIVITY_LIMIT).await?;
             }
@@ -10120,9 +10417,8 @@ struct PendingFetch {
 /// Bytes a client must take within the write limit.
 const WRITE_PIECE: usize = 64 * 1024;
 
-/// Write response units, through the deflate layer once COMPRESS is on.
-/// A client that takes no piece of them within `limit` ends the session;
-/// a slow one that keeps reading is served.
+/// Write response units, streaming through the deflate layer in 64 KiB chunks
+/// once COMPRESS is on so large FETCH responses never copy into a single buffer.
 async fn write_units<T>(
     stream: &mut T,
     deflate: &mut Option<DeflateLayer>,
@@ -10136,15 +10432,34 @@ where
     if units.is_empty() {
         return Ok(());
     }
-    let units = match deflate {
-        None => units,
-        Some(layer) => vec![layer.deflate(&units.concat())?],
-    };
-    for piece in units.iter().flat_map(|unit| unit.chunks(WRITE_PIECE)) {
-        tokio::time::timeout(limit, stream.write_all(piece))
-            .await
-            .map_err(|_| "imap write timed out")?
-            .map_err(|_| "imap write failed")?;
+    match deflate {
+        None => {
+            for piece in units.iter().flat_map(|unit| unit.chunks(WRITE_PIECE)) {
+                tokio::time::timeout(limit, stream.write_all(piece))
+                    .await
+                    .map_err(|_| "imap write timed out")?
+                    .map_err(|_| "imap write failed")?;
+            }
+        }
+        Some(layer) => {
+            let last_unit = units.len() - 1;
+            for (ui, unit) in units.iter().enumerate() {
+                let mut iter = unit.chunks(WRITE_PIECE).peekable();
+                while let Some(chunk) = iter.next() {
+                    let flush = ui == last_unit && iter.peek().is_none();
+                    let compressed = layer.deflate_chunk(chunk, flush)?;
+                    if !compressed.is_empty() {
+                        tokio::time::timeout(limit, stream.write_all(&compressed))
+                            .await
+                            .map_err(|_| "imap write timed out")?
+                            .map_err(|_| "imap write failed")?;
+                    }
+                    if !flush {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        }
     }
     tokio::time::timeout(limit, stream.flush())
         .await
@@ -10170,18 +10485,25 @@ impl DeflateLayer {
         }
     }
 
-    fn deflate(&mut self, data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    fn deflate_chunk(&mut self, data: &[u8], flush: bool) -> Result<Vec<u8>, &'static str> {
+        let mode = if flush {
+            flate2::FlushCompress::Sync
+        } else {
+            flate2::FlushCompress::None
+        };
         let mut out = Vec::with_capacity(data.len() / 2 + 64);
         let mut input = data;
         loop {
             let before = self.deflate.total_in();
             self.deflate
-                .compress_vec(input, &mut out, flate2::FlushCompress::Sync)
+                .compress_vec(input, &mut out, mode)
                 .map_err(|_| "imap deflate failed")?;
             let used = usize::try_from(self.deflate.total_in() - before).unwrap_or(usize::MAX);
             input = &input[used.min(input.len())..];
-            // Spare room left: all input taken and the flush is complete.
-            if input.is_empty() && out.len() < out.capacity() {
+            if input.is_empty() && (!flush || out.len() < out.capacity()) {
+                return Ok(out);
+            }
+            if !flush && input.is_empty() {
                 return Ok(out);
             }
             out.reserve(out.capacity().max(1024));
@@ -10751,7 +11073,7 @@ mod tests {
         let (mut server, mut client) = (DeflateLayer::new(), DeflateLayer::new());
         // Each write is decodable on its own (sync flush), in order.
         for line in [&b"* OK one\r\n"[..], b"a1 OK done\r\n", b""] {
-            let packed = server.deflate(line).unwrap();
+            let packed = server.deflate_chunk(line, true).unwrap();
             let mut input = &packed[..];
             let mut plain = Vec::new();
             loop {
@@ -10765,7 +11087,7 @@ mod tests {
         }
         // A highly compressible megabyte comes back in 64 KiB pieces.
         let big = vec![b'x'; 1 << 20];
-        let packed = server.deflate(&big).unwrap();
+        let packed = server.deflate_chunk(&big, true).unwrap();
         assert!(packed.len() < 16 * 1024);
         let mut input = &packed[..];
         let (mut plain, mut pieces) = (Vec::new(), 0);
@@ -10799,13 +11121,13 @@ mod tests {
             tag: Some("a".into()),
             tokens: tokenize_line(b"a UID FETCH $ (FLAGS)").unwrap(),
         };
-        let parsed = parse_command(&raw, &limits, false).unwrap();
+        let parsed = parse_command(raw, &limits, false).unwrap();
         assert!(matches!(parsed.command, Command::Fetch { set, .. } if set.saved));
         let raw = RawCommand {
             tag: Some("a".into()),
             tokens: tokenize_line("a SELECT \"Ünïcode\"".as_bytes()).unwrap(),
         };
-        let parsed = parse_command(&raw, &limits, true).unwrap();
+        let parsed = parse_command(raw, &limits, true).unwrap();
         assert!(
             matches!(&parsed.command, Command::Select { mailbox, .. } if mailbox == "&ANw-n&AO8-code")
         );
@@ -10839,8 +11161,21 @@ mod tests {
         let task = tokio::spawn(async move {
             let mut slot = LoginSlot::acquire(&slots, ip).unwrap();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut no_unauth = None;
             run_imap_session(
-                server, session, deadline, false, None, ip, None, None, None, None, None, &mut slot,
+                server,
+                session,
+                deadline,
+                false,
+                None,
+                ip,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &mut slot,
+                &mut no_unauth,
             )
             .await
             .map(|_| ())
@@ -10880,12 +11215,14 @@ mod tests {
         );
         // From here on both directions are raw deflate.
         let (mut up, mut down) = (DeflateLayer::new(), DeflateLayer::new());
-        let packed = up.deflate(b"c NOOP\r\nd CAPABILITY\r\n").unwrap();
+        let packed = up
+            .deflate_chunk(b"c NOOP\r\nd CAPABILITY\r\n", true)
+            .unwrap();
         client.write_all(&packed).await.unwrap();
         let replies = read_until(&mut client, Some(&mut down), "d OK").await;
         assert!(replies.contains("c OK NOOP completed"), "{replies}");
         assert!(!replies.contains("COMPRESS=DEFLATE"), "{replies}");
-        let packed = up.deflate(b"e LOGOUT\r\n").unwrap();
+        let packed = up.deflate_chunk(b"e LOGOUT\r\n", true).unwrap();
         client.write_all(&packed).await.unwrap();
         assert!(
             read_until(&mut client, Some(&mut down), "e OK")
@@ -10905,5 +11242,93 @@ mod tests {
         assert!(replies.contains("a4 OK"), "{replies}");
         assert_eq!(search_day("7 Feb 24"), search_day("7 Feb 2024"));
         assert_eq!(search_day("7 Feb 99"), search_day("7 Feb 1999"));
+    }
+
+    #[test]
+    fn phase4_imap_regressions() {
+        // #2: invalid line before LITERAL+ discards payload instead of executing it.
+        let mut mailbox = InMemoryMailbox::new();
+        assert!(mailbox.add_mailbox("INBOX"));
+        let mut session = memory_session(mailbox);
+        let payload = b"z1 LOGOUT\r\nz2 NOOP\r\n\r\n";
+        let input = format!(
+            "a1 X\tY {{{}+}}\r\n{}",
+            payload.len(),
+            std::str::from_utf8(payload).unwrap()
+        );
+        let reply = memory_reply(&mut session, &input);
+        assert!(reply.contains("a1 BAD"), "{reply}");
+        assert!(!reply.contains("z1 "), "{reply}");
+        assert!(!reply.contains("z2 "), "{reply}");
+        assert_eq!(session.state(), SessionState::Authenticated);
+
+        // #4: header-only FETCH with NUL in header keeps original RFC822.SIZE.
+        let mut mailbox = InMemoryMailbox::new();
+        assert!(mailbox.add_mailbox("INBOX"));
+        let mut raw = b"From: a@example.test\r\nSubject: hi\0there\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'x', 4096));
+        let expected_size = raw.len();
+        mailbox.add_message("INBOX", &[], " 7-Feb-2024 12:00:00 +0000", raw);
+        let mut session = memory_session(mailbox);
+        let _ = memory_reply(&mut session, "s1 SELECT inbox\r\n");
+        let fetch = memory_reply(&mut session, "f1 FETCH 1 (RFC822.SIZE)\r\n");
+        assert!(
+            fetch.contains(&format!("RFC822.SIZE {expected_size}")),
+            "{fetch}"
+        );
+
+        // #9: folded Date: and space-padded INTERNALDATE match SEARCH.
+        let mut mailbox = InMemoryMailbox::new();
+        assert!(mailbox.add_mailbox("INBOX"));
+        mailbox.add_message(
+            "INBOX",
+            &[],
+            " 7-Feb-2024 12:00:00 +0000",
+            b"Date:\r\n Wed, 7 Feb 2024 12:00:00 +0000\r\nSubject: fold\r\n\r\nhello\r\n".to_vec(),
+        );
+        let mut session = memory_session(mailbox);
+        // #23: ENABLE deduplicates non-adjacent extensions in Authenticated state.
+        let enabled = memory_reply(
+            &mut session,
+            "e1 ENABLE CONDSTORE UTF8=ACCEPT CONDSTORE\r\n",
+        );
+        assert!(
+            enabled.contains("* ENABLED CONDSTORE UTF8=ACCEPT\r\n"),
+            "{enabled}"
+        );
+        // #19: GETMETADATA accepts /shared and /private roots; SETMETADATA rejects them.
+        let limits = ImapLimits::default();
+        let get_raw = RawCommand {
+            tag: Some("g1".into()),
+            tokens: tokenize_line(b"g1 GETMETADATA (DEPTH infinity) \"INBOX\" (\"/shared\")")
+                .unwrap(),
+        };
+        assert!(parse_command(get_raw, &limits, false).is_ok());
+        let set_raw = RawCommand {
+            tag: Some("g2".into()),
+            tokens: tokenize_line(b"g2 SETMETADATA \"INBOX\" (\"/shared\" \"x\")").unwrap(),
+        };
+        assert!(parse_command(set_raw, &limits, false).is_err());
+        assert!(memory_reply(&mut session, "s1 SELECT INBOX\r\n").contains("s1 OK"));
+        let sent = memory_reply(&mut session, "q1 SEARCH SENTON 7-Feb-2024\r\n");
+        assert!(sent.contains("* SEARCH 1\r\n"), "{sent}");
+        let on = memory_reply(&mut session, "q2 SEARCH ON 7-Feb-2024\r\n");
+        assert!(on.contains("* SEARCH 1\r\n"), "{on}");
+        // #11: quoted HEADER.FIELDS list returns requested header.
+        let hf = memory_reply(
+            &mut session,
+            "h1 FETCH 1 (BODY.PEEK[HEADER.FIELDS (\"SUBJECT\")])\r\n",
+        );
+        assert!(hf.contains("Subject: fold"), "{hf}");
+        // #23: ENABLE is rejected in Selected state.
+        assert!(memory_reply(&mut session, "e2 ENABLE CONDSTORE\r\n").contains("e2 BAD"));
+        // #14: RENAME updates selected mailbox name.
+        assert!(memory_reply(&mut session, "c1 CREATE Work\r\n").contains("c1 OK"));
+        assert!(memory_reply(&mut session, "s2 SELECT Work\r\n").contains("s2 OK"));
+        assert!(memory_reply(&mut session, "r1 RENAME Work Archive\r\n").contains("r1 OK"));
+        assert_eq!(
+            session.selected.as_ref().map(|s| s.name.as_str()),
+            Some("Archive")
+        );
     }
 }

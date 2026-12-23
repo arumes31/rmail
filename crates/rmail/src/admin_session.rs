@@ -268,6 +268,8 @@ impl Session {
     }
 }
 
+/// shortcut: admin sessions live in memory per instance (requires sticky
+/// routing and gives up to REVALIDATE_INTERVAL cross-instance revocation lag).
 struct StoreState {
     sessions: BTreeMap<[u8; 32], Session>,
 }
@@ -417,8 +419,6 @@ impl SessionStore {
                         return Err(SessionError::Verifier);
                     }
                 };
-                self.failures.succeed_login(&keys);
-                lookup.record_login(identity.id).await;
                 // Enforcement may have been switched on during the awaits above.
                 let enroll_only = if enroll_only {
                     true
@@ -437,6 +437,10 @@ impl SessionStore {
                 } else {
                     false
                 };
+                // Only settle counters and record last_login_at once the sign-in
+                // is actually allowed, never before the MFA re-check.
+                self.failures.succeed_login(&keys);
+                lookup.record_login(identity.id).await;
                 let role = identity.role;
                 self.grant_session(role, Some(identity), now_ms, enroll_only)
             }
@@ -1191,6 +1195,8 @@ pub fn needs_step_up(method: &axum::http::Method, path: &str) -> bool {
                 || rest.ends_with("/impersonate")
                 || rest.ends_with("/app-passwords")
                 || rest.ends_with("/device-setup")
+                || rest == "mailboxes/import"
+                || rest.ends_with("/shares")
                 || rest == "mobile/devices/wipe"
                 || rest == "redis/flush"
                 || rest == "admins"

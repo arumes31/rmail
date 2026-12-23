@@ -403,23 +403,30 @@ async fn handle_connection<S: crate::lmtp::RecipientSink + Send + 'static>(
         match read {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(read)) => {
-                // Maildir delivery, quota scans and Sieve run on the blocking
-                // pool; the owned session moves there and back per read.
-                let chunk = buf[..read].to_vec();
-                let fed = tokio::task::spawn_blocking(move || {
-                    let replies = session.feed(&chunk);
-                    (session, replies)
-                })
-                .await;
-                let Ok((returned, replies)) = fed else {
-                    // Session state is lost with the panicked worker; defer
-                    // every pending recipient through a transient close.
-                    let reply = b"421 4.3.0 Internal error, closing connection\r\n";
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(5), stream.write_all(reply)).await;
-                    return Ok(());
+                let replies = if session.in_data_body() && !buf[..read].contains(&b'.') {
+                    // Pure in-memory DATA accumulation without a possible end-of-DATA dot.
+                    session.feed(&buf[..read])
+                } else {
+                    // Maildir delivery, quota scans and Sieve run on the blocking
+                    // pool; the owned session moves there and back per read.
+                    let chunk = buf[..read].to_vec();
+                    let fed = tokio::task::spawn_blocking(move || {
+                        let replies = session.feed(&chunk);
+                        (session, replies)
+                    })
+                    .await;
+                    let Ok((returned, replies)) = fed else {
+                        // Session state is lost with the panicked worker; defer
+                        // every pending recipient through a transient close.
+                        let reply = b"421 4.3.0 Internal error, closing connection\r\n";
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), stream.write_all(reply))
+                                .await;
+                        return Ok(());
+                    };
+                    session = returned;
+                    replies
                 };
-                session = returned;
                 // Bounded on its own: a peer that never reads must not hold the slot.
                 let write = async {
                     if !replies.is_empty() {

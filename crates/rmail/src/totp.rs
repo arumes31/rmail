@@ -71,11 +71,6 @@ pub(crate) fn code_at(secret: &[u8], counter: u64) -> u32 {
     value % 10u32.pow(DIGITS)
 }
 
-/// Whether `code` is valid for `secret` at `now` (one step of clock skew either way).
-pub fn verify(secret_b32: &str, code: &str, now_unix: u64) -> bool {
-    verify_step(secret_b32, code, now_unix).is_some()
-}
-
 /// The time step `code` matches at `now` (one step of skew either way), so
 /// callers can refuse a step that already signed in (replay).
 pub fn verify_step(secret_b32: &str, code: &str, now_unix: u64) -> Option<u64> {
@@ -128,11 +123,14 @@ mod tests {
         let b32 = base32_encode(secret);
         assert_eq!(b32, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
         assert_eq!(base32_decode(&b32).unwrap(), secret);
-        assert!(verify(&b32, "287082", 59));
-        assert!(verify(&b32, "287082", 59 + 30), "one step of skew");
-        assert!(!verify(&b32, "287082", 59 + 120));
-        assert!(!verify(&b32, "28708", 59));
-        assert!(!verify(&b32, "abcdef", 59));
+        assert!(verify_step(&b32, "287082", 59).is_some());
+        assert!(
+            verify_step(&b32, "287082", 59 + 30).is_some(),
+            "one step of skew"
+        );
+        assert!(verify_step(&b32, "287082", 59 + 120).is_none());
+        assert!(verify_step(&b32, "28708", 59).is_none());
+        assert!(verify_step(&b32, "abcdef", 59).is_none());
         // The matched step is reported for replay protection.
         assert_eq!(verify_step(&b32, "287082", 59), Some(1));
         assert_eq!(verify_step(&b32, "287082", 59 + 30), Some(1));

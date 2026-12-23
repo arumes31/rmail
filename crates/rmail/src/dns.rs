@@ -725,8 +725,13 @@ impl DnsResolver for FailoverResolver {
                         | DnsError::Refused
                         | DnsError::Network)
                 );
+                // Do not demote a healthy resolver because one remote domain returned SERVFAIL.
+                let server_down = matches!(
+                    result,
+                    Err(DnsError::Timeout | DnsError::Refused | DnsError::Network)
+                );
                 *slot.lock().unwrap_or_else(|p| p.into_inner()) =
-                    failed.then(|| Instant::now() + FAILURE_MEMORY);
+                    server_down.then(|| Instant::now() + FAILURE_MEMORY);
                 match result {
                     Err(error) if failed => last = error,
                     other => return other,
@@ -1266,12 +1271,7 @@ mod tests {
 
     #[tokio::test]
     async fn fails_over_on_transport_errors_and_remembers_the_failure() {
-        for error in [
-            DnsError::Timeout,
-            DnsError::ServFail,
-            DnsError::Network,
-            DnsError::Refused,
-        ] {
+        for error in [DnsError::Timeout, DnsError::Network, DnsError::Refused] {
             let primary = Fixed::new(Err(error));
             let fallback = Fixed::new(Ok(vec![Record::A(IP)]));
             let resolver = FailoverResolver::new(vec![primary.clone(), fallback.clone()]);
@@ -1293,12 +1293,12 @@ mod tests {
 
         let (first, second) = (
             Fixed::new(Err(DnsError::Timeout)),
-            Fixed::new(Err(DnsError::ServFail)),
+            Fixed::new(Err(DnsError::Refused)),
         );
         let resolver = FailoverResolver::new(vec![first.clone(), second.clone()]);
-        assert_eq!(resolver.a("x.example").await, Err(DnsError::ServFail));
+        assert_eq!(resolver.a("x.example").await, Err(DnsError::Refused));
         // Both remembered as failing: both are still tried, in order.
-        assert_eq!(resolver.a("x.example").await, Err(DnsError::ServFail));
+        assert_eq!(resolver.a("x.example").await, Err(DnsError::Refused));
         assert_eq!((first.calls(), second.calls()), (2, 2));
     }
 
@@ -1343,5 +1343,36 @@ mod tests {
         assert_eq!(dnsbl_server("10.0.0.2"), Some(s("10.0.0.2:53")));
         assert_eq!(dnsbl_server("nope"), None);
         assert!(dnsbl_resolver(|_| None).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn failover_does_not_demote_resolver_on_servfail() {
+        struct Fixed(DnsError, std::sync::atomic::AtomicUsize);
+        impl DnsResolver for Fixed {
+            fn query<'a>(&'a self, _: &'a str, _: RecordType) -> DnsFuture<'a, Answer> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let err = self.0;
+                Box::pin(async move { Err(err) })
+            }
+            fn max_cname_depth(&self) -> usize {
+                DEFAULT_MAX_CNAME_DEPTH
+            }
+            fn max_mx_exchanges(&self) -> usize {
+                DEFAULT_MAX_MX_EXCHANGES
+            }
+        }
+        let primary = Arc::new(Fixed(DnsError::ServFail, Default::default()));
+        let backup = Arc::new(Fixed(DnsError::NxDomain, Default::default()));
+        let resolver = FailoverResolver::new(vec![primary.clone(), backup.clone()]);
+        assert_eq!(
+            resolver.query("bad.example", RecordType::Mx).await,
+            Err(DnsError::NxDomain)
+        );
+        assert_eq!(
+            resolver.query("good.example", RecordType::Mx).await,
+            Err(DnsError::NxDomain)
+        );
+        assert_eq!(primary.1.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(backup.1.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 }

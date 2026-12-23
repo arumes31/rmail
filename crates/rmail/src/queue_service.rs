@@ -245,9 +245,15 @@ pub struct QueueService {
 fn sanitize_status(status: &str, text: &str) -> String {
     let raw = format!("{status} {text}");
     let clean: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(256)
+        .bytes()
+        .map(|b| {
+            if (0x20..=0x7e).contains(&b) {
+                b as char
+            } else {
+                ' '
+            }
+        })
+        .take(crate::queue_spool::MAX_STATUS_BYTES)
         .collect();
     clean.trim().to_owned()
 }
@@ -504,13 +510,6 @@ impl QueueService {
 
     pub fn spool(&self) -> &QueueSpool {
         &self.spool
-    }
-
-    pub async fn idle_connections(&self) -> usize {
-        match &self.outbound {
-            Some(outbound) => outbound.client.idle_connections().await,
-            None => 0,
-        }
     }
 
     /// One worker cycle with an explicit timestamp (deterministic for tests).
@@ -1339,7 +1338,6 @@ ORGANIZER:mailto:ann@local.test\r\nATTENDEE:mailto:room@local.test\r\nEND:VEVENT
         assert_eq!(service.config().tls, TlsPolicy::None);
         assert!(service.config().dsn.is_none());
         assert_eq!(service.config().queue_policy, QueuePolicy::default());
-        assert_eq!(service.idle_connections().await, 0);
 
         let mut tuned = values.clone();
         tuned.extend([

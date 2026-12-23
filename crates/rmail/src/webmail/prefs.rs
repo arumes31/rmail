@@ -157,8 +157,8 @@ pub(super) fn sender_address(from: &str) -> String {
 
 /// `<meta>` (a refresh would navigate the frame to a remote page, a tracker
 /// past the image block), `<link>` (prefetch hints reach remote hosts too)
-/// and `<base>` removed from mail HTML. Every such tag goes, whatever its
-/// attributes: none is needed to show mail, and no attribute is parsed.
+/// and `<base>` removed from mail HTML unconditionally so comment-bang
+/// (`--!>`) or RCDATA differentials cannot smuggle them past the filter.
 pub(super) fn strip_navigation_tags(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len());
@@ -166,31 +166,6 @@ pub(super) fn strip_navigation_tags(html: &str) -> String {
     let mut at = 0;
     while let Some(found) = lower[at..].find('<').map(|i| at + i) {
         let tag = &lower[found + 1..];
-        if tag.starts_with("!--") {
-            at = tag
-                .find("-->")
-                .map_or(html.len(), |end| found + 1 + end + 3);
-            continue;
-        }
-        if tag.starts_with("style")
-            && tag["style".len()..]
-                .starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
-        {
-            let after_open = scan_attributes(html, &lower, found + 1 + "style".len(), |_, _| {})
-                .unwrap_or(html.len());
-            let end = lower[after_open..]
-                .find("</style")
-                .and_then(|i| {
-                    let close = after_open + i;
-                    let tail = &lower[close + "</style".len()..];
-                    tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
-                        .then(|| lower[close..].find('>').map(|g| close + g + 1))
-                        .flatten()
-                })
-                .unwrap_or(after_open);
-            at = end;
-            continue;
-        }
         let name = ["base", "meta", "link"].into_iter().find(|name| {
             tag.starts_with(name)
                 && tag[name.len()..]
@@ -211,10 +186,25 @@ pub(super) fn strip_navigation_tags(html: &str) -> String {
     out
 }
 
+fn skip_to_end_tag(lower: &str, name: &str, mut search: usize) -> usize {
+    let end_tag = format!("</{name}");
+    while let Some(rel) = lower[search..].find(&end_tag) {
+        let close = search + rel;
+        let tail = &lower[close + end_tag.len()..];
+        if tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
+            return tail
+                .find('>')
+                .map_or(lower.len(), |gt| close + end_tag.len() + gt + 1);
+        }
+        search = close + end_tag.len();
+    }
+    lower.len()
+}
+
 /// The attributes of a tag from `i` (just after its name) to its closing
 /// `>`, honouring quotes: each `(name, value)` (name lower case) goes to
 /// `each`. Returns the index after the `>`, or `None` when the tag is cut off.
-fn scan_attributes<'a>(
+pub(super) fn scan_attributes<'a>(
     html: &'a str,
     lower: &'a str,
     mut i: usize,
@@ -413,24 +403,12 @@ pub(super) fn sanitize_html(html: &str) -> String {
         };
         at = after;
         if !closing && HTML_DROP.contains(&name) {
-            let self_closed = html[lt..after].trim_end().ends_with("/>");
+            let self_closed =
+                matches!(name, "svg" | "math") && html[lt..after].trim_end().ends_with("/>");
             if self_closed {
                 continue;
             }
-            let end_tag = format!("</{name}");
-            let mut search = at;
-            at = html.len();
-            while let Some(rel) = lower[search..].find(&end_tag) {
-                let close = search + rel;
-                let tail = &lower[close + end_tag.len()..];
-                if tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
-                    if let Some(gt) = tail.find('>') {
-                        at = close + end_tag.len() + gt + 1;
-                    }
-                    break;
-                }
-                search = close + end_tag.len();
-            }
+            at = skip_to_end_tag(&lower, name, at);
             continue;
         }
         let Some(tag) = tag else { continue };
@@ -459,10 +437,37 @@ pub(super) fn sanitize_html(html: &str) -> String {
     out
 }
 
+fn safe_forwarded_url(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if val.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("cid:")
+        || lower.starts_with("data:image/png;base64,")
+        || lower.starts_with("data:image/jpeg;base64,")
+        || lower.starts_with("data:image/gif;base64,")
+        || lower.starts_with("data:image/webp;base64,")
+        || lower.starts_with('#')
+        || lower.starts_with('/')
+    {
+        return true;
+    }
+    let before_delim = lower.split(&['/', '?', '#'][..]).next().unwrap_or(&lower);
+    !before_delim.contains(':') && !before_delim.contains('&')
+}
+
 /// Scrub active/dangerous markup (`script`, `iframe`, `object`, `applet`,
-/// `svg`, `math`, `form`, `embed`, `meta`, `link`, `base`, `on*`,
-/// `javascript:`/`vbscript:` attributes) while preserving layout tags such as
-/// `<html>`, `<head>`, `<style>`, `<body ...>` and `cid:` inline images.
+/// `svg`, `math`, `form`, `embed`, `title`, `textarea`, `xmp`, `noembed`,
+/// `noframes`, `noscript`, `plaintext`, `meta`, `link`, `base`, comments,
+/// `on*`, unsafe URL schemes) while preserving layout tags such as `<html>`,
+/// `<head>`, `<style>`, `<body ...>` and `cid:` inline images.
 pub(super) fn sanitize_forwarded_html(html: &str) -> String {
     let cleaned = strip_navigation_tags(html);
     let lower = cleaned.to_ascii_lowercase();
@@ -476,15 +481,21 @@ pub(super) fn sanitize_forwarded_html(html: &str) -> String {
         };
         out.push_str(&cleaned[at..lt]);
         let rest = &lower[lt..];
-        if rest.starts_with("<!--") {
-            let end = rest.find("-->").map_or(cleaned.len(), |i| lt + i + 3);
-            out.push_str(&cleaned[lt..end]);
-            at = end;
+        if let Some(after_open) = rest.strip_prefix("<!--") {
+            let end_normal = after_open.find("-->").map(|i| lt + 4 + i + 3);
+            let end_bang = after_open.find("--!>").map(|i| lt + 4 + i + 4);
+            at = match (end_normal, end_bang) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => cleaned.len(),
+            };
             continue;
         }
         if rest.starts_with("<!") || rest.starts_with("<?") {
             let end = rest.find('>').map_or(cleaned.len(), |i| lt + i + 1);
-            out.push_str(&cleaned[lt..end]);
+            if rest.starts_with("<!doctype") {
+                out.push_str(&cleaned[lt..end]);
+            }
             at = end;
             continue;
         }
@@ -505,43 +516,34 @@ pub(super) fn sanitize_forwarded_html(html: &str) -> String {
             break;
         };
         if !closing && name == "style" {
-            let mut end = cleaned.len();
-            let mut search = after;
-            while let Some(rel) = lower[search..].find("</style") {
-                let close = search + rel;
-                let tail = &lower[close + "</style".len()..];
-                if tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
-                    if let Some(gt) = tail.find('>') {
-                        end = close + "</style".len() + gt + 1;
-                    }
-                    break;
-                }
-                search = close + "</style".len();
-            }
-            out.push_str(&cleaned[lt..end]);
+            let end = skip_to_end_tag(&lower, "style", after);
+            // Emit attribute-free <style> wrapper so onload/etc. cannot pass through.
+            out.push_str("<style>");
+            out.push_str(&cleaned[after..end]);
             at = end;
             continue;
         }
         if matches!(
             name,
-            "script" | "iframe" | "object" | "applet" | "svg" | "math"
+            "script"
+                | "iframe"
+                | "object"
+                | "applet"
+                | "svg"
+                | "math"
+                | "title"
+                | "textarea"
+                | "xmp"
+                | "noembed"
+                | "noframes"
+                | "noscript"
+                | "plaintext"
         ) {
             at = after;
-            if !closing && !cleaned[lt..after].trim_end().ends_with("/>") {
-                let end_tag = format!("</{name}");
-                let mut search = at;
-                at = cleaned.len();
-                while let Some(rel) = lower[search..].find(&end_tag) {
-                    let close = search + rel;
-                    let tail = &lower[close + end_tag.len()..];
-                    if tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
-                        if let Some(gt) = tail.find('>') {
-                            at = close + end_tag.len() + gt + 1;
-                        }
-                        break;
-                    }
-                    search = close + end_tag.len();
-                }
+            let self_closed =
+                matches!(name, "svg" | "math") && cleaned[lt..after].trim_end().ends_with("/>");
+            if !closing && !self_closed {
+                at = skip_to_end_tag(&lower, name, at);
             }
             continue;
         }
@@ -557,10 +559,11 @@ pub(super) fn sanitize_forwarded_html(html: &str) -> String {
         let mut bad = false;
         let mut rebuilt = String::new();
         scan_attributes(&cleaned, &lower, name_start + name_len, |attr, val| {
-            let trimmed = val.trim_start().to_ascii_lowercase();
-            let dangerous_scheme =
-                trimmed.starts_with("javascript:") || trimmed.starts_with("vbscript:");
-            if attr.starts_with("on") || dangerous_scheme {
+            let url_attr = matches!(
+                attr,
+                "href" | "src" | "action" | "formaction" | "xlink:href" | "poster" | "background"
+            );
+            if attr.starts_with("on") || (url_attr && !safe_forwarded_url(val)) {
                 bad = true;
             } else {
                 rebuilt.push(' ');
@@ -1090,11 +1093,44 @@ mod tests {
         let stripped = strip_navigation_tags(nav);
         assert!(stripped.contains("<p>keep</p>"));
         assert!(!stripped.contains("<meta name=\"x\">"));
-        let cleaned =
-            sanitize_html("<p>before</p><svg/><iframe/><style>x</styles>y</style><p>after</p>");
+        let cleaned = sanitize_html(
+            "<p>before</p><svg/><iframe/></iframe><style>x</styles>y</style><p>after</p>",
+        );
         assert!(cleaned.contains("<p>before</p>"));
         assert!(cleaned.contains("<p>after</p>"));
         assert!(!cleaned.contains("<svg"));
         assert!(!cleaned.contains("<iframe"));
+        // Only svg/math honor `/>`; an unclosed <iframe/> swallows trailing content.
+        assert!(!sanitize_html("<p>a</p><iframe/><p>leaked</p>").contains("leaked"));
+
+        // Domain 6 #1/#2: --!>, RCDATA, <style onload>, and obfuscated/data URLs.
+        let bang =
+            "<!-- --!><meta http-equiv=\"refresh\" content=\"0;url=https://t.example/\"> -->ok";
+        assert!(
+            !strip_navigation_tags(bang)
+                .to_ascii_lowercase()
+                .contains("<meta")
+        );
+        let fwd_xss = concat!(
+            "<!-- --!><script>alert(1)</script> -->",
+            "<title><!--</title><script>alert(2)</script>--></title>",
+            "<textarea><style></textarea><script>alert(3)</script></style>",
+            "<style onload=\"alert(4)\">p{color:red}</style>",
+            "<a href=\"&#106;avascript:alert(5)\">x</a>",
+            "<a href=\"java&#x09;script:alert(6)\">y</a>",
+            "<a href=\"\x01javascript:alert(7)\">z</a>",
+            "<a href=\"data:text/html,<script>alert(8)</script>\">d</a>",
+            "<a href=\"https://example.com/?a=1&b=2\">ok</a>",
+        );
+        let safe = sanitize_forwarded_html(fwd_xss);
+        assert!(!safe.to_ascii_lowercase().contains("<script"), "{safe}");
+        assert!(!safe.to_ascii_lowercase().contains("onload"), "{safe}");
+        assert!(!safe.to_ascii_lowercase().contains("javascript"), "{safe}");
+        assert!(
+            !safe.to_ascii_lowercase().contains("data:text/html"),
+            "{safe}"
+        );
+        assert!(safe.contains("<style>p{color:red}</style>"), "{safe}");
+        assert!(safe.contains("https://example.com/?a=1&b=2"), "{safe}");
     }
 }

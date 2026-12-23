@@ -19,7 +19,6 @@ pub enum DataLayoutError {
         path: PathBuf,
         source: std::io::Error,
     },
-    InvalidRoot(PathBuf),
     InvalidInstanceId(String),
     NotADirectory(PathBuf),
 }
@@ -29,9 +28,6 @@ impl fmt::Display for DataLayoutError {
         match self {
             Self::Io { path, source } => {
                 write!(f, "data layout I/O error at {}: {}", path.display(), source)
-            }
-            Self::InvalidRoot(path) => {
-                write!(f, "invalid data root path: {}", path.display())
             }
             Self::InvalidInstanceId(id) => {
                 write!(f, "invalid instance ID content: '{id}'")
@@ -155,7 +151,7 @@ impl DataLayout {
             path: self.instance_id.clone(),
             source,
         };
-        match fs::read_to_string(&self.instance_id) {
+        let was_empty = match fs::read_to_string(&self.instance_id) {
             Ok(existing) => {
                 let trimmed = existing.trim();
                 if is_valid_instance_id(trimmed) {
@@ -164,15 +160,52 @@ impl DataLayout {
                 if !trimmed.is_empty() {
                     return Err(DataLayoutError::InvalidInstanceId(trimmed.to_string()));
                 }
+                true
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(io(error)),
-        }
+        };
 
         let new_id = generate_instance_id();
-        crate::util::write_atomic(&self.instance_id, format!("{new_id}\n").as_bytes(), 0o600)
-            .map_err(io)?;
-        Ok(new_id)
+        if was_empty {
+            crate::util::write_atomic(&self.instance_id, format!("{new_id}\n").as_bytes(), 0o600)
+                .map_err(io)?;
+            return Ok(new_id);
+        }
+        let nonce = crate::util::random_hex(8).unwrap_or_else(|| new_id.clone());
+        let parent = self.instance_id.parent().unwrap_or_else(|| Path::new("."));
+        let temp = parent.join(format!(".instance-id.{nonce}.tmp"));
+        // Stage, fsync, and hard-link atomically so concurrent startups agree on one ID.
+        let staged = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                file.write_all(format!("{new_id}\n").as_bytes())?;
+                file.sync_all()
+            });
+        let linked = match staged {
+            Ok(()) => match fs::hard_link(&temp, &self.instance_id) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        let _ = fs::remove_file(&temp);
+        linked.map_err(io)?;
+        match fs::read_to_string(&self.instance_id) {
+            Ok(existing) => {
+                let trimmed = existing.trim();
+                if is_valid_instance_id(trimmed) {
+                    Ok(trimmed.to_string())
+                } else {
+                    Err(DataLayoutError::InvalidInstanceId(trimmed.to_string()))
+                }
+            }
+            Err(err) => Err(io(err)),
+        }
     }
 
     /// Read current instance ID if present.

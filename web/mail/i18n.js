@@ -366,7 +366,6 @@
       "Mit PGP verschlüsselt. Öffnen Sie die Nachricht in einem Mailprogramm mit Ihrem privaten Schlüssel (zum Beispiel Thunderbird).",
     "Encrypted with S/MIME. Open it in a mail app that has your certificate.":
       "Mit S/MIME verschlüsselt. Öffnen Sie die Nachricht in einem Mailprogramm mit Ihrem Zertifikat.",
-    "Download {name}": "{name} herunterladen",
     "Download all": "Alle herunterladen",
     "Images and external content in this message were blocked to protect your privacy.":
       "Bilder und externe Inhalte in dieser Nachricht wurden zum Schutz Ihrer Privatsphäre blockiert.",
@@ -467,7 +466,6 @@
     Then: "Dann",
     Done: "Fertig",
     "Run on Inbox now": "Jetzt auf Posteingang anwenden",
-    "Apply this rule to the messages already in the Inbox": "Diese Regel auf die Nachrichten anwenden, die bereits im Posteingang sind",
     "Forwarding applies only to new mail.": "Weiterleitung gilt nur für neue E-Mails.",
     "Apply “{rule}” to all messages in the Inbox now?": "„{rule}“ jetzt auf alle Nachrichten im Posteingang anwenden?",
     "Run rule on Inbox": "Regel auf Posteingang anwenden",
@@ -481,7 +479,6 @@
     "Rule is on; clear to turn it off": "Regel ist aktiv; Häkchen entfernen zum Ausschalten",
     "Rule is off; check to turn it on": "Regel ist aus; anhaken zum Einschalten",
     "Rule on": "Regel aktiv",
-    "Edit rule": "Regel bearbeiten",
     "Move rule up": "Regel nach oben",
     "Move rule down": "Regel nach unten",
     "Remove rule": "Regel entfernen",
@@ -566,7 +563,6 @@
     "Calendar apps: CalDAV at {url} with your mailbox address and password.": "Kalender-Apps: CalDAV unter {url} mit Ihrer Postfachadresse und Ihrem Passwort.",
     "W{week}": "KW{week}",
     "All day": "Ganztägig",
-    "Open this day": "Diesen Tag öffnen",
     "{title}, {start} to {end}": "{title}, {start} bis {end}",
     "+{count} more": "+{count} weitere",
     "Nothing matches “{text}” in the next 30 days.": "In den nächsten 30 Tagen passt nichts zu „{text}“.",

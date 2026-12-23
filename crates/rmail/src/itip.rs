@@ -1290,9 +1290,41 @@ fn count_before(
     start: &str,
     cut: jiff::Timestamp,
 ) -> Option<(u32, u32)> {
+    if let Some(found) = count_before_simple(rule, start_params, start, cut) {
+        return Some(found);
+    }
+    let count = rule.split(';').find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("COUNT")
+            .then(|| v.trim().parse::<u32>().ok())
+            .flatten()
+    })?;
+    let (start_moment, start_utc) = crate::pim::parse_ics(start)?;
+    let expanded = crate::pim::expand(rule, start_moment, start_utc, &[], None, None)?;
+    if expanded.len() >= crate::pim::MAX_OCCURRENCES && count > crate::pim::MAX_OCCURRENCES as u32 {
+        return None;
+    }
+    let mut before = 0u32;
+    for at in expanded.into_iter().take(count as usize) {
+        let value = crate::pim::format_ics(at, start_utc);
+        if instant_of(start_params, &value, None)? >= cut {
+            break;
+        }
+        before += 1;
+    }
+    Some((before, count))
+}
+
+fn count_before_simple(
+    rule: &str,
+    start_params: &str,
+    start: &str,
+    cut: jiff::Timestamp,
+) -> Option<(u32, u32)> {
     const WEEK: [&str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
     let (mut freq, mut count, mut interval) = (String::new(), None, 1i64);
-    let (mut days, mut wkst) = (None, "MO".to_owned());
+    let (mut days, mut monthdays, mut wkst) = (None, None, "MO".to_owned());
     for part in rule.split(';') {
         let (k, v) = part.split_once('=')?;
         let v = v.trim().to_ascii_uppercase();
@@ -1303,6 +1335,7 @@ fn count_before(
             "INTERVAL" => interval = v.parse().ok().filter(|i| (1..=1000).contains(i))?,
             "WKST" => wkst = v,
             "BYDAY" => days = Some(v),
+            "BYMONTHDAY" => monthdays = Some(v),
             _ => return None,
         }
     }
@@ -1311,9 +1344,48 @@ fn count_before(
     let time = start.get(8..)?;
     let pos = |code: &str| WEEK.iter().position(|w| *w == code);
     let day_pos = |d: jiff::civil::Date| d.weekday().to_monday_zero_offset() as usize;
-    let days: Vec<usize> = match (freq.as_str(), days) {
-        ("DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY", None) => vec![day_pos(first)],
-        ("WEEKLY", Some(d)) => d.split(',').map(|c| pos(c.trim())).collect::<Option<_>>()?,
+    let monthdays: Option<Vec<i8>> = match monthdays {
+        Some(list) => Some(
+            list.split(',')
+                .map(|v| {
+                    v.trim()
+                        .parse::<i8>()
+                        .ok()
+                        .filter(|&d| d != 0 && (-31..=31).contains(&d))
+                })
+                .collect::<Option<_>>()?,
+        ),
+        None => None,
+    };
+    let ord_byday: Option<Vec<(Option<i8>, usize)>> = match days.as_deref() {
+        Some(list) if freq == "MONTHLY" => Some(
+            list.split(',')
+                .map(|tok| {
+                    let tok = tok.trim();
+                    let split = tok
+                        .find(|c: char| c.is_ascii_alphabetic())
+                        .unwrap_or(tok.len());
+                    let ord = if split == 0 {
+                        None
+                    } else {
+                        let n = tok[..split].parse::<i8>().ok()?;
+                        if n == 0 || !(-5..=5).contains(&n) {
+                            return None;
+                        }
+                        Some(n)
+                    };
+                    Some((ord, pos(&tok[split..])?))
+                })
+                .collect::<Option<_>>()?,
+        ),
+        _ => None,
+    };
+    let days: Vec<usize> = match (freq.as_str(), days.as_deref(), &monthdays, &ord_byday) {
+        ("DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY", None, _, _) => vec![day_pos(first)],
+        ("WEEKLY", Some(d), None, None) => {
+            d.split(',').map(|c| pos(c.trim())).collect::<Option<_>>()?
+        }
+        ("MONTHLY", Some(_), None, Some(_)) => Vec::new(),
         _ => return None,
     };
     // Days from the week start (WKST) to DTSTART: weeks are counted from there.
@@ -1325,12 +1397,40 @@ fn count_before(
         }
         let months =
             i64::from(date.year() - first.year()) * 12 + i64::from(date.month() - first.month());
+        let fits_monthday = |d: jiff::civil::Date, list: &[i8]| {
+            let dim = d.days_in_month();
+            list.iter().any(|&md| {
+                let target = if md > 0 { md } else { dim + 1 + md };
+                d.day() == target
+            })
+        };
+        let fits_ord_byday = |d: jiff::civil::Date, list: &[(Option<i8>, usize)]| {
+            let wd = day_pos(d);
+            let dim = d.days_in_month();
+            let from_start = ((d.day() - 1) / 7) + 1;
+            let from_end = -(((dim - d.day()) / 7) + 1);
+            list.iter()
+                .any(|&(ord, w)| w == wd && ord.is_none_or(|o| o == from_start || o == from_end))
+        };
         let fits = n == 0
             || match freq.as_str() {
                 "DAILY" => n % interval == 0,
                 "WEEKLY" => days.contains(&day_pos(date)) && (n + lead) / 7 % interval == 0,
-                "MONTHLY" => date.day() == first.day() && months % interval == 0,
-                _ => months % (12 * interval) == 0 && date.day() == first.day(),
+                "MONTHLY" => {
+                    months % interval == 0
+                        && match (&monthdays, &ord_byday) {
+                            (Some(md), _) => fits_monthday(date, md),
+                            (_, Some(ob)) => fits_ord_byday(date, ob),
+                            _ => date.day() == first.day(),
+                        }
+                }
+                _ => {
+                    months % (12 * interval) == 0
+                        && match &monthdays {
+                            Some(md) => fits_monthday(date, md),
+                            None => date.day() == first.day(),
+                        }
+                }
             };
         if fits {
             let value = format!("{}{time}", date.strftime("%Y%m%d"));
@@ -1428,11 +1528,18 @@ fn with_instance(text: &str, rid_line: &str) -> Option<String> {
     // The override takes the master's parameters, so the reply's zone (if
     // any) must be the master's.
     let rid_zone = param(params, "TZID");
-    let same_type = start.len() == rid.len()
-        && start.ends_with('Z') == rid.ends_with('Z')
-        && (rid_zone.is_none() || rid_zone == zone);
     let begins = instant_of(start_params, &start, None)?;
     let at = instant_of(params, rid, zone.as_deref())?;
+    let rid = if start.len() > 8
+        && !start.ends_with('Z')
+        && (rid.ends_with('Z') || (rid_zone.is_some() && rid_zone != zone))
+    {
+        crate::ical_tz::local_value(at, zone.as_deref())?
+    } else {
+        rid.to_owned()
+    };
+    let rid = rid.as_str();
+    let same_type = start.len() == rid.len() && start.ends_with('Z') == rid.ends_with('Z');
     let listed = master_lines(&lines).into_iter().any(|l| {
         let (name, _, value) = split_line(l);
         name == "RDATE" && value.split(',').any(|v| v.trim() == rid)
@@ -1730,7 +1837,8 @@ pub fn apply_reply(
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .take(20)
-        .collect();
+        .collect::<String>()
+        .to_ascii_uppercase();
     let stamp = (reply_seq > 0 || !reply_dtstamp.is_empty())
         .then(|| format!("{reply_seq}.{reply_dtstamp}"));
     let stored_lines = unfold(&text);
@@ -1845,6 +1953,10 @@ pub fn apply_update(
     let Some(path) = find_event(dav_root, owner, &uid, None) else {
         return false;
     };
+    let _col_lock = path
+        .parent()
+        .filter(|dir| dir.is_dir())
+        .and_then(|dir| crate::dav_server::lock_collection(dir).ok());
     let Ok(text) = std::fs::read_to_string(&path) else {
         return false;
     };
@@ -2228,7 +2340,11 @@ fn only_event(lines: Vec<String>, uid: &str) -> Vec<String> {
 /// EXDATE for that instance on the master.
 fn cancel_copy(stored: Vec<String>, mail: &[String]) -> Vec<String> {
     let rid_line = rid_line(mail);
-    let rid = rid_line.map(|l| split_line(l).2.trim().to_owned());
+    let rid = rid_line.and_then(|l| {
+        let (_, params, value) = split_line(l);
+        let raw = value.trim();
+        stored_rid(&stored, params, raw).or_else(|| Some(raw.to_owned()))
+    });
     let overridden = rid.as_deref().is_some_and(|rid| {
         event_lines(&stored).into_iter().any(|l| {
             let (name, _, value) = split_line(l);
@@ -2485,6 +2601,21 @@ pub fn invite_path(
 /// File an answered invitation at `path` (from [`invite_path`]) with the
 /// attendee's answer; a decline removes the copy.
 pub fn file_invite(path: &Path, ics: &str, attendee: &str, partstat: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        let _lock = crate::dav_server::lock_collection(dir)?;
+        return file_invite_unlocked(path, ics, attendee, partstat);
+    }
+    file_invite_unlocked(path, ics, attendee, partstat)
+}
+
+/// Like [`file_invite`], for callers that already hold `lock_collection` on `path.parent()`.
+pub(crate) fn file_invite_unlocked(
+    path: &Path,
+    ics: &str,
+    attendee: &str,
+    partstat: &str,
+) -> std::io::Result<()> {
     if partstat == "DECLINED" {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -2503,6 +2634,17 @@ pub fn file_invite(path: &Path, ics: &str, attendee: &str, partstat: &str) -> st
 /// [`invite_path`]): the whole event removes the copy, an instance
 /// (RECURRENCE-ID) is marked cancelled in it.
 pub fn cancel_at(path: &Path, ics: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent()
+        && dir.is_dir()
+    {
+        let _lock = crate::dav_server::lock_collection(dir)?;
+        return cancel_at_unlocked(path, ics);
+    }
+    cancel_at_unlocked(path, ics)
+}
+
+/// Like [`cancel_at`], for callers that already hold `lock_collection` on `path.parent()`.
+pub(crate) fn cancel_at_unlocked(path: &Path, ics: &str) -> std::io::Result<()> {
     let mail = unfold(ics);
     let Some(rid) = rid_line(&mail) else {
         return match std::fs::remove_file(path) {
@@ -2548,6 +2690,30 @@ pub fn is_invite(part: &crate::mime::Part) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_series_counts_bymonthday_and_ordinal_byday() {
+        let cut = instant_of("", "20270315T090000Z", None).unwrap();
+        assert_eq!(
+            count_before(
+                "FREQ=MONTHLY;BYMONTHDAY=15;COUNT=6",
+                "",
+                "20270115T090000Z",
+                cut
+            ),
+            Some((2, 6))
+        );
+        let cut_ord = instant_of("", "20270301T090000Z", None).unwrap();
+        assert_eq!(
+            count_before(
+                "FREQ=MONTHLY;BYDAY=1MO;COUNT=5",
+                "",
+                "20270104T090000Z",
+                cut_ord
+            ),
+            Some((2, 5))
+        );
+    }
 
     #[test]
     fn invitation_times_are_readable() {
@@ -3455,9 +3621,20 @@ RECURRENCE-ID;RANGE=THISANDFUTURE:20270531T100000Z\r\nEND:VEVENT\r\nEND:VCALENDA
             rule(cut("FREQ=DAILY;COUNT=2", "20270215T100000Z")),
             "RRULE:FREQ=DAILY;COUNT=2"
         );
-        // A rule this cannot count is refused.
-        assert!(cut("FREQ=MONTHLY;BYMONTHDAY=1,15;COUNT=5", "20270315T100000Z").is_none());
-        assert!(cut("FREQ=MONTHLY;BYDAY=1MO;COUNT=5", "20270315T100000Z").is_none());
+        // DocDR-E: BYMONTHDAY and ordinal BYDAY are counted accurately.
+        assert_eq!(
+            rule(cut(
+                "FREQ=MONTHLY;BYMONTHDAY=1,15;COUNT=5",
+                "20270315T100000Z"
+            )),
+            "RRULE:FREQ=MONTHLY;BYMONTHDAY=1,15;COUNT=3"
+        );
+        assert_eq!(
+            rule(cut("FREQ=MONTHLY;BYDAY=1MO;COUNT=5", "20270315T100000Z")),
+            "RRULE:FREQ=MONTHLY;BYDAY=1MO;COUNT=2"
+        );
+        // A rule this still cannot count is refused.
+        assert!(cut("FREQ=YEARLY;BYSETPOS=-1;COUNT=5", "20270315T100000Z").is_none());
         // A huge INTERVAL is refused, not an overflow.
         assert!(
             cut(

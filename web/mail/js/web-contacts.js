@@ -293,7 +293,8 @@ function ctRender() {
   rail.textContent = "";
   if (!ctState.q && list.length > 8) {
     for (const letter of "ABCDEFGHIJKLMNOPQRSTUVWXYZ#") {
-      const jump = ctButton(letter, "", () => el(`web-ct-L-${letter}`)?.scrollIntoView({ block: "start" }), null, t("Jump to {letter}", { letter }));
+      const jump = ctButton(letter, "", () => el(`web-ct-L-${letter}`)?.scrollIntoView({ block: "start" }));
+      jump.setAttribute("aria-label", t("Jump to {letter}", { letter }));
       jump.textContent = letter;
       jump.disabled = !present.has(letter);
       rail.appendChild(jump);
@@ -534,7 +535,7 @@ function ctEditor(c) {
       save.disabled = false;
     }
   });
-  document.body.appendChild(backdrop);
+  el("web-dialog-host").appendChild(backdrop);
   first.focus();
 }
 

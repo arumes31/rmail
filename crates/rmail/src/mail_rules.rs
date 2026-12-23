@@ -227,7 +227,8 @@ pub struct MessageFacts<'a> {
 /// "set filename=x.exe" does not (RFC 2231 `name*=` forms come from the
 /// decoded names only).
 fn attachment_names(message: &[u8]) -> Vec<String> {
-    let mut names: Vec<String> = crate::mime::parts(message)
+    let mut names: Vec<String> = crate::mime::parts_checked_text(message)
+        .0
         .into_iter()
         .filter_map(|part| part.filename.map(|name| name.to_lowercase()))
         .collect();
@@ -376,10 +377,11 @@ fn condition_matches(condition: &Condition, view: &View<'_>, lenient: bool) -> b
             let names = view.names.get_or_init(|| attachment_names(facts.message));
             extensions.iter().any(|ext| {
                 let ext = format!(".{}", ext.trim_start_matches('.').to_ascii_lowercase());
-                // Windows drops trailing dots and spaces: `x.exe.` saves as `x.exe`.
-                names
-                    .iter()
-                    .any(|n| n.trim_end_matches(['.', ' ']).ends_with(&ext))
+                // Windows drops trailing dots and whitespace: `x.exe.\t` saves as `x.exe`.
+                names.iter().any(|n| {
+                    n.trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+                        .ends_with(&ext)
+                })
             })
         }
         Condition::SizeOver { bytes } => facts.message.len() as u64 > *bytes,

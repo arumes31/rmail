@@ -127,27 +127,25 @@ impl QuotaStore {
         out.push_str(CONFIG_HEADER);
         out.push('\n');
         out.push_str(&format!("warn {}\n", config.warn_percent));
-        let mut seen_users: Vec<String> = Vec::new();
+        let mut seen_users = std::collections::HashSet::new();
         for (address, limit) in &config.users {
             validate_address(address)?;
             let key = crate::maildir_sink::quota_address(address);
-            if seen_users.contains(&key) {
+            if !seen_users.insert(key) {
                 return Err(QuotaStoreError::Duplicate);
             }
-            seen_users.push(key);
             if *limit == 0 {
                 return Err(QuotaStoreError::InvalidConfig);
             }
             out.push_str(&format!("user {address} {limit}\n"));
         }
-        let mut seen_domains: Vec<String> = Vec::new();
+        let mut seen_domains = std::collections::HashSet::new();
         for (domain, limit) in &config.domains {
             validate_domain(domain)?;
             let key = crate::maildir_sink::quota_domain(domain);
-            if seen_domains.contains(&key) {
+            if !seen_domains.insert(key) {
                 return Err(QuotaStoreError::Duplicate);
             }
-            seen_domains.push(key);
             if *limit == 0 {
                 return Err(QuotaStoreError::InvalidConfig);
             }
@@ -286,8 +284,8 @@ impl QuotaStore {
         }
         let mut report = QuotaReport::default();
         let mut total: Option<u64> = None;
-        let mut seen_users: Vec<String> = Vec::new();
-        let mut seen_domains: Vec<String> = Vec::new();
+        let mut seen_users = std::collections::HashSet::new();
+        let mut seen_domains = std::collections::HashSet::new();
         for line in lines {
             if line.is_empty() {
                 return Err(QuotaStoreError::Corrupt);
@@ -319,10 +317,9 @@ impl QuotaStore {
                     let state = QuotaState::parse(state).ok_or(QuotaStoreError::Corrupt)?;
                     let truncated = parse_bool(truncated)?;
                     let key = address.to_ascii_lowercase();
-                    if seen_users.contains(&key) {
+                    if !seen_users.insert(key) {
                         return Err(QuotaStoreError::Duplicate);
                     }
-                    seen_users.push(key);
                     if report.users.len() >= MAX_QUOTAS {
                         return Err(QuotaStoreError::TooLarge);
                     }
@@ -349,10 +346,9 @@ impl QuotaStore {
                     let state = QuotaState::parse(state).ok_or(QuotaStoreError::Corrupt)?;
                     let users = parse_number::<usize>(users)?;
                     let key = domain.to_ascii_lowercase();
-                    if seen_domains.contains(&key) {
+                    if !seen_domains.insert(key) {
                         return Err(QuotaStoreError::Duplicate);
                     }
-                    seen_domains.push(key);
                     if report.domains.len() >= MAX_QUOTAS {
                         return Err(QuotaStoreError::TooLarge);
                     }
@@ -415,29 +411,27 @@ fn validate_report(report: &QuotaReport) -> Result<(), QuotaStoreError> {
     if report.users.len() > MAX_QUOTAS || report.domains.len() > MAX_QUOTAS {
         return Err(QuotaStoreError::TooLarge);
     }
-    let mut seen_users: Vec<String> = Vec::new();
+    let mut seen_users = std::collections::HashSet::new();
     for user in &report.users {
         validate_address(&user.address)?;
         if user.limit_bytes == Some(0) {
             return Err(QuotaStoreError::InvalidConfig);
         }
         let key = user.address.to_ascii_lowercase();
-        if seen_users.contains(&key) {
+        if !seen_users.insert(key) {
             return Err(QuotaStoreError::Duplicate);
         }
-        seen_users.push(key);
     }
-    let mut seen_domains: Vec<String> = Vec::new();
+    let mut seen_domains = std::collections::HashSet::new();
     for domain in &report.domains {
         validate_domain(&domain.domain)?;
         if domain.limit_bytes == Some(0) {
             return Err(QuotaStoreError::InvalidConfig);
         }
         let key = domain.domain.to_ascii_lowercase();
-        if seen_domains.contains(&key) {
+        if !seen_domains.insert(key) {
             return Err(QuotaStoreError::Duplicate);
         }
-        seen_domains.push(key);
     }
     Ok(())
 }

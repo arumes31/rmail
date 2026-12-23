@@ -50,6 +50,8 @@ pub struct SearchIndex {
     path: PathBuf,
     /// At [`INDEX_MAX_BYTES`]: no more additions.
     full: bool,
+    /// Set by [`Self::fail`] so `Drop` leaves uncommitted work rolled back.
+    failed: bool,
 }
 
 impl SearchIndex {
@@ -87,12 +89,12 @@ impl SearchIndex {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             conn.execute_batch(&format!(
-                "BEGIN;
-                 CREATE TABLE folders (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE IF NOT EXISTS folders (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
                      validity INTEGER NOT NULL);
-                 CREATE TABLE msgs (id INTEGER PRIMARY KEY, folder INTEGER NOT NULL,
+                 CREATE TABLE IF NOT EXISTS msgs (id INTEGER PRIMARY KEY, folder INTEGER NOT NULL,
                      uid INTEGER NOT NULL, attachment INTEGER NOT NULL, UNIQUE (folder, uid));
-                 CREATE VIRTUAL TABLE text USING fts5 (sender, recipients, subject, body,
+                 CREATE VIRTUAL TABLE IF NOT EXISTS text USING fts5 (sender, recipients, subject, body,
                      attached, content = '', contentless_delete = 1,
                      tokenize = 'unicode61 remove_diacritics 0');
                  PRAGMA user_version = {SCHEMA};
@@ -102,11 +104,12 @@ impl SearchIndex {
         // Integrity of the tables this module wrote: a mangled file fails here.
         conn.query_row("SELECT count(*) FROM msgs", [], |row| row.get::<_, i64>(0))?;
         let full = std::fs::metadata(path).is_ok_and(|m| m.len() >= INDEX_MAX_BYTES);
-        conn.execute_batch("BEGIN")?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(Self {
             conn,
             path: path.to_owned(),
             full,
+            failed: false,
         })
     }
 
@@ -218,9 +221,11 @@ impl SearchIndex {
         rows.collect()
     }
 
-    /// Drop this connection after an error, leaving the cache and journal
-    /// available to other processes. The caller falls back to scanning.
-    pub fn fail(self, error: &rusqlite::Error) {
+    /// Drop this connection after an error, rolling back uncommitted writes
+    /// so partial rows never poison the cache. The caller falls back to scanning.
+    pub fn fail(mut self, error: &rusqlite::Error) {
+        self.failed = true;
+        let _ = self.conn.execute_batch("ROLLBACK");
         if !is_busy(error) {
             eprintln!(
                 "search index {}: {error}; using uncached search",
@@ -251,9 +256,11 @@ impl SearchIndex {
 }
 
 impl Drop for SearchIndex {
-    /// What this search added is kept, even when it stopped early.
+    /// What this search added is kept, even when it stopped early, unless `fail()` rolled it back.
     fn drop(&mut self) {
-        let _ = self.conn.execute_batch("COMMIT");
+        if !self.failed {
+            let _ = self.conn.execute_batch("COMMIT");
+        }
     }
 }
 
@@ -442,6 +449,20 @@ mod tests {
         std::fs::write(&path, invalid).unwrap();
         assert!(SearchIndex::open(dir.path()).is_none());
         assert_eq!(std::fs::read(&path).unwrap(), invalid);
+    }
+
+    #[test]
+    fn fail_rolls_back_uncommitted_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = SearchIndex::open(dir.path()).unwrap();
+        let uids: HashSet<u32> = [1].into();
+        index.sync_folder("INBOX", 7, &uids).unwrap();
+        index
+            .add("INBOX", 1, &doc("partial", "should roll back"))
+            .unwrap();
+        index.fail(&rusqlite::Error::InvalidQuery);
+        let mut reopened = SearchIndex::open(dir.path()).unwrap();
+        assert!(reopened.sync_folder("INBOX", 7, &uids).unwrap().is_empty());
     }
 
     #[test]

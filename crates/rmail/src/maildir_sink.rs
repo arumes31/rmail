@@ -314,13 +314,20 @@ pub fn install_store_quota(mail_root: &Path, config: Arc<crate::quota_report::Qu
 
 static QUOTA_EDIT: Mutex<()> = Mutex::new(());
 
+pub(crate) struct QuotaEditGuard {
+    _mem: std::sync::MutexGuard<'static, ()>,
+    _file: Option<std::fs::File>,
+}
+
 /// Held around each quota config read-modify-write and install (API edits,
-/// refreshes), so an older config can never be installed over a newer save.
+/// refreshes), across both threads and instances sharing `dir`.
 /// Never hold it across an `.await`.
-pub(crate) fn quota_edit_lock() -> std::sync::MutexGuard<'static, ()> {
-    QUOTA_EDIT
+pub(crate) fn quota_edit_lock(dir: &Path) -> QuotaEditGuard {
+    let _mem = QUOTA_EDIT
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _file = crate::util::lock_file(&dir.join(".quota-edit.lock")).ok();
+    QuotaEditGuard { _mem, _file }
 }
 
 /// The operator quotas installed for `mail_root` (local delivery reads these
@@ -1291,13 +1298,16 @@ impl MaildirSink {
         let counter = marker_dir.join(VACATION_DAY_COUNTER);
         let day = crate::util::unix_now() / 86_400;
         let sent = vacation_replies_on(&counter, day);
-        if sent >= MAX_VACATION_REPLIES_PER_DAY
-            || std::fs::create_dir_all(&marker_dir).is_err()
-            || std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&marker)
-                .is_err()
+        if sent >= MAX_VACATION_REPLIES_PER_DAY || std::fs::create_dir_all(&marker_dir).is_err() {
+            return;
+        }
+        // An expired marker still sits at `marker` when `sweep_markers` is bounded.
+        let _ = std::fs::remove_file(&marker);
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+            .is_err()
         {
             return;
         }

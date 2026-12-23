@@ -24,6 +24,8 @@ const MAX_PING: u64 = 300;
 /// With a folder whose change token cannot be read, states are recomputed
 /// at most this often.
 const UNKNOWN_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+/// Basic/app-password credential bindings are re-checked this often.
+const BINDING_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(super) type Tokens = Vec<(String, Option<Vec<SystemTime>>)>;
 
@@ -69,6 +71,9 @@ struct Stream {
     account: String,
     /// Bearer sign-in: re-checked before every event, like the webmail's.
     headers: Option<HeaderMap>,
+    /// Basic/app-password credential binding, re-checked every [`BINDING_RECHECK`].
+    binding: Option<String>,
+    last_checked: tokio::time::Instant,
     mailbox: Option<UserMailbox>,
     tokens: Option<Tokens>,
     computed: Option<tokio::time::Instant>,
@@ -106,11 +111,30 @@ impl Stream {
                 tokio::time::sleep(crate::webmail::EVENT_POLL).await;
             }
             self.polled = true;
-            let signed_out = self.headers.as_ref().is_some_and(|headers| {
+            let now = tokio::time::Instant::now();
+            let mut signed_out = self.headers.as_ref().is_some_and(|headers| {
                 self.state.webmail.users.signed_in(headers).as_deref()
                     != Some(self.address.as_str())
             });
-            if signed_out || tokio::time::Instant::now() >= self.deadline {
+            if !signed_out
+                && self.headers.is_none()
+                && now.duration_since(self.last_checked) >= BINDING_RECHECK
+                && let Some(binding) = &self.binding
+            {
+                self.last_checked = now;
+                if matches!(
+                    self.state
+                        .webmail
+                        .users
+                        .authenticator()
+                        .binding_current(binding)
+                        .await,
+                    Ok(false)
+                ) {
+                    signed_out = true;
+                }
+            }
+            if signed_out || now >= self.deadline {
                 return None;
             }
             let mailbox = self.mailbox.take()?;
@@ -174,7 +198,7 @@ pub(super) async fn event_source(
     if state.cross_site(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let (address, _) = match state.sign_in(&headers, client_ip(client)).await {
+    let (address, grant) = match state.sign_in(&headers, client_ip(client)).await {
         Ok(signed_in) => signed_in,
         Err(response) => return response,
     };
@@ -211,6 +235,8 @@ pub(super) async fn event_source(
         account: account_id(&address),
         address,
         headers: bearer.then_some(headers),
+        binding: grant.map(|g| g.binding()),
+        last_checked: now,
         mailbox: Some(mailbox),
         tokens: None,
         computed: None,

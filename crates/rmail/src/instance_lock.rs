@@ -3,12 +3,26 @@
 //! do not reach other instances.
 
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 
-/// Advisory lock keys ("rmailQWK", "rmailSHK"); distinct from the authority
-/// and migration keys.
+/// Advisory lock keys ("rmailXXX"); distinct from the authority and migration keys.
 pub const QUEUE_WORKER: i64 = 0x726d_6169_6c51_574b;
 pub const SCAN_RETRY: i64 = 0x726d_6169_6c53_484b;
+pub const CLEANING: i64 = 0x726d_6169_6c43_4c4e;
+pub const PURGE_DELETED: i64 = 0x726d_6169_6c50_5247;
+pub const FOLDER_POLICY: i64 = 0x726d_6169_6c46_504c;
+pub const QUARANTINE_EXPIRE: i64 = 0x726d_6169_6c51_4558;
+pub const QUARANTINE_DIGEST: i64 = 0x726d_6169_6c51_4447;
+pub const QUOTA_REFRESH: i64 = 0x726d_6169_6c51_5452;
+pub const QUOTA_NOTICE: i64 = 0x726d_6169_6c51_544e;
+pub const PIM_REMINDERS: i64 = 0x726d_6169_6c50_494d;
+pub const SNOOZE: i64 = 0x726d_6169_6c53_4e5a;
+pub const IMAP_MIGRATION: i64 = 0x726d_6169_6c49_4d47;
+pub const BACKUP_SCHEDULE: i64 = 0x726d_6169_6c42_4b50;
+pub const ACME: i64 = 0x726d_6169_6c41_434d;
+pub const ALERTING: i64 = 0x726d_6169_6c41_4c54;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -51,13 +65,39 @@ pub fn spool_key(key: i64, data_root: &std::path::Path) -> i64 {
     }
 }
 
+/// One dedicated PostgreSQL connection shared by every [`InstanceLock`] of
+/// this instance so periodic background loops use a single DB session instead
+/// of one per loop.
+#[derive(Clone)]
+pub struct InstanceLockHub {
+    options: PgConnectOptions,
+    connection: Arc<Mutex<Option<PgConnection>>>,
+}
+
+impl InstanceLockHub {
+    pub fn new(options: PgConnectOptions) -> Self {
+        Self {
+            options,
+            connection: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn lock(&self, key: i64) -> InstanceLock {
+        InstanceLock {
+            options: self.options.clone(),
+            key,
+            connection: self.connection.clone(),
+        }
+    }
+}
+
 /// A PostgreSQL session advisory lock on a dedicated (never pooled)
 /// connection kept open across cycles: the instance that took it keeps it
 /// until it stops or loses the connection, which releases it.
 pub struct InstanceLock {
     options: PgConnectOptions,
     key: i64,
-    connection: Option<PgConnection>,
+    connection: Arc<Mutex<Option<PgConnection>>>,
 }
 
 impl InstanceLock {
@@ -65,23 +105,24 @@ impl InstanceLock {
         Self {
             options,
             key,
-            connection: None,
+            connection: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Whether this instance may run its next cycle: `false` while another
     /// instance holds the lock or the database is unreachable (logged).
     pub async fn acquire(&mut self) -> bool {
-        if self.connection.is_none() {
+        let mut slot = self.connection.lock().await;
+        if slot.is_none() {
             match tokio::time::timeout(TIMEOUT, PgConnection::connect_with(&self.options)).await {
-                Ok(Ok(connection)) => self.connection = Some(connection),
+                Ok(Ok(connection)) => *slot = Some(connection),
                 _ => {
                     eprintln!("rmail: instance lock {:#x}: database unreachable", self.key);
                     return false;
                 }
             }
         }
-        let Some(connection) = self.connection.as_mut() else {
+        let Some(connection) = slot.as_mut() else {
             return false;
         };
         // Re-entrant: the holder asks again every cycle, which also proves
@@ -93,9 +134,46 @@ impl InstanceLock {
             Ok(Ok(held)) => held,
             _ => {
                 eprintln!("rmail: instance lock {:#x}: database unreachable", self.key);
-                self.connection = None;
+                *slot = None;
                 false
             }
+        }
+    }
+}
+
+/// Acquire `lock` if present; returns `true` when unlocked single-instance mode is used.
+pub async fn try_acquire(lock: &mut Option<InstanceLock>) -> bool {
+    match lock {
+        Some(lock) => lock.acquire().await,
+        None => true,
+    }
+}
+
+/// Wrap `future` so `main.rs` can supervise it inside `services.spawn` with an advisory lock.
+pub async fn run_locked<F, Fut>(
+    mut lock: Option<InstanceLock>,
+    interval: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    mut cycle: F,
+) -> Result<(), &'static str>
+where
+    F: FnMut(tokio::sync::watch::Receiver<bool>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    loop {
+        if *stop.borrow() {
+            return Ok(());
+        }
+        if try_acquire(&mut lock).await {
+            cycle(stop.clone()).await;
+        }
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return Ok(());
+                }
+            }
+            _ = tokio::time::sleep(interval) => {}
         }
     }
 }

@@ -98,24 +98,12 @@ pub enum QueueWebError {
 
 impl std::fmt::Display for QueueWebError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::InvalidLimits => "invalid queue view limits",
-            Self::NotFound => "queue job not found",
-            Self::Terminal => "queue job is already terminal",
-            Self::Queue(error) => match error {
-                QueueError::InvalidPolicy => "invalid queue policy",
-                QueueError::InvalidId => "invalid queue job id",
-                QueueError::InvalidAddress => "invalid queue address",
-                QueueError::InvalidStatus => "invalid queue status",
-                QueueError::InvalidJob => "invalid queue job",
-                QueueError::TooManyRecipients => "too many queue recipients",
-                QueueError::TooLarge => "queue job exceeds the size limit",
-                QueueError::Corrupt => "queue job file is corrupt",
-                QueueError::Conflict => "queue job conflict",
-                QueueError::InvalidRoot => "invalid queue root",
-                QueueError::Io => "queue I/O failed",
-            },
-        })
+        match self {
+            Self::InvalidLimits => formatter.write_str("invalid queue view limits"),
+            Self::NotFound => formatter.write_str("queue job not found"),
+            Self::Terminal => formatter.write_str("queue job is already terminal"),
+            Self::Queue(error) => std::fmt::Display::fmt(error, formatter),
+        }
     }
 }
 
@@ -199,7 +187,7 @@ async fn list(
                 .jobs
                 .iter()
                 .map(|(_, job)| {
-                    let bytes = state.spool.payload_bytes(&job.id);
+                    let bytes = listing.payload_bytes.get(&job.id).copied();
                     job_json(job, bytes.unwrap_or(job.payload.len() as u64), now, policy)
                 })
                 .collect();
@@ -236,7 +224,8 @@ async fn show(
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    match state.spool.load(&id) {
+    let spool = state.spool.clone();
+    match blocking(move || spool.load(&id)).await {
         Ok(job) => Json(job_json(
             &job,
             job.payload.len() as u64,
@@ -260,14 +249,20 @@ async fn retry(
     }
     let now = crate::util::unix_now();
     let policy = state.policy;
+    let spool = state.spool.clone();
+    let lookup = id.clone();
     // Only `next_attempt_at` changes, on a fresh copy under the spool's write
     // lock, so outcomes the worker saved meanwhile are kept.
-    match state.spool.reschedule(&id, now, |job| {
-        matches!(
-            job.state(now, policy),
-            QueueState::Pending | QueueState::Deferred
-        )
-    }) {
+    match blocking(move || {
+        spool.reschedule(&lookup, now, |job| {
+            matches!(
+                job.state(now, policy),
+                QueueState::Pending | QueueState::Deferred
+            )
+        })
+    })
+    .await
+    {
         Ok(Some(job)) => {
             let ip = client_ip(client);
             crate::admin_audit::record_global(&headers, ip, "queue.retry", &id, json!({})).await;
@@ -354,24 +349,30 @@ async fn bulk(
     }
     let now = crate::util::unix_now();
     let policy = state.policy;
-    let failed: Vec<&String> = ids
-        .iter()
-        .filter(|id| {
-            let done = if delete {
-                state.spool.remove(id).is_ok()
-            } else {
-                // A job delivered or removed meanwhile counts as failed.
-                matches!(
-                    state.spool.reschedule(id, now, |job| matches!(
-                        job.state(now, policy),
-                        QueueState::Pending | QueueState::Deferred
-                    )),
-                    Ok(Some(_))
-                )
-            };
-            !done
-        })
-        .collect();
+    let spool = state.spool.clone();
+    let work_ids = ids.clone();
+    let failed = tokio::task::spawn_blocking(move || {
+        work_ids
+            .into_iter()
+            .filter(|id| {
+                let done = if delete {
+                    spool.remove(id).is_ok()
+                } else {
+                    // A job delivered or removed meanwhile counts as failed.
+                    matches!(
+                        spool.reschedule(id, now, |job| matches!(
+                            job.state(now, policy),
+                            QueueState::Pending | QueueState::Deferred
+                        )),
+                        Ok(Some(_))
+                    )
+                };
+                !done
+            })
+            .collect::<Vec<String>>()
+    })
+    .await
+    .unwrap_or_else(|_| ids.clone());
     let done = ids.len() - failed.len();
     crate::admin_audit::record_global(
         &headers,
@@ -401,7 +402,9 @@ async fn remove(
     if !state.authorizer.authorize(&headers) {
         return unauthorized();
     }
-    match state.spool.remove(&id) {
+    let spool = state.spool.clone();
+    let lookup = id.clone();
+    match blocking(move || spool.remove(&lookup)).await {
         Ok(()) => {
             let ip = client_ip(client);
             crate::admin_audit::record_global(&headers, ip, "queue.delete", &id, json!({})).await;
@@ -591,7 +594,7 @@ mod tests {
         let listed = value["jobs"].as_array().unwrap();
         let listed = listed.iter().find(|job| job["id"] == "big").unwrap();
         assert_eq!(listed["payload_bytes"], 300 * 1024);
-        assert_eq!(spool.payload_bytes("../big"), None);
+        assert!(spool.read_meta("../big").is_err());
     }
 
     #[tokio::test]

@@ -97,18 +97,60 @@ pub async fn flush(pool: &sqlx::PgPool) {
 }
 
 /// Flush every minute until `stop`, and once more on the way out.
-pub async fn flush_loop(pool: sqlx::PgPool, mut stop: tokio::sync::watch::Receiver<bool>) {
+pub async fn flush_loop(
+    pool: sqlx::PgPool,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), &'static str> {
     loop {
         tokio::select! {
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
                     flush(&pool).await;
-                    return;
+                    return Ok(());
                 }
             }
             _ = tokio::time::sleep(FLUSH_EVERY) => flush(&pool).await,
         }
     }
+}
+
+/// Stored and pending last activity for `addresses` (lowercased).
+pub async fn for_addresses(
+    pool: &sqlx::PgPool,
+    addresses: &[String],
+) -> Result<HashMap<String, (u64, String)>, sqlx::Error> {
+    if addresses.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT address, extract(epoch FROM at)::bigint, via FROM rmail.mailbox_last_seen \
+         WHERE address = ANY($1)",
+    )
+    .bind(addresses)
+    .fetch_all(pool)
+    .await?;
+    let mut seen: HashMap<String, (u64, String)> = rows
+        .into_iter()
+        .map(|(address, at, via)| (address, (u64::try_from(at).unwrap_or(0), via)))
+        .collect();
+    let pending = pending();
+    for address in addresses {
+        if let Some((at, via)) = pending.get(address) {
+            let entry = seen.entry(address.clone()).or_insert((0, String::new()));
+            if *at > entry.0 {
+                *entry = (*at, (*via).to_owned());
+            }
+        }
+    }
+    Ok(seen)
+}
+
+/// Stored and pending last activity of one mailbox (lowercased).
+pub async fn one(pool: &sqlx::PgPool, address: &str) -> Option<(u64, String)> {
+    for_addresses(pool, &[address.to_owned()])
+        .await
+        .ok()?
+        .remove(address)
 }
 
 /// Stored and pending last activity of every mailbox: address -> (unix, via).

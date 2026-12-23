@@ -144,6 +144,7 @@ pub struct BackupWeb {
     store: Mutex<Option<backup::GcSummary>>,
     /// The last manifest browsed: one click after another reads it once.
     manifest: Mutex<Option<(String, Arc<Manifest>)>>,
+    instance_lock: tokio::sync::Mutex<Option<crate::instance_lock::InstanceLock>>,
 }
 
 impl BackupWeb {
@@ -172,7 +173,12 @@ impl BackupWeb {
             last_restore: Mutex::new(None),
             store: Mutex::new(None),
             manifest: Mutex::new(None),
+            instance_lock: tokio::sync::Mutex::new(None),
         })
+    }
+
+    pub async fn set_instance_lock(&self, lock: crate::instance_lock::InstanceLock) {
+        *self.instance_lock.lock().await = Some(lock);
     }
 
     pub fn with_alert(mut self, alert: Option<BackupAlert>) -> Self {
@@ -378,13 +384,22 @@ async fn mailboxes(
         Ok(manifest) => manifest,
         Err(response) => return *response,
     };
-    let list: Vec<Value> = backup_restore::mailboxes(&manifest)
-        .into_iter()
-        .map(|(mailbox, messages)| {
-            json!({ "mailbox": mailbox, "label": backup_restore::label(mailbox), "messages": messages })
-        })
-        .collect();
-    Json(json!({ "mailboxes": list })).into_response()
+    let list = tokio::task::spawn_blocking(move || {
+        backup_restore::mailboxes(&manifest)
+            .into_iter()
+            .map(|(mailbox, messages)| {
+                json!({ "mailbox": mailbox, "label": backup_restore::label(mailbox), "messages": messages })
+            })
+            .collect::<Vec<Value>>()
+    })
+    .await;
+    match list {
+        Ok(list) => Json(json!({ "mailboxes": list })).into_response(),
+        Err(_) => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the backup could not be read",
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -405,13 +420,22 @@ async fn folders(
         Ok(manifest) => manifest,
         Err(response) => return *response,
     };
-    let list: Vec<Value> = backup_restore::folders(&manifest, &query.mailbox)
-        .into_iter()
-        .map(|(folder, messages)| {
-            json!({ "folder": folder, "name": backup_restore::folder_name(folder), "messages": messages })
-        })
-        .collect();
-    Json(json!({ "folders": list })).into_response()
+    let list = tokio::task::spawn_blocking(move || {
+        backup_restore::folders(&manifest, &query.mailbox)
+            .into_iter()
+            .map(|(folder, messages)| {
+                json!({ "folder": folder, "name": backup_restore::folder_name(folder), "messages": messages })
+            })
+            .collect::<Vec<Value>>()
+    })
+    .await;
+    match list {
+        Ok(list) => Json(json!({ "folders": list })).into_response(),
+        Err(_) => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the backup could not be read",
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -496,8 +520,21 @@ async fn start_restore(
         Ok(manifest) => manifest,
         Err(response) => return *response,
     };
-    if !backup_restore::mailboxes(&manifest).contains_key(request.mailbox.as_str()) {
-        return reply(StatusCode::NOT_FOUND, "no such mailbox in this backup");
+    let check_manifest = manifest.clone();
+    let check_mailbox = request.mailbox.clone();
+    let exists = tokio::task::spawn_blocking(move || {
+        backup_restore::mailboxes(&check_manifest).contains_key(check_mailbox.as_str())
+    })
+    .await;
+    match exists {
+        Ok(true) => {}
+        Ok(false) => return reply(StatusCode::NOT_FOUND, "no such mailbox in this backup"),
+        Err(_) => {
+            return reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the backup could not be read",
+            );
+        }
     }
     // Recorded from the job, so a client that goes away cannot skip it.
     let actor = crate::admin_audit::actor(&headers);
@@ -645,10 +682,18 @@ impl BackupWeb {
 
     /// Verify backup `name`, keep the result and alert on a failure.
     fn run_verify(&self, name: &str) {
-        // Repair (set bad objects aside) only while no other process
-        // writes the store.
-        let lock = backup::lock_store(&self.target.join(backup::STORE));
-        let result = backup::verify(&self.target.join(name), lock.is_ok());
+        let lock = match backup::lock_store(&self.target.join(backup::STORE)) {
+            Ok(lock) => lock,
+            Err(backup::BackupError::Busy) => {
+                // Skip while backup/GC holds the store lock without updating .last-verify or alerting.
+                return;
+            }
+            Err(_) => {
+                eprintln!("rmail: backup {name} verification skipped: store lock unavailable");
+                return;
+            }
+        };
+        let result = backup::verify(&self.target.join(name), true);
         drop(lock);
         let mut record = json!({ "at": crate::util::unix_now(), "backup": name });
         match result {
@@ -711,6 +756,13 @@ impl BackupWeb {
             tokio::select! {
                 () = async { let _ = stop.wait_for(|stop| *stop).await; } => return Ok(()),
                 _ = tick.tick() => {}
+            }
+            let held = {
+                let mut lock = self.instance_lock.lock().await;
+                crate::instance_lock::try_acquire(&mut lock).await
+            };
+            if !held {
+                continue;
             }
             let target = self.target.clone();
             let (newest, due) = tokio::task::spawn_blocking(move || {
