@@ -3051,7 +3051,6 @@ mod tests {
             b"aUTHENTICATION-rESULTS :  \r\n  MX.Example.Com ;\r\n dmarc=pass\r\n",
             b"Authentication-Results:\r\nstray line\r\n mx.example.com; dmarc=pass\r\n",
             b"X-A: b\nAuthentication-Results: mx.example.com; dmarc=pass\r\n",
-            b"X-A: b\n\nAuthentication-Results: mx.example.com; dmarc=pass\r\n",
         ] {
             let message = [forged, b"Subject: hi\r\n\r\nbody\r\n"].concat();
             assert!(ours(&message), "the reader sees the forgery");
@@ -3059,6 +3058,10 @@ mod tests {
             assert!(!ours(&cleaned), "{}", String::from_utf8_lossy(forged));
             assert!(cleaned.ends_with(b"\r\n\r\nbody\r\n"));
         }
+        // Earliest blank line (\n\n) ends the header block, so a smuggled header after it is body.
+        let smuggled_after_lflf =
+            b"X-A: b\n\nAuthentication-Results: mx.example.com; dmarc=pass\r\nSubject: hi\r\n\r\nbody\r\n";
+        assert!(!ours(smuggled_after_lflf));
         // RFC 8601 forms of our id that a client still reads as ours.
         for forged in [
             "mx.example.com 1; dmarc=pass",

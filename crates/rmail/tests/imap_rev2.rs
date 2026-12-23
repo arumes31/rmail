@@ -100,15 +100,18 @@ fn rev2_answers_esearch_lists_on_select_and_drops_recent() {
     );
     assert!(reply(&mut session, "s4 SEARCH RETURN (FOO) ALL\r\n").contains("s4 BAD"));
 
+    assert!(reply(&mut session, "e0 ENABLE IMAP4rev2\r\n").contains("e0 BAD"));
+    assert!(reply(&mut session, "u0 UNSELECT\r\n").contains("u0 OK"));
     let enabled = reply(&mut session, "e1 ENABLE IMAP4rev2\r\n");
     assert!(enabled.contains("* ENABLED IMAP4REV2"), "{enabled}");
     let select = reply(&mut session, "s5 SELECT INBOX\r\n");
-    assert!(select.contains("* OK [CLOSED]"), "{select}");
     assert!(
         select.contains("* LIST (\\HasNoChildren) \".\" \"INBOX\""),
         "{select}"
     );
     assert!(!select.contains("RECENT"), "{select}");
+    let reselect = reply(&mut session, "s6 SELECT INBOX\r\n");
+    assert!(reselect.contains("* OK [CLOSED]"), "{reselect}");
     let all = reply(&mut session, "u1 UID SEARCH ALL\r\n");
     assert!(
         all.contains("* ESEARCH (TAG \"u1\") UID ALL 1:3\r\n"),

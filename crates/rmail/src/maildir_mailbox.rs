@@ -488,6 +488,15 @@ impl Mailbox for MaildirMailbox {
         }
     }
 
+    fn metadata_stamp(&self, mailbox: Option<&str>) -> Option<std::time::SystemTime> {
+        use crate::imap_metadata::{MAILBOX_FILE, SERVER_FILE};
+        let path = match mailbox {
+            None => self.root.join(SERVER_FILE),
+            Some(name) => self.mailbox_directory(name).ok()??.join(MAILBOX_FILE),
+        };
+        std::fs::symlink_metadata(path).ok()?.modified().ok()
+    }
+
     fn metadata(
         &self,
         mailbox: Option<&str>,

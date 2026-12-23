@@ -233,8 +233,11 @@ fn strip_blob(s: &str) -> Option<&str> {
 pub(crate) fn sent_seconds(value: &str) -> Option<i64> {
     let value = value.split_once(',').map_or(value, |(_, rest)| rest);
     let mut parts = value.split_whitespace();
-    let (day, month, year) = (parts.next()?, parts.next()?, parts.next()?);
-    let mut year: i64 = year.parse().ok()?;
+    let (day, month, year_str) = (parts.next()?, parts.next()?, parts.next()?);
+    if !day.bytes().all(|b| b.is_ascii_digit()) || !year_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut year: i64 = year_str.parse().ok()?;
     // RFC 5322 4.3 obsolete two- and three-digit years.
     if year < 50 {
         year += 2000;
@@ -244,7 +247,14 @@ pub(crate) fn sent_seconds(value: &str) -> Option<i64> {
     let days = crate::imap::search_day(&format!("{day}-{month}-{year}"))? - 719_468;
     let mut seconds = days * 86_400;
     if let Some(time) = parts.next() {
-        let fields: Vec<i64> = time.split(':').map_while(|p| p.parse().ok()).collect();
+        let fields: Vec<i64> = time
+            .split(':')
+            .map_while(|p| {
+                (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| p.parse().ok())
+                    .flatten()
+            })
+            .collect();
         if let [h, m, ref rest @ ..] = fields[..]
             && (0..24).contains(&h)
             && (0..60).contains(&m)
@@ -258,7 +268,9 @@ pub(crate) fn sent_seconds(value: &str) -> Option<i64> {
                     Some(b'-') => Some(-1),
                     _ => None,
                 }
-                && let Some(digits) = zone.get(1..).filter(|z| z.len() == 4)
+                && let Some(digits) = zone
+                    .get(1..)
+                    .filter(|z| z.len() == 4 && z.bytes().all(|b| b.is_ascii_digit()))
                 && let Ok(zone) = digits.parse::<i64>()
                 && zone % 100 < 60
             {
@@ -441,8 +453,10 @@ pub(crate) fn thread_references(items: &[SortItem]) -> String {
             previous = Some(node);
         }
         let current = message_node[index];
-        if let Some(old) = nodes[current].parent.take() {
-            nodes[old].children.retain(|&c| c != current);
+        if let Some(old) = nodes[current].parent.take()
+            && let Some(pos) = nodes[old].children.iter().position(|&c| c == current)
+        {
+            nodes[old].children.swap_remove(pos);
         }
         if let Some(parent) = previous
             && !would_loop(&nodes, parent, current)

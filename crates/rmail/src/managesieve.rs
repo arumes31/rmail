@@ -107,7 +107,7 @@ pub enum StoreError {
 }
 
 /// Per-session, in-memory script set. Script content is opaque octets.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ScriptStore {
     limits: Limits,
     scripts: Vec<StoredScript>,
@@ -115,7 +115,7 @@ pub struct ScriptStore {
     total_bytes: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct StoredScript {
     name: String,
     content: Vec<u8>,
@@ -152,16 +152,8 @@ impl ScriptStore {
         self.active.as_deref()
     }
 
-    pub fn len(&self) -> usize {
-        self.scripts.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.scripts.is_empty()
-    }
-
-    pub fn total_bytes(&self) -> usize {
-        self.total_bytes
     }
 
     fn find(&self, name: &str) -> Option<usize> {
@@ -514,6 +506,37 @@ enum ParseError {
     TooManyArguments,
 }
 
+/// `(active, inactive)` scripts loaded from a [`ScriptBackend`].
+pub type LoadedScripts = (Option<(String, Vec<u8>)>, Vec<(String, Vec<u8>)>);
+
+/// Persistence hook for ManageSieve so stored scripts load immediately on
+/// `AUTHENTICATE` (before pipelined commands) and mutations persist before `OK`.
+pub trait ScriptBackend: Send {
+    /// Load `(active_name, active_content)` and inactive `(name, content)` pairs.
+    fn load(&mut self, identity: &str) -> Result<LoadedScripts, &'static str>;
+
+    /// Persist the updated script store snapshot; `Err(_)` reverts the change and returns `NO`.
+    fn save(
+        &mut self,
+        identity: &str,
+        active: Option<(&str, &[u8])>,
+        inactive: &[(String, Vec<u8>)],
+    ) -> Result<(), &'static str>;
+}
+
+#[derive(Default)]
+struct BackendSlot(Option<Box<dyn ScriptBackend>>);
+
+impl fmt::Debug for BackendSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(<ScriptBackend>)"
+        } else {
+            "None"
+        })
+    }
+}
+
 /// Bounded ManageSieve session. The caller owns the transport and passes
 /// received octets to [`Session::feed`], writing the returned octets back.
 #[derive(Debug)]
@@ -522,6 +545,7 @@ pub struct Session<A, V> {
     store: ScriptStore,
     authenticator: A,
     validator: V,
+    backend: BackendSlot,
     identity: Option<String>,
     auth_failures: u8,
     awaiting_auth_response: bool,
@@ -565,6 +589,7 @@ where
             store: ScriptStore::new(limits),
             authenticator,
             validator,
+            backend: BackendSlot::default(),
             identity: None,
             auth_failures: 0,
             awaiting_auth_response: false,
@@ -578,6 +603,64 @@ where
             starttls_pending: false,
             stats: None,
         })
+    }
+
+    /// Attach a persistent script backend (loaded on AUTH, written before OK).
+    pub fn with_backend(mut self, backend: impl ScriptBackend + 'static) -> Self {
+        self.backend = BackendSlot(Some(Box::new(backend)));
+        self
+    }
+
+    fn load_from_backend(&mut self) {
+        let Some(identity) = self.identity.clone() else {
+            return;
+        };
+        let Some(backend) = self.backend.0.as_mut() else {
+            return;
+        };
+        let Ok((active, inactive)) = backend.load(&identity) else {
+            eprintln!("managesieve: stored scripts of a user are unreadable");
+            return;
+        };
+        self.store = ScriptStore::new(self.limits);
+        for (name, content) in inactive {
+            let _ = self.store.put(&name, &content);
+        }
+        if let Some((name, content)) = active
+            && self.store.put(&name, &content).is_ok()
+        {
+            let _ = self.store.set_active(Some(&name));
+        }
+    }
+
+    fn persist_store(&mut self, previous: ScriptStore, out: &mut Vec<u8>) -> bool {
+        let Some(identity) = self.identity.clone() else {
+            return true;
+        };
+        let Some(backend) = self.backend.0.as_mut() else {
+            return true;
+        };
+        let active = self
+            .store
+            .active()
+            .and_then(|name| self.store.get(name).map(|body| (name, body)));
+        let inactive: Vec<(String, Vec<u8>)> = self
+            .store
+            .list()
+            .into_iter()
+            .filter(|(_, is_active)| !is_active)
+            .filter_map(|(name, _)| {
+                self.store
+                    .get(name)
+                    .map(|body| (name.to_owned(), body.to_vec()))
+            })
+            .collect();
+        if backend.save(&identity, active, &inactive).is_err() {
+            self.store = previous;
+            write_status(out, "NO", Some("TRYLATER"), "Could not save script.");
+            return false;
+        }
+        true
     }
 
     /// Attach the shared service statistics.
@@ -934,8 +1017,13 @@ where
                     self.validation_failure(out, &message);
                     return;
                 }
+                let previous = self.store.clone();
                 match self.store.put(name, &content) {
-                    Ok(()) => write_status(out, "OK", None, "Script stored."),
+                    Ok(()) => {
+                        if self.persist_store(previous, out) {
+                            write_status(out, "OK", None, "Script stored.");
+                        }
+                    }
                     Err(error) => self.store_failure(out, error),
                 }
             }
@@ -949,8 +1037,13 @@ where
                 } else {
                     Some(name.as_str())
                 };
+                let previous = self.store.clone();
                 match self.store.set_active(active) {
-                    Ok(()) => write_status(out, "OK", None, "Active script updated."),
+                    Ok(()) => {
+                        if self.persist_store(previous, out) {
+                            write_status(out, "OK", None, "Active script updated.");
+                        }
+                    }
                     Err(error) => self.store_failure(out, error),
                 }
             }
@@ -959,8 +1052,13 @@ where
                     self.invalid_arguments(out);
                     return;
                 };
+                let previous = self.store.clone();
                 match self.store.delete(name) {
-                    Ok(()) => write_status(out, "OK", None, "Script deleted."),
+                    Ok(()) => {
+                        if self.persist_store(previous, out) {
+                            write_status(out, "OK", None, "Script deleted.");
+                        }
+                    }
                     Err(error) => self.store_failure(out, error),
                 }
             }
@@ -969,8 +1067,13 @@ where
                     self.invalid_arguments(out);
                     return;
                 };
+                let previous = self.store.clone();
                 match self.store.rename(old, new) {
-                    Ok(()) => write_status(out, "OK", None, "Script renamed."),
+                    Ok(()) => {
+                        if self.persist_store(previous, out) {
+                            write_status(out, "OK", None, "Script renamed.");
+                        }
+                    }
                     Err(error) => self.store_failure(out, error),
                 }
             }
@@ -1116,6 +1219,7 @@ where
                 self.record_auth(crate::dovecot_stats::AuthOutcome::Success);
                 self.identity = Some(identity);
                 self.auth_failures = 0;
+                self.load_from_backend();
                 write_capabilities(out, self.identity.as_deref(), true, false);
                 write_status(out, "OK", None, "Authentication successful.");
             }
@@ -1461,7 +1565,6 @@ pub async fn serve(
     auditor: Option<std::sync::Arc<crate::login_audit::LoginAuditor>>,
     throttle: Option<std::sync::Arc<crate::failure_throttle::FailureThrottle>>,
 ) -> Result<(), &'static str> {
-    let _ = tls; // Available for ManageSieve STARTTLS capability
     // shortcut: logged-in sessions keep their per-IP slot (sessions end after 300 s).
     let busy = Some(&b"BYE \"Too many connections from your address\"\r\n"[..]);
     crate::imap::serve_sessions(
@@ -1539,20 +1642,18 @@ async fn handle_sieve_session(
         .map_err(|_| "sieve session creation failed")?
         .with_tls_policy(false, require_tls)
         .with_starttls(true);
-    let mut session = match stats {
+    let session = match library {
+        Some(library) => session.with_backend(LibrarySync::new(library)),
+        None => session,
+    };
+    let session = match stats {
         Some(stats) => session.with_stats(stats),
         None => session,
     };
 
     let mut stream = stream;
-    let mut sync = LibrarySync {
-        library,
-        loaded: false,
-        unreadable_state: false,
-        synced: None,
-        synced_state: crate::sieve_store::ManageSieveState::default(),
-    };
-    let outcome = run_sieve_session(&mut stream, &mut session, &mut sync, deadline, true).await?;
+    let mut session = Some(session);
+    let outcome = run_sieve_session(&mut stream, &mut session, deadline, true).await?;
     let SieveLoopEnd::StartTls = outcome else {
         return Ok(());
     };
@@ -1562,113 +1663,112 @@ async fn handle_sieve_session(
         .await
         .map_err(|_| "sieve starttls handshake failed")?;
     secure.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = session.tls_established();
+    if let Some(session) = session.as_mut() {
+        let _ = session.tls_established();
+    }
     // RFC 5804 requires fresh capabilities after the handshake.
-    run_sieve_session(tls_stream, &mut session, &mut sync, deadline, true).await?;
+    run_sieve_session(tls_stream, &mut session, deadline, true).await?;
     Ok(())
 }
 
 /// Keeps the session's scripts and the user's stored ones equal: the active
 /// script in the delivery library, its name and the inactive scripts in the
-/// ManageSieve state, so nothing a client uploads is lost at disconnect.
+/// ManageSieve state, persisted before `OK` and loaded immediately on AUTH.
 struct LibrarySync {
-    library: Option<std::sync::Arc<crate::sieve_store::SieveLibrary>>,
-    loaded: bool,
+    library: std::sync::Arc<crate::sieve_store::SieveLibrary>,
     unreadable_state: bool,
     synced: Option<Vec<u8>>,
     synced_state: crate::sieve_store::ManageSieveState,
 }
 
 impl LibrarySync {
-    fn after<A: Authenticator, V: ScriptValidator>(&mut self, session: &mut Session<A, V>) {
-        let Some(library) = self.library.clone() else {
-            return;
-        };
-        let Some(identity) = session.identity().map(str::to_owned) else {
-            return;
-        };
-        if !self.loaded {
-            self.loaded = true;
-            let state = match library.read_state(&identity) {
-                Ok(state) => state,
-                Err(_) => {
-                    eprintln!("managesieve: stored scripts of a user are unreadable");
-                    self.unreadable_state = true;
-                    crate::sieve_store::ManageSieveState::default()
-                }
-            };
-            for (name, text) in &state.inactive {
-                session.seed_script(name, text.as_bytes());
-            }
-            if let Ok(Some(text)) = library.read(&identity) {
-                let name = state.active_name.as_deref().unwrap_or("rmail");
-                session.seed_active(name, text.as_bytes());
-            }
-            self.synced = active_script(session);
-            self.synced_state = session_state(session);
-            return;
+    fn new(library: std::sync::Arc<crate::sieve_store::SieveLibrary>) -> Self {
+        Self {
+            library,
+            unreadable_state: false,
+            synced: None,
+            synced_state: crate::sieve_store::ManageSieveState::default(),
         }
-        let active = active_script(session);
-        if active != self.synced {
-            let saved = match &active {
-                Some(content) => library.write(&identity, &String::from_utf8_lossy(content)),
-                None => library.remove(&identity),
+    }
+}
+
+impl ScriptBackend for LibrarySync {
+    fn load(&mut self, identity: &str) -> Result<LoadedScripts, &'static str> {
+        let state = match self.library.read_state(identity) {
+            Ok(state) => state,
+            Err(_) => {
+                self.unreadable_state = true;
+                crate::sieve_store::ManageSieveState::default()
+            }
+        };
+        let inactive: Vec<(String, Vec<u8>)> = state
+            .inactive
+            .iter()
+            .map(|(name, text)| (name.clone(), text.as_bytes().to_vec()))
+            .collect();
+        let active = match self.library.read(identity) {
+            Ok(Some(text)) => {
+                let name = state.active_name.as_deref().unwrap_or("rmail").to_owned();
+                self.synced = Some(text.as_bytes().to_vec());
+                Some((name, text.into_bytes()))
+            }
+            _ => {
+                self.synced = None;
+                None
+            }
+        };
+        self.synced_state = crate::sieve_store::ManageSieveState {
+            active_name: active.as_ref().map(|(n, _)| n.clone()),
+            inactive: state.inactive,
+        };
+        Ok((active, inactive))
+    }
+
+    fn save(
+        &mut self,
+        identity: &str,
+        active: Option<(&str, &[u8])>,
+        inactive: &[(String, Vec<u8>)],
+    ) -> Result<(), &'static str> {
+        let active_bytes = active.map(|(_, content)| content.to_vec());
+        if active_bytes != self.synced {
+            let saved = match &active_bytes {
+                Some(content) => self
+                    .library
+                    .write(identity, &String::from_utf8_lossy(content)),
+                None => self.library.remove(identity),
             };
-            if saved.is_ok() {
-                self.synced = active;
-            } else {
-                // Keep the stored state as it was too: otherwise the old
-                // active script would be in neither place. Both are retried
-                // after the next command.
+            if saved.is_err() {
                 eprintln!("managesieve: could not store the active script");
-                return;
+                return Err("could not store active script");
             }
+            self.synced = active_bytes;
         }
-        let state = session_state(session);
-        if state != self.synced_state && !self.unreadable_state {
-            if library.write_state(&identity, &state).is_ok() {
-                self.synced_state = state;
-            } else {
+        let state = crate::sieve_store::ManageSieveState {
+            active_name: active.map(|(name, _)| name.to_owned()),
+            inactive: inactive
+                .iter()
+                .map(|(name, body)| (name.clone(), String::from_utf8_lossy(body).into_owned()))
+                .collect(),
+        };
+        if state != self.synced_state {
+            if self.unreadable_state {
+                eprintln!("managesieve: refusing to overwrite unreadable script state");
+                return Err("inactive script state is unreadable");
+            }
+            if self.library.write_state(identity, &state).is_err() {
                 eprintln!("managesieve: could not store the inactive scripts");
+                return Err("could not store inactive scripts");
             }
+            self.synced_state = state;
         }
+        Ok(())
     }
 }
 
-/// The session's scripts other than the active one, and the active name.
-fn session_state<A: Authenticator, V: ScriptValidator>(
-    session: &Session<A, V>,
-) -> crate::sieve_store::ManageSieveState {
-    let store = session.store();
-    crate::sieve_store::ManageSieveState {
-        active_name: store.active().map(str::to_owned),
-        inactive: store
-            .list()
-            .into_iter()
-            .filter(|(_, active)| !active)
-            .filter_map(|(name, _)| {
-                let content = store.get(name)?;
-                Some((
-                    name.to_owned(),
-                    String::from_utf8_lossy(content).into_owned(),
-                ))
-            })
-            .collect(),
-    }
-}
-
-fn active_script<A: Authenticator, V: ScriptValidator>(session: &Session<A, V>) -> Option<Vec<u8>> {
-    let store = session.store();
-    store
-        .active()
-        .and_then(|name| store.get(name))
-        .map(<[u8]>::to_vec)
-}
-
-async fn run_sieve_session<T, A: Authenticator, V: ScriptValidator>(
+async fn run_sieve_session<T, A: Authenticator + Send + 'static, V: ScriptValidator + Send + 'static>(
     mut stream: T,
-    session: &mut Session<A, V>,
-    sync: &mut LibrarySync,
+    session_slot: &mut Option<Session<A, V>>,
     deadline: tokio::time::Instant,
     greet: bool,
 ) -> Result<SieveLoopEnd, &'static str>
@@ -1677,7 +1777,7 @@ where
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    if greet {
+    if greet && let Some(session) = session_slot.as_ref() {
         let init = session.initial_response();
         stream
             .write_all(&init)
@@ -1690,7 +1790,7 @@ where
     }
 
     let mut buf = [0u8; 4096];
-    while !session.is_closed() {
+    while session_slot.as_ref().is_some_and(|s| !s.is_closed()) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
@@ -1708,8 +1808,17 @@ where
             break;
         }
 
-        let out = session.feed(&buf[..n]);
-        sync.after(session);
+        let chunk = buf[..n].to_vec();
+        let Some(mut session) = session_slot.take() else {
+            break;
+        };
+        let (returned, out) = tokio::task::spawn_blocking(move || {
+            let out = session.feed(&chunk);
+            (session, out)
+        })
+        .await
+        .map_err(|_| "sieve session worker failed")?;
+        *session_slot = Some(returned);
         if !out.is_empty() {
             stream
                 .write_all(&out)
@@ -1717,7 +1826,7 @@ where
                 .map_err(|_| "sieve write failed")?;
             stream.flush().await.map_err(|_| "sieve flush failed")?;
         }
-        if session.take_starttls() {
+        if session_slot.as_mut().is_some_and(Session::take_starttls) {
             return Ok(SieveLoopEnd::StartTls);
         }
     }
@@ -1757,37 +1866,63 @@ mod library_sync_tests {
     fn inactive_scripts_and_the_active_name_survive_the_session() {
         let root = tempfile::tempdir().unwrap();
         let library = crate::sieve_store::SieveLibrary::shared(root.path()).unwrap();
-        let sync = || LibrarySync {
-            library: Some(library.clone()),
-            loaded: false,
-            unreadable_state: false,
-            synced: None,
-            synced_state: crate::sieve_store::ManageSieveState::default(),
-        };
 
-        let mut first = signed_in();
-        let mut state = sync();
-        state.after(&mut first);
+        let mut first = signed_in().with_backend(LibrarySync::new(library.clone()));
+        let plain = base64::engine::general_purpose::STANDARD
+            .encode("alice@example.test\0alice@example.test\0secret");
+        // Verify pipelined AUTHENTICATE + LISTSCRIPTS works in a single feed.
+        let mut pipelined = Session::new(
+            Limits::default(),
+            InMemoryAuthenticator::new().add_user("alice@example.test", "secret"),
+            Utf8ScriptValidator,
+        )
+        .unwrap()
+        .with_tls_policy(true, true)
+        .with_backend(LibrarySync::new(library.clone()));
         put(&mut first, "draft", "discard;\n");
         put(&mut first, "main", "keep;\n");
         let reply = String::from_utf8_lossy(&first.feed(b"SETACTIVE \"main\"\r\n")).into_owned();
         assert!(reply.starts_with("OK"), "{reply}");
-        state.after(&mut first);
         drop(first);
 
-        // A new session sees both, with `main` still the active one.
-        let mut second = signed_in();
-        sync().after(&mut second);
+        let reply = String::from_utf8_lossy(
+            &pipelined.feed(format!("AUTHENTICATE \"PLAIN\" \"{plain}\"\r\nLISTSCRIPTS\r\n").as_bytes()),
+        )
+        .into_owned();
+        assert!(reply.contains("\"draft\""), "{reply}");
+        assert!(reply.contains("\"main\" ACTIVE"), "{reply}");
         assert_eq!(
-            second.store().list(),
+            pipelined.store().list(),
             vec![("draft", false), ("main", true)]
         );
-        assert_eq!(second.store().get("draft"), Some(b"discard;\n".as_slice()));
-        // Delivery only ever loads the active script.
+        assert_eq!(pipelined.store().get("draft"), Some(b"discard;\n".as_slice()));
         assert_eq!(
             library.read("alice@example.test").unwrap().as_deref(),
             Some("keep;\n")
         );
+    }
+
+    #[test]
+    fn backend_save_failure_returns_no_and_reverts_memory() {
+        struct FailingBackend;
+        impl ScriptBackend for FailingBackend {
+            fn load(&mut self, _: &str) -> Result<LoadedScripts, &'static str> {
+                Ok((None, Vec::new()))
+            }
+            fn save(
+                &mut self,
+                _: &str,
+                _: Option<(&str, &[u8])>,
+                _: &[(String, Vec<u8>)],
+            ) -> Result<(), &'static str> {
+                Err("save failed")
+            }
+        }
+        let mut session = signed_in().with_backend(FailingBackend);
+        let wire = b"PUTSCRIPT \"s\" {5+}\r\nkeep;\r\n";
+        let reply = String::from_utf8_lossy(&session.feed(wire)).into_owned();
+        assert!(reply.starts_with("NO"), "{reply}");
+        assert!(session.store().is_empty());
     }
 }
 

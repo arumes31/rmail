@@ -551,6 +551,20 @@ impl Mailbox for UserMailbox {
         self.writer(mailbox)?.touch(mailbox, validity, uids)
     }
 
+    fn annotation_watermark(&self) -> Result<(i64, i64), MailboxError> {
+        let (Some((account, _)), Some(store)) = (&self.owner, &self.annotations) else {
+            return Err(MailboxError::Unavailable);
+        };
+        let account = account.to_ascii_lowercase();
+        let (mut max_changed, mut total_count) = store.watermark(&account, &account)?;
+        for (_, owner, _) in &self.shared {
+            let (changed, count) = store.watermark(owner, &account)?;
+            max_changed = max_changed.max(changed);
+            total_count = total_count.saturating_add(count);
+        }
+        Ok((max_changed, total_count))
+    }
+
     fn annotation_versions(&self) -> Result<Versions, MailboxError> {
         let (Some((account, _)), Some(store)) = (&self.owner, &self.annotations) else {
             return Err(MailboxError::Unavailable);
@@ -579,6 +593,16 @@ impl Mailbox for UserMailbox {
 
     fn shared_namespace(&self) -> Option<&str> {
         (!self.shared.is_empty()).then_some(SHARED_PREFIX)
+    }
+
+    fn metadata_stamp(&self, mailbox: Option<&str>) -> Option<std::time::SystemTime> {
+        match mailbox {
+            Some(name) => {
+                let (maildir, folder) = self.reader(name)?;
+                maildir.metadata_stamp(Some(&folder))
+            }
+            None => self.active.as_ref()?.metadata_stamp(None),
+        }
     }
 
     fn metadata(

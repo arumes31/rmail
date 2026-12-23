@@ -541,11 +541,17 @@ Subject: in\r\n\r\nhttps://bad.example/\r\n--b--\r\n";
                 .all(|p| p.attachment || !p.text().contains("bad"))
         );
         assert_eq!(policy.verdict(forwarded), hit);
-        // Delimiters with trailing text: only the webmail view splits them.
+        // RFC 2046 §5.1.1: trailing space/tab transport padding splits; trailing text does not.
+        let padded = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b   \r\n\
+Content-Type: text/html\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+aHR0cHM6Ly9iYWQuZXhhbXBsZS8=\r\n--b--  \r\n";
+        assert_eq!(policy.verdict(padded), hit);
         let loose = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b x\r\n\
 Content-Type: text/html\r\nContent-Transfer-Encoding: base64\r\n\r\n\
 aHR0cHM6Ly9iYWQuZXhhbXBsZS8=\r\n--b-- x\r\n";
-        assert_eq!(policy.verdict(loose), hit);
+        let loose_parts = crate::mime::parts(loose);
+        assert_eq!(loose_parts.len(), 1);
+        assert_eq!(loose_parts[0].media_type, "text/plain");
         // A multipart IMAP shows as text/plain (no boundary).
         assert_eq!(
             policy.verdict(b"Content-Type: multipart/mixed\r\n\r\nhttps://bad.example/\r\n"),

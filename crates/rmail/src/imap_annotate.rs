@@ -427,6 +427,13 @@ impl AnnotationStore {
             Self::Postgres { pool, runtime } => runtime.block_on(async {
                 let below = |name: &str| format!("{name}{delimiter}");
                 let mut tx = pool.begin().await.map_err(unavailable)?;
+                sqlx::query(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(1919770979, pg_catalog.hashtext($1))",
+                )
+                .bind(owner)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
                 // Rows left by a deleted folder of the new name go first,
                 // excluding the subtree being moved (e.g. RENAME A.B A).
                 sqlx::query(
@@ -610,6 +617,35 @@ impl AnnotationStore {
                     .filter_map(|uid| u32::try_from(uid).ok())
                     .collect())
             }
+        }
+    }
+
+    /// Cheap change watermark `(max_changed, count)` for NOTIFY polling.
+    pub fn watermark(&self, owner: &str, viewer: &str) -> Result<(i64, i64), MailboxError> {
+        match self {
+            Self::Memory { rows, .. } => {
+                let mut max_changed = 0i64;
+                let mut count = 0i64;
+                for ((o, _, _, _, _, who), (_, changed)) in rows {
+                    if o == owner && (who.is_empty() || who == viewer) {
+                        max_changed = max_changed.max(*changed);
+                        count += 1;
+                    }
+                }
+                Ok((max_changed, count))
+            }
+            Self::Postgres { pool, runtime } => runtime
+                .block_on(
+                    sqlx::query_as(
+                        "SELECT coalesce(max(changed), 0)::bigint, count(*)::bigint
+                         FROM rmail.imap_annotations
+                         WHERE owner = $1 AND (viewer = '' OR viewer = $2)",
+                    )
+                    .bind(owner)
+                    .bind(viewer)
+                    .fetch_one(pool),
+                )
+                .map_err(unavailable),
         }
     }
 

@@ -6,7 +6,7 @@
 
 use base64::Engine as _;
 
-const MAX_DEPTH: usize = 8;
+const MAX_DEPTH: usize = 16;
 pub(crate) const MAX_PARTS: usize = 256;
 
 /// One leaf part with its body decoded from the transfer encoding.
@@ -27,15 +27,18 @@ impl Part {
     }
 }
 
-/// `(header block, body)`; tolerates LF-only messages.
+/// `(header block, body)`; tolerates LF-only messages and picks whichever
+/// blank separator appears earliest.
 pub fn split(message: &[u8]) -> (&[u8], &[u8]) {
-    match message.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(at) => (&message[..at], &message[at + 4..]),
-        None => match message.windows(2).position(|w| w == b"\n\n") {
-            Some(at) => (&message[..at], &message[at + 2..]),
-            None => (message, &[]),
-        },
+    let (head, body) = crate::imap_mime::split(message);
+    if body.is_empty() && head.len() == message.len() {
+        return (message, &[]);
     }
+    let trimmed = head
+        .strip_suffix(b"\r\n")
+        .or_else(|| head.strip_suffix(b"\n"))
+        .unwrap_or(head);
+    (trimmed, body)
 }
 
 /// Unfolded header fields, names lowercased, values raw (not word-decoded).
@@ -379,13 +382,23 @@ fn walk_meta(
             *truncated = true;
             return;
         }
-        let Some(boundary) = parameter(content_type, "boundary") else {
-            return;
-        };
-        for child in split_multipart(body, &boundary) {
-            let (child_head, child_body) = split(child);
-            walk_meta(&header_fields(child_head), child_body, depth + 1, out, truncated);
+        if let Some(boundary) = parameter(content_type, "boundary") {
+            let (children, cut) = multipart_parts(body, &boundary);
+            if cut {
+                *truncated = true;
+            }
+            if !children.is_empty() {
+                for child in children {
+                    let (child_head, child_body) = split(child);
+                    walk_meta(&header_fields(child_head), child_body, depth + 1, out, truncated);
+                }
+                return;
+            }
         }
+        // Fallback multipart without boundary or children to text/plain.
+        let part = leaf(headers, "text/plain".to_owned(), body);
+        let size = part.body.len() as u64;
+        out.push((part, size));
         return;
     }
     let encoding = header(headers, "content-transfer-encoding").unwrap_or("");
@@ -416,6 +429,11 @@ pub fn shown_text_parts(message: &[u8]) -> Vec<Part> {
 /// keep their type, name and disposition but no body. For search: a large
 /// attachment costs no decoding.
 pub fn text_parts(message: &[u8]) -> Vec<Part> {
+    text_parts_checked(message).0
+}
+
+/// Like [`text_parts`], also returning whether depth/part limits truncated the walk.
+pub fn text_parts_checked(message: &[u8]) -> (Vec<Part>, bool) {
     parts_decoding(
         message,
         |media_type| {
@@ -425,7 +443,6 @@ pub fn text_parts(message: &[u8]) -> Vec<Part> {
         },
         false,
     )
-    .0
 }
 
 /// `shown`: only an explicit disposition makes a text leaf an attachment.
@@ -471,21 +488,30 @@ fn walk(
             *truncated = true;
             return;
         }
-        let Some(boundary) = parameter(content_type, "boundary") else {
-            return;
-        };
-        for child in split_multipart(body, &boundary) {
-            let (child_head, child_body) = split(child);
-            walk(
-                &header_fields(child_head),
-                child_body,
-                depth + 1,
-                decode,
-                shown,
-                out,
-                truncated,
-            );
+        if let Some(boundary) = parameter(content_type, "boundary") {
+            let (children, cut) = multipart_parts(body, &boundary);
+            if cut {
+                *truncated = true;
+            }
+            if !children.is_empty() {
+                for child in children {
+                    let (child_head, child_body) = split(child);
+                    walk(
+                        &header_fields(child_head),
+                        child_body,
+                        depth + 1,
+                        decode,
+                        shown,
+                        out,
+                        truncated,
+                    );
+                }
+                return;
+            }
         }
+        let body = if decode("text/plain") { body } else { &[] };
+        let part = leaf(headers, "text/plain".to_owned(), body);
+        out.push(part);
         return;
     }
     let body = if decode(&media_type) { body } else { &[] };
@@ -568,52 +594,25 @@ pub fn deep_leaves<'a>(
     visit(&crate::imap_mime::parse(message), f);
 }
 
+fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> (Vec<&'a [u8]>, bool) {
+    let mut parts = crate::imap_mime::multipart_bodies(body, boundary);
+    let body_end = body.as_ptr() as usize + body.len();
+    if let Some(last) = parts.last_mut()
+        && last.as_ptr() as usize + last.len() == body_end
+    {
+        *last = last
+            .strip_suffix(b"\r\n")
+            .or_else(|| last.strip_suffix(b"\n"))
+            .unwrap_or(last);
+    }
+    let truncated = parts.len() > MAX_PARTS;
+    parts.truncate(MAX_PARTS);
+    (parts, truncated)
+}
+
 /// The parts of a multipart body, each with its own header block.
 pub fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
-    let delimiter = format!("--{boundary}");
-    let delimiter = delimiter.as_bytes();
-    let mut starts = Vec::new();
-    let mut at = 0;
-    let finder = memchr::memmem::Finder::new(delimiter);
-    while let Some(found) = finder.find(&body[at..]) {
-        let start = at + found;
-        let after = &body[start + delimiter.len()..];
-        let rest = after.strip_prefix(b"--").unwrap_or(after);
-        let valid_end = rest.is_empty() || matches!(rest[0], b'\r' | b'\n' | b' ' | b'\t');
-        if valid_end && (start == 0 || body[start - 1] == b'\n') {
-            starts.push(start);
-            // walk() never uses more than MAX_PARTS children: stop enumerating.
-            if starts.len() > MAX_PARTS {
-                break;
-            }
-        }
-        at = start + delimiter.len();
-    }
-    // A last part without a closing delimiter still counts (clients show it).
-    if starts.len() <= MAX_PARTS
-        && let Some(&last) = starts.last()
-        && !body[last + delimiter.len()..].starts_with(b"--")
-    {
-        starts.push(body.len());
-    }
-    let mut parts = Vec::new();
-    for pair in starts.windows(2) {
-        let part = &body[pair[0] + delimiter.len()..pair[1]];
-        if part.starts_with(b"--") {
-            break;
-        }
-        let part = part
-            .strip_prefix(b"\r\n")
-            .or_else(|| part.strip_prefix(b"\n"))
-            .unwrap_or(part);
-        // Drop the line break that belongs to the next delimiter.
-        let part = part
-            .strip_suffix(b"\r\n")
-            .or_else(|| part.strip_suffix(b"\n"))
-            .unwrap_or(part);
-        parts.push(part);
-    }
-    parts
+    multipart_parts(body, boundary).0
 }
 
 /// Decode a transfer encoding (base64, quoted-printable; others verbatim).
