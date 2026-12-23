@@ -6,9 +6,8 @@
 //!   the attendees and [`compose`] builds the mail. When it changes its own
 //!   ATTENDEE PARTSTAT of someone else's event, or deletes such an event it
 //!   had not declined, [`plan`] picks a REPLY to the organiser, sent as the
-//!   attendee (not for events or instances already over, nor for an
-//!   ATTENDEE with SCHEDULE-AGENT=CLIENT or NONE). The DAV server sends it
-//!   through submission, so sender rules,
+//!   attendee (not for an ATTENDEE with SCHEDULE-AGENT=CLIENT or NONE).
+//!   The DAV server sends it through submission, so sender rules,
 //!   sending limits, outbound mail flow rules and DKIM apply as for any other
 //!   mail of the user.
 //! - Incoming: at local delivery [`apply_reply`] copies an attendee's answer
@@ -338,10 +337,11 @@ fn signature(lines: &[String]) -> String {
 }
 
 /// An event that ended before `today` (`YYYYMMDD`): deleting it is clean-up,
-/// not a cancellation. The last start is DTSTART, the RRULE UNTIL (a series
-/// with COUNT or neither never ends) or a later RDATE; the event runs on
-/// to the day of its DTEND or its DURATION (rounded up to days) after that.
-/// Whatever cannot be read counts as not ended.
+/// not a cancellation. Conservative, errs toward "not ended": the last start
+/// is DTSTART, the RRULE UNTIL (a series with COUNT or neither never ends)
+/// or a later RDATE; the event runs on to the day of its DTEND or its
+/// DURATION (rounded up to days) after that, plus one day for any TZID
+/// offset. Whatever cannot be read counts as not ended.
 fn ended_before(lines: &[String], today: &str) -> bool {
     fn day(value: &str) -> Option<jiff::civil::Date> {
         jiff::civil::Date::strptime("%Y%m%d", value.trim().get(..8)?).ok()
@@ -367,7 +367,7 @@ fn ended_before(lines: &[String], today: &str) -> bool {
             }
         }
         let end = last
-            .checked_add(jiff::Span::new().try_days(days).ok()?)
+            .checked_add(jiff::Span::new().try_days(days + 1).ok()?)
             .ok()?;
         Some(end.strftime("%Y%m%d").to_string().as_str() < today)
     };
@@ -501,10 +501,10 @@ fn own_answer(lines: &[String], owns: impl Fn(&str) -> bool) -> Option<(String, 
 /// whose ORGANIZER the signed-in user `owns` get REQUEST / CANCEL for the
 /// attendees (attendees the user owns are skipped; an unchanged
 /// [`signature`] sends nothing). Someone else's event gets a REPLY when the
-/// user's own PARTSTAT changed before the event ended, or DECLINED when it
-/// is deleted before it ended and was neither declined nor cancelled; an
-/// instance it answers before it ended or deletes (EXDATE) gets an instance
-/// REPLY. An ATTENDEE or ORGANIZER with SCHEDULE-AGENT other than SERVER
+/// user's own PARTSTAT changed (also for a meeting already over: a late
+/// answer is harmless, a lost one is not), or DECLINED when it is deleted
+/// before it ended and was neither declined nor cancelled; an instance it
+/// answers or deletes (EXDATE) gets an instance REPLY. An ATTENDEE or ORGANIZER with SCHEDULE-AGENT other than SERVER
 /// sends nothing (the client schedules it).
 pub fn plan(
     old: Option<&str>,
@@ -550,7 +550,6 @@ pub fn plan(
             (_, Some(lines)) => after
                 .clone()
                 .filter(|(_, _, p)| before.as_ref().is_some_and(|(_, _, b)| b != p))
-                .filter(|_| !ended_before(lines, &today[..8]))
                 .map(|answer| (lines, answer)),
             (Some(lines), None) => before
                 .clone()
@@ -576,7 +575,7 @@ pub fn plan(
             let old = split_events(old);
             return split_events(new)
                 .into_iter()
-                .filter(|(rid, calendar)| rid.is_some() && !ended_before(calendar, &today[..8]))
+                .filter(|(rid, _)| rid.is_some())
                 .filter_map(|(rid, calendar)| {
                     let (organizer, me, partstat) = own_answer(&calendar, &owns)?;
                     let before = old
@@ -690,7 +689,6 @@ fn deleted_instances(
         }
     }
     let old_text = fold_join(old);
-    let today = stamp(now)[..8].to_owned();
     let mut out = Vec::new();
     for at in todo {
         let rid = match () {
@@ -702,12 +700,11 @@ fn deleted_instances(
             },
         };
         let (organizer, me, partstat, calendar) = match instance(old, start_params, &rid) {
-            // An override moved to before now is over, whatever its RECURRENCE-ID.
-            Some(calendar) if cancelled(&calendar) || ended_before(&calendar, &today) => continue,
-            Some(calendar) => match own_answer(&calendar, &owns) {
+            Some(calendar) if !cancelled(&calendar) => match own_answer(&calendar, &owns) {
                 Some((organizer, me, partstat)) => (organizer, me, partstat, calendar),
                 None => continue,
             },
+            Some(_) => continue,
             None => {
                 let rid_line = match start_params {
                     "" => format!("RECURRENCE-ID:{rid}"),
@@ -3075,11 +3072,16 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
 
     #[test]
     fn ended_counts_rdate_and_duration() {
+        // One day of margin: a day-old meeting may still run in a far zone.
+        let event = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n\
+DTSTART:20270114T230000\r\nDTEND:20270114T233000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(!ended_before(&unfold(event), "20270115"));
+        assert!(ended_before(&unfold(event), "20270116"));
         let ended = |props: &str| {
             let text = format!(
                 "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n{props}END:VEVENT\r\nEND:VCALENDAR\r\n"
             );
-            ended_before(&unfold(&text), "20270115")
+            ended_before(&unfold(&text), "20270116")
         };
         assert!(ended(
             "DTSTART:20270114T100000Z\r\nDTEND:20270114T110000Z\r\n"
@@ -3254,8 +3256,11 @@ RRULE:FREQ=WEEKLY;UNTIL=20270108T100000Z\r\n";
             assert!(plan(Some(&own(&invited)), Some(&own(&accepted)), NOW, bob).is_empty());
             assert!(plan(Some(&own(&accepted)), None, NOW, bob).is_empty());
         }
-        // An answer to a meeting that is already over.
-        assert!(plan(Some(&invited), Some(&accepted), NOW + 86_400 * 60, bob).is_empty());
+        // A late answer to a meeting that is already over still goes out.
+        assert_eq!(
+            plan(Some(&invited), Some(&accepted), NOW + 86_400 * 60, bob).len(),
+            1
+        );
     }
 
     #[test]
@@ -4084,8 +4089,6 @@ DTSTART:20270208T100000Z\r\nATTENDEE;PARTSTAT=DECLINED:mailto:bob@y.test\r\nEND:
         );
         assert!(sent[0].ics.contains("PARTSTAT=DECLINED:mailto:bob@y.test"));
         assert!(plan(Some(&new), Some(&new), NOW, bob_owns).is_empty());
-        // Not for an instance that is already over (the series goes on).
-        assert!(plan(Some(&old), Some(&new), NOW + 86_400 * 60, bob_owns).is_empty());
 
         // Ann's copy gets an override for that instance with Bob's answer.
         let dir = tempfile::tempdir().unwrap();
@@ -4174,12 +4177,6 @@ ATTENDEE;PARTSTAT={partstat}:mailto:bob@y.test\r\nEND:VEVENT\r\nEND:VCALENDAR"
             "DTSTART:20270208T120000Z\r\nSTATUS:CANCELLED",
         );
         assert!(plan(Some(&cancelled_one), Some(&new), NOW, bob_owns).is_empty());
-        // An override moved to before now (its RECURRENCE-ID still ahead) is over.
-        let moved_back = with_override("ACCEPTED").replace(
-            "DTSTART:20270208T120000Z",
-            "DTSTART:20270110T120000Z\r\nDTEND:20270110T130000Z",
-        );
-        assert!(plan(Some(&moved_back), Some(&new), NOW, bob_owns).is_empty());
         // Bob's ATTENDEE handed to the client (or no one) in the same save.
         for agent in ["CLIENT", "NONE"] {
             let handed = new.replace(

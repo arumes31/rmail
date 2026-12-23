@@ -571,13 +571,14 @@
   claiming you as organiser or reusing the ID of another organiser's event).
   Answering someone else's invitation in a CalDAV client (changing your own
   status, or a single instance's) mails the organiser a REPLY as you, the same
-  way; deleting an invitation you had not declined declines it. Nothing is
-  sent for meetings or instances already over, for a re-save without a new
-  answer, or when your ATTENDEE has `SCHEDULE-AGENT=CLIENT` or `NONE`.
+  way, also for a meeting already over; deleting an invitation you had not
+  declined declines it. Nothing is sent for a re-save without a new answer,
+  or when your ATTENDEE has `SCHEDULE-AGENT=CLIENT` or `NONE`.
   This is iMIP only, not RFC 6638 server scheduling (`calendar-auto-schedule`,
   schedule inbox and outbox are not advertised, because RFC 6638 clients would
   then stop mailing themselves and expect Schedule-Tag, invitations delivered
-  into the calendar and SCHEDULE-STATUS): clients that mail invitations themselves are skipped by
+  into the calendar and SCHEDULE-STATUS): clients that mail invitations
+  themselves are skipped by
   User-Agent (`ITIP_CLIENT_AGENTS`, default Thunderbird, Evolution and eM
   Client) or per `SCHEDULE-AGENT=CLIENT`; Apple Calendar/iOS and DAVx5 rely
   on the server to send them. The web calendar invites too: a new event takes
