@@ -20,6 +20,9 @@ date until versioned releases start.
 
 ### Fixed
 
+- A SIGTERM or SIGINT that arrives while `serve` is still starting, after its
+  services began running, now shuts them down gracefully instead of killing
+  the process.
 - Backup restore rejects folder entries such as `..` that would escape the
   Maildir.
 - Webmail dialogs keep keyboard focus inside and return it to the opener, also

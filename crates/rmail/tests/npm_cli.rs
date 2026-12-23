@@ -13,7 +13,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -110,14 +110,23 @@ fn connector(certificates: &[&CertifiedKey<KeyPair>]) -> TlsConnector {
     TlsConnector::from(Arc::new(config))
 }
 
-async fn wait_listener(process: &mut Process, address: SocketAddr) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+/// `serve` binds every listener before its (slow, on a loaded host) remaining
+/// startup, so a TCP connect is no readiness signal: wait for a TLS handshake.
+async fn wait_listener(process: &mut Process, address: SocketAddr, connector: &TlsConnector) {
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         assert!(
             process.0.try_wait().unwrap().is_none(),
             "serve exited before listening"
         );
-        if TcpStream::connect(address).await.is_ok() {
+        if let Ok(socket) = TcpStream::connect(address).await {
+            timeout_at(
+                deadline,
+                connector.connect(ServerName::try_from("localhost").unwrap(), socket),
+            )
+            .await
+            .expect("serve did not start its TLS service")
+            .expect("serve closed the TLS listener before serving");
             return;
         }
         assert!(Instant::now() < deadline, "serve did not open TLS listener");
@@ -258,8 +267,8 @@ async fn npm_cold_start_rotates_retains_valid_tls_and_restarts_without_a_valid_s
     server.stderr(Stdio::from(fs::File::create(&log).unwrap()));
     let mut process = Process(server.spawn().unwrap());
     let initial_pid = process.0.id();
-    wait_listener(&mut process, address).await;
     let connector = connector(&[&first, &second, &third]);
+    wait_listener(&mut process, address, &connector).await;
     assert_eq!(peer(address, &connector).await, first.cert.der().as_ref());
     let mut existing = keepalive(address, &connector).await;
     request_existing(&mut existing).await;
@@ -325,7 +334,7 @@ async fn npm_cold_start_rotates_retains_valid_tls_and_restarts_without_a_valid_s
     write_source(&source, &second_bytes);
     let (mut restart, restarted_address) = command(&source, &target, true);
     let mut restarted = Process(restart.spawn().unwrap());
-    wait_listener(&mut restarted, restarted_address).await;
+    wait_listener(&mut restarted, restarted_address, &connector).await;
     assert_eq!(
         peer(restarted_address, &connector).await,
         third.cert.der().as_ref()
@@ -402,11 +411,9 @@ async fn disabled_npm_keeps_direct_tls_independent_of_an_absent_source() {
     fs::write(target.join("server.key"), cert.signing_key.serialize_pem()).unwrap();
     let (mut command, address) = command(&absent_source, &target, false);
     let mut process = Process(command.spawn().unwrap());
-    wait_listener(&mut process, address).await;
-    assert_eq!(
-        peer(address, &connector(&[&cert])).await,
-        cert.cert.der().as_ref()
-    );
+    let connector = connector(&[&cert]);
+    wait_listener(&mut process, address, &connector).await;
+    assert_eq!(peer(address, &connector).await, cert.cert.der().as_ref());
     assert!(!absent_source.exists());
     assert!(!target.join(".rmail-npm").exists());
     terminate(&mut process).await;
@@ -435,11 +442,9 @@ async fn assert_runtime_state_loss_stops_both_listeners(state_file: &str) {
     let log = directory.path().join("integrity.log");
     server.stderr(Stdio::from(fs::File::create(&log).unwrap()));
     let mut process = Process(server.spawn().unwrap());
-    wait_listener(&mut process, address).await;
-    assert_eq!(
-        peer(address, &connector(&[&cert])).await,
-        cert.cert.der().as_ref()
-    );
+    let connector = connector(&[&cert]);
+    wait_listener(&mut process, address, &connector).await;
+    assert_eq!(peer(address, &connector).await, cert.cert.der().as_ref());
     timeout(Duration::from_secs(3), async {
         let mut socket = TcpStream::connect(health).await.unwrap();
         socket
