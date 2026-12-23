@@ -276,8 +276,9 @@ pub async fn guard(
 }
 
 /// Request-body KiB the signed-in surfaces (webmail, JMAP, DAV, ActiveSync)
-/// may hold at once, server-wide. Their own slots cap large bodies per
-/// surface; this caps the sum, including the unslotted small and DAV bodies.
+/// may have in flight (still being received) at once, server-wide. This
+/// stops many slow bodies from piling up; what a handler keeps buffered
+/// after reading is capped by each surface's own large-body slots.
 const BODY_BUDGET_KIB: usize = 256 * 1024;
 /// Most one request is charged, also what a body of unknown size is charged:
 /// above every route's own limit (ActiveSync's 60 MiB), which still refuses
@@ -286,19 +287,26 @@ const MAX_BODY_CHARGE_KIB: u64 = 64 * 1024;
 static BODY_BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BODY_BUDGET_KIB);
 
 /// Middleware: charge the request's declared body size to the server-wide
-/// body budget until its handler answered; `503` with `Retry-After` when the
-/// budget is spent. Attach with `axum::middleware::from_fn`.
+/// in-flight body budget until the body is read to its end or dropped;
+/// `503` with `Retry-After` when the budget is spent. Attach with
+/// `axum::middleware::from_fn`.
 pub async fn body_budget(request: Request, next: Next) -> Response {
     charge_body(&BODY_BUDGET, request, next).await
 }
 
-async fn charge_body(budget: &tokio::sync::Semaphore, request: Request, next: Next) -> Response {
+async fn charge_body(
+    budget: &'static tokio::sync::Semaphore,
+    request: Request,
+    next: Next,
+) -> Response {
     let kib = axum::body::HttpBody::size_hint(request.body())
         .upper()
         .map_or(MAX_BODY_CHARGE_KIB, |bytes| bytes.div_ceil(1024))
         .min(MAX_BODY_CHARGE_KIB);
-    // The handler may keep the buffered body until it answers: hold the charge as long.
-    let Ok(_charge) = budget.try_acquire_many(kib as u32) else {
+    if kib == 0 {
+        return next.run(request).await;
+    }
+    let Ok(charge) = budget.try_acquire_many(kib as u32) else {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "server_busy",
@@ -306,7 +314,46 @@ async fn charge_body(budget: &tokio::sync::Semaphore, request: Request, next: Ne
             Some(5),
         );
     };
+    let request = request.map(|inner| {
+        axum::body::Body::new(ChargedBody {
+            inner,
+            charge: Some(charge),
+        })
+    });
     next.run(request).await
+}
+
+/// A request body that gives its budget charge back at end of stream (or
+/// an error), or when dropped unread.
+struct ChargedBody {
+    inner: axum::body::Body,
+    charge: Option<tokio::sync::SemaphorePermit<'static>>,
+}
+
+impl http_body::Body for ChargedBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(polled, std::task::Poll::Ready(None | Some(Err(_))))
+            || self.inner.is_end_stream()
+        {
+            self.charge = None;
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 fn error_response(
@@ -589,39 +636,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_bodies_share_one_byte_budget() {
+    async fn request_bodies_share_one_in_flight_budget() {
+        use http_body_util::BodyExt;
         static BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(100);
-        // The handler reports what is left while it holds its body.
+        // `/read` reports what is left before and after reading its body to
+        // the end, still holding it (like a Ping that then waits); `/drop`
+        // never reads it.
         let app = Router::new()
             .route(
-                "/x",
-                axum::routing::post(|_: axum::body::Bytes| async {
-                    BUDGET.available_permits().to_string()
+                "/read",
+                axum::routing::post(|mut body: Body| async move {
+                    let before = BUDGET.available_permits();
+                    while let Some(frame) = body.frame().await {
+                        frame.unwrap();
+                    }
+                    format!("{before},{}", BUDGET.available_permits())
                 }),
             )
+            .route("/drop", axum::routing::post(|| async { "ok" }))
             .layer(middleware::from_fn(|request: Request, next: Next| {
                 charge_body(&BUDGET, request, next)
             }));
-        let post = |body: Body| Request::post("/x").body(body).unwrap();
-        let (status, _, left) = send(&app, post(Body::from(vec![0u8; 60 * 1024]))).await;
-        assert_eq!((status, left.as_str()), (StatusCode::OK, "40"));
-        assert_eq!(BUDGET.available_permits(), 100, "released after the answer");
-        // With another upload holding 60 KiB a second one does not fit ...
+        let post = |uri: &str, body: Body| Request::post(uri).body(body).unwrap();
+        let (status, _, left) = send(&app, post("/read", Body::from(vec![0u8; 60 * 1024]))).await;
+        assert_eq!((status, left.as_str()), (StatusCode::OK, "40,100"));
+        let (status, _, _) = send(&app, post("/drop", Body::from(vec![0u8; 60 * 1024]))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            BUDGET.available_permits(),
+            100,
+            "an unread body is released too"
+        );
+        // With another upload in flight a second one does not fit ...
         let held = BUDGET.try_acquire_many(60).unwrap();
-        let (status, headers, _) = send(&app, post(Body::from(vec![0u8; 60 * 1024]))).await;
+        let (status, headers, _) =
+            send(&app, post("/read", Body::from(vec![0u8; 60 * 1024]))).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(headers.get(header::RETRY_AFTER).unwrap(), "5");
         // ... while small and empty bodies still do.
-        let (status, _, left) = send(&app, post(Body::from(vec![0u8; 1024]))).await;
-        assert_eq!((status, left.as_str()), (StatusCode::OK, "39"));
-        let (status, _, _) = send(&app, post(Body::empty())).await;
+        let (status, _, left) = send(&app, post("/read", Body::from(vec![0u8; 1024]))).await;
+        assert_eq!((status, left.as_str()), (StatusCode::OK, "39,40"));
+        let (status, _, _) = send(&app, post("/read", Body::empty())).await;
         assert_eq!(status, StatusCode::OK);
         drop(held);
         // A body of unknown size is charged the maximum.
         let stream = futures_util::stream::once(async {
             Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"x"))
         });
-        let (status, _, _) = send(&app, post(Body::from_stream(stream))).await;
+        let (status, _, _) = send(&app, post("/read", Body::from_stream(stream))).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 }

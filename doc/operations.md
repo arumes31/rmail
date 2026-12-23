@@ -160,11 +160,13 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
 - Let the proxy accept large bodies and stream them: ActiveSync sends up to
   60 MiB, webmail attachments up to 52 MiB (only on send and draft; other
   webmail routes take 1 MiB). rmail gives such a body 120 s plus its declared
-  size at 64 KiB/s to arrive, then drops the request. Request bodies of the
-  signed-in surfaces (webmail, JMAP, DAV, ActiveSync) share one 256 MiB
-  server-wide budget, charged by `Content-Length` (64 MiB without one) until
-  the request is answered; when it is spent the reply is `503` with
-  `Retry-After: 5`. With nginx: `client_max_body_size 64m;` and, for
+  size at 64 KiB/s to arrive, then drops the request. Request bodies still
+  being received on the signed-in surfaces (webmail, JMAP, DAV, ActiveSync)
+  share one 256 MiB server-wide budget, charged by `Content-Length` (64 MiB
+  without one) until the body has arrived in full or the request ends; when
+  it is spent the reply is `503` with `Retry-After: 5`. It does not count
+  what a handler keeps after reading; each surface's own limit on concurrent
+  large bodies covers that. With nginx: `client_max_body_size 64m;` and, for
   `/Microsoft-Server-ActiveSync` and `/dav/`, `proxy_request_buffering off;`.
   Nginx Proxy Manager defaults to 1 MiB: add both to the host's custom config.
 - Always pass `X-Forwarded-For` (`proxy_set_header X-Forwarded-For

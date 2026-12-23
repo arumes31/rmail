@@ -40,6 +40,7 @@ instant-acme = { version = "=0.8.6", default-features = false, features = ["ring
 # HTTPS client shared by ACME and the DNS-01 provider APIs.
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 hyper-rustls = { version = "=0.27.11", default-features = false, features = ["ring", "http1", "tls12"] }
+http-body = "1.1.0"
 http-body-util = "0.1.5"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto"] }
 time = { version = "0.3.55", default-features = false, features = ["std"] }

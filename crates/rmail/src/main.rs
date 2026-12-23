@@ -804,7 +804,7 @@ async fn serve() -> Result<(), String> {
         let user_router = users
             .clone()
             .with_session_check(user_router)
-            // One server-wide budget for the request bodies of every signed-in surface.
+            // One server-wide budget for request bodies still being received.
             .layer(axum::middleware::from_fn(rmail::http_guard::body_budget));
         router = router.merge(rmail::admin_api::with_guard(user_router, user_guard));
         let acme = match config.acme.clone() {
