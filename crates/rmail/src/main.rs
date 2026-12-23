@@ -439,6 +439,8 @@ async fn serve() -> Result<(), String> {
         };
         let (stop, _) = tokio::sync::watch::channel(false);
         let (published, certificates) = tokio::sync::watch::channel(initial.server_config.clone());
+        // Before any service runs: a SIGTERM from here on stops them gracefully.
+        let shutdown = shutdown_signal();
         let mut services = tokio::task::JoinSet::new();
         // IMAP/ManageSieve bans hold on every instance of this database.
         login_audit.share(pool.clone());
@@ -1913,7 +1915,7 @@ async fn serve() -> Result<(), String> {
                 Some(Ok(Err(error))) => Err(error),
                 _ => Err("a supervised service stopped unexpectedly"),
             },
-            _ = shutdown_signal() => Ok(()),
+            _ = shutdown => Ok(()),
         };
         stop.send_replace(true);
         let drained = tokio::time::timeout(Duration::from_secs(12), async {
@@ -1978,22 +1980,33 @@ async fn stop_requested(mut receiver: tokio::sync::watch::Receiver<bool>) {
     let _ = receiver.wait_for(|stop| *stop).await;
 }
 
-async fn shutdown_signal() {
+/// The handlers are installed when this is called, not when the future is
+/// first polled: until then SIGTERM keeps its default action and kills the
+/// process without draining services that are already running.
+fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
-    {
-        let Ok(mut terminate) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        else {
-            eprintln!("cannot install termination handler; stopping");
-            return;
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = terminate.recv() => {},
+    let handlers = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        )
+    };
+    async move {
+        #[cfg(unix)]
+        {
+            let (Ok(mut terminate), Ok(mut interrupt)) = handlers else {
+                eprintln!("cannot install termination handler; stopping");
+                return;
+            };
+            tokio::select! {
+                _ = interrupt.recv() => {},
+                _ = terminate.recv() => {},
+            }
         }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
     }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// What the admin center's component reloads act on.

@@ -2162,7 +2162,9 @@ max_age: 600
         assert_eq!(delivered.statuses[0].outcome, RecipientOutcome::Delivered);
     }
 
-    #[tokio::test]
+    // Paused time: a loaded host stalling the drain task must not trip the
+    // 600 ms per-chunk timeout; the in-memory duplex needs no real time.
+    #[tokio::test(start_paused = true)]
     async fn large_writes_time_out_per_chunk_not_per_message() {
         let client = SmtpClient::new(
             "mail.example.test",
@@ -2185,9 +2187,9 @@ max_age: 600
                 }
             }
         });
-        // ~20 chunks at 40 ms each: beyond one io_timeout in total with CI headroom.
+        // 19 chunks wait 40 ms each for the drain: 760 ms, beyond one io_timeout.
         let body = vec![b'x'; 20 * WRITE_CHUNK_BYTES];
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         client.send(&mut writer, &body).await.unwrap();
         assert!(started.elapsed() > Duration::from_millis(600));
         drop(writer);
