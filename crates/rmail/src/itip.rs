@@ -337,41 +337,78 @@ fn signature(lines: &[String]) -> String {
 }
 
 /// An event that ended before `today` (`YYYYMMDD`): deleting it is clean-up,
-/// not a cancellation. Conservative, errs toward "not ended": the last start
-/// is DTSTART, the RRULE UNTIL (a series with COUNT or neither never ends)
-/// or a later RDATE; the event runs on to the day of its DTEND or its
-/// DURATION (rounded up to days) after that, plus one day for any TZID
-/// offset. Whatever cannot be read counts as not ended.
+/// not a cancellation. Conservative, errs toward "not ended": every VEVENT
+/// (master and overrides) must be over. An event's instances start at
+/// DTSTART, up to its RRULE UNTIL (a series with COUNT or neither never
+/// ends) and at each RDATE, and run to the day of their DTEND or DURATION
+/// (rounded up to days); an RDATE PERIOD runs to its own end or duration. A
+/// floating or TZID value may be up to 14 h off the UTC `today`, so such an
+/// event gets one more day; UTC and DATE values compare exactly. Whatever
+/// cannot be read counts as not ended.
 fn ended_before(lines: &[String], today: &str) -> bool {
-    fn day(value: &str) -> Option<jiff::civil::Date> {
-        jiff::civil::Date::strptime("%Y%m%d", value.trim().get(..8)?).ok()
+    use jiff::civil::Date;
+    fn day(value: &str) -> Option<Date> {
+        Date::strptime("%Y%m%d", value.trim().get(..8)?).ok()
     }
-    let ended = || -> Option<bool> {
-        let start = day(&event_value(lines, "DTSTART")?)?;
-        let days = match (event_value(lines, "DTEND"), event_value(lines, "DURATION")) {
-            (Some(end), _) => (day(&end)? - start).get_days().max(0) as i64,
-            (None, Some(d)) => {
-                (crate::freebusy::duration_secs(&d)?.max(0) as u64).div_ceil(86_400) as i64
-            }
-            (None, None) => 0,
+    fn zoned(value: &str) -> i64 {
+        let value = value.trim();
+        i64::from(value.len() > 8 && !value.ends_with('Z'))
+    }
+    fn plus(date: Date, days: i64) -> Option<Date> {
+        date.checked_add(jiff::Span::new().try_days(days).ok()?)
+            .ok()
+    }
+    fn days_of(duration: &str) -> Option<i64> {
+        let secs = crate::freebusy::duration_secs(duration)?;
+        Some((secs.max(0) as u64).div_ceil(86_400) as i64)
+    }
+    let last_day = |event: &[&str]| -> Option<Date> {
+        let get = |key: &str| {
+            event.iter().find_map(|l| {
+                let (name, _, value) = split_line(l);
+                (name == key).then(|| value.trim().to_owned())
+            })
         };
-        let mut last = match event_value(lines, "RRULE") {
-            Some(rule) => day(rule.split(';').find_map(|p| p.strip_prefix("UNTIL="))?)?,
-            None => start,
+        let start_value = get("DTSTART")?;
+        let start = day(&start_value)?;
+        let (length, end_value) = match (get("DTEND"), get("DURATION")) {
+            (Some(end), _) => ((day(&end)? - start).get_days().max(0).into(), end),
+            (None, Some(d)) => (days_of(&d)?, start_value.clone()),
+            (None, None) => (0, start_value.clone()),
         };
-        // RDATE values, PERIOD ones (`start/end`, `start/duration`) included.
-        for line in master_lines(lines) {
+        let margin = zoned(&start_value).max(zoned(&end_value));
+        let mut last = plus(start, length + margin)?;
+        if let Some(rule) = get("RRULE") {
+            let until = rule_until(&rule)?;
+            last = last.max(plus(day(until)?, length + margin.max(zoned(until)))?);
+        }
+        for line in event {
             let (name, _, value) = split_line(line);
-            if name == "RDATE" {
-                last = value.split([',', '/']).filter_map(day).fold(last, Ord::max);
+            if name != "RDATE" {
+                continue;
+            }
+            for one in value.split(',') {
+                let (from, to) = one.split_once('/').unwrap_or((one, ""));
+                let margin = margin.max(zoned(from));
+                let end = match to.trim() {
+                    "" => plus(day(from)?, length + margin)?,
+                    to if to.trim_start_matches(['+', '-']).starts_with('P') => {
+                        plus(day(from)?, days_of(to)? + margin)?
+                    }
+                    to => plus(day(to)?, margin.max(zoned(to)))?,
+                };
+                last = last.max(end);
             }
         }
-        let end = last
-            .checked_add(jiff::Span::new().try_days(days + 1).ok()?)
-            .ok()?;
-        Some(end.strftime("%Y%m%d").to_string().as_str() < today)
+        Some(last)
     };
-    ended().unwrap_or(false)
+    let (Some(today), events) = (day(today), vevents(lines)) else {
+        return false;
+    };
+    !events.is_empty()
+        && events
+            .iter()
+            .all(|event| last_day(event).is_some_and(|last| last < today))
 }
 
 /// `YYYYMMDDTHHMMSSZ` for a Unix time.
@@ -3072,17 +3109,56 @@ ORGANIZER:mailto:ann@x.test\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\
 
     #[test]
     fn ended_counts_rdate_and_duration() {
-        // One day of margin: a day-old meeting may still run in a far zone.
-        let event = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n\
-DTSTART:20270114T230000\r\nDTEND:20270114T233000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        assert!(!ended_before(&unfold(event), "20270115"));
-        assert!(ended_before(&unfold(event), "20270116"));
-        let ended = |props: &str| {
+        let at = |props: &str, today: &str| {
             let text = format!(
                 "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n{props}END:VEVENT\r\nEND:VCALENDAR\r\n"
             );
-            ended_before(&unfold(&text), "20270116")
+            ended_before(&unfold(&text), today)
         };
+        let ended = |props: &str| at(props, "20270115");
+        // A floating or zoned meeting gets a day of margin; UTC and DATE
+        // values from yesterday are over (importing them invites no one).
+        let floating = "DTSTART:20270114T230000\r\nDTEND:20270114T233000\r\n";
+        assert!(!at(floating, "20270115") && at(floating, "20270116"));
+        assert!(!ended(
+            "DTSTART;TZID=America/New_York:20270114T230000\r\n\
+DTEND;TZID=America/New_York:20270114T233000\r\n"
+        ));
+        assert!(ended("DTSTART;VALUE=DATE:20270114\r\n"));
+        // DTSTART is always an instance, even after UNTIL; `until=` parses too.
+        assert!(!at(
+            "DTSTART:20270301T100000Z\r\nRRULE:FREQ=WEEKLY;UNTIL=20270101T000000Z\r\n",
+            "20270116"
+        ));
+        let lower = "DTSTART:20270101T100000Z\r\nRRULE:FREQ=WEEKLY;until=20270122T100000Z\r\n";
+        assert!(!ended(lower) && at(lower, "20270123"));
+        // An RDATE PERIOD runs to its own end, or its start plus its duration.
+        let single = "DTSTART:20270101T100000Z\r\nDTEND:20270101T110000Z\r\n";
+        assert!(!ended(&format!(
+            "{single}RDATE;VALUE=PERIOD:20270110T100000Z/P10D\r\n"
+        )));
+        assert!(!ended(&format!(
+            "{single}RDATE;VALUE=PERIOD:20270110T100000Z/20270120T000000Z\r\n"
+        )));
+        assert!(ended(&format!(
+            "{single}RDATE;VALUE=PERIOD:20270105T100000Z/20270106T000000Z\r\n"
+        )));
+        // Every VEVENT counts: an override moved past the series' UNTIL, or
+        // an object holding only an override.
+        let series = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART:20270101T100000Z\r\n\
+DTEND:20270101T110000Z\r\nRRULE:FREQ=WEEKLY;UNTIL=20270108T100000Z\r\nEND:VEVENT\r\n";
+        let moved = format!(
+            "{series}BEGIN:VEVENT\r\nUID:x\r\nRECURRENCE-ID:20270108T100000Z\r\n\
+DTSTART:20270125T100000Z\r\nDTEND:20270125T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        assert!(!ended_before(&unfold(&moved), "20270116"));
+        assert!(ended_before(
+            &unfold(&format!("{series}END:VCALENDAR\r\n")),
+            "20270116"
+        ));
+        let only = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nRECURRENCE-ID:20270108T100000Z\r\n\
+DTSTART:20270108T100000Z\r\nDTEND:20270108T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(ended_before(&unfold(only), "20270116"));
         assert!(ended(
             "DTSTART:20270114T100000Z\r\nDTEND:20270114T110000Z\r\n"
         ));
@@ -4318,7 +4394,8 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@y.test\r\nEND:VEVENT\r\nEND:VCALENDAR"
         let ended = event(
             &["bob@y.test"],
             "RRULE:FREQ=WEEKLY;UNTIL=20261201T000000Z\r\n",
-        );
+        )
+        .replace("20270201T1", "20261102T1");
         assert!(plan(Some(&ended), None, NOW, bob).is_empty());
         assert!(plan(Some(&ended), None, NOW, ann).is_empty());
         let running = event(
