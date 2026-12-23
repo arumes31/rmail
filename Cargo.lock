@@ -2272,6 +2272,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
+ "http-body",
  "http-body-util",
  "hyper-rustls",
  "hyper-util",

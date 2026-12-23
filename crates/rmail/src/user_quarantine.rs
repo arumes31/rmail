@@ -1450,12 +1450,15 @@ pub fn digest_interval(
     Ok((hours > 0).then(|| Duration::from_secs(hours * 3600)))
 }
 
-/// Build one digest message for `recipient` (plain text, CRLF). With
-/// `links` (the release-link key) spam-class items get a release link.
+/// Build one digest message for `recipient` (plain text, CRLF) listing
+/// `held` (the newest, at most [`MAX_DIGEST_ITEMS_PER_RECIPIENT`]) out of
+/// `total` new held messages. With `links` (the release-link key)
+/// spam-class items get a release link.
 pub fn digest_message(
     hostname: &str,
     recipient: &str,
     held: &[crate::quarantine_store::HeldMessage],
+    total: usize,
     now: u64,
     links: Option<&ring::hmac::Key>,
 ) -> Vec<u8> {
@@ -1470,9 +1473,9 @@ pub fn digest_message(
          Review, release or delete them at https://{hostname}/quarantine/\r\n\
          (sign in with your mailbox address and password). Held mail is\r\n\
          deleted automatically after 30 days.\r\n\r\n",
-        held.len()
+        total
     );
-    for message in held.iter().take(100) {
+    for message in held.iter().take(MAX_DIGEST_ITEMS_PER_RECIPIENT) {
         body.push_str(&format!(
             "- {} | from {} | score {}\r\n",
             clean(&message.subject),
@@ -1490,12 +1493,19 @@ pub fn digest_message(
             ));
         }
     }
+    let shown = held.len().min(MAX_DIGEST_ITEMS_PER_RECIPIENT);
+    if total > shown {
+        body.push_str(&format!(
+            "... and {} more; see https://{hostname}/quarantine/\r\n",
+            total - shown
+        ));
+    }
     format!(
         "From: Quarantine <postmaster@{hostname}>\r\nTo: <{recipient}>\r\n\
          Subject: You have {} held message(s)\r\nDate: {}\r\n\
          Auto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\r\n{body}",
-        held.len(),
+        total,
         crate::queue_dsn::rfc5322_date(now)
     )
     .into_bytes()
@@ -1568,7 +1578,7 @@ pub fn send_digests(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let cutoff = now.saturating_sub(window_secs);
-    let mut by_recipient: HashMap<String, Vec<crate::quarantine_store::HeldMessage>> =
+    let mut by_recipient: HashMap<String, (usize, Vec<crate::quarantine_store::HeldMessage>)> =
         HashMap::new();
     for message in store.list_matching(None, |entry| entry.held_at >= cutoff)? {
         let recipients = message.recipients;
@@ -1577,7 +1587,8 @@ pub fn send_digests(
             ..message
         };
         for recipient in recipients {
-            let bucket = by_recipient.entry(recipient).or_default();
+            let (total, bucket) = by_recipient.entry(recipient).or_default();
+            *total += 1;
             if bucket.len() < MAX_DIGEST_ITEMS_PER_RECIPIENT {
                 bucket.push(base.clone());
             }
@@ -1585,12 +1596,12 @@ pub fn send_digests(
     }
     let links = release_link_key();
     let mut sent = 0;
-    for (recipient, held) in by_recipient {
+    for (recipient, (total, held)) in by_recipient {
         let domain = recipient.rsplit_once('@').map_or("", |(_, d)| d);
         if !directory.is_local_domain(domain).unwrap_or(false) {
             continue;
         }
-        let digest = digest_message(hostname, &recipient, &held, now, links.as_ref());
+        let digest = digest_message(hostname, &recipient, &held, total, now, links.as_ref());
         if queue
             .publish(None, std::slice::from_ref(&recipient), &digest)
             .is_ok()
@@ -1704,6 +1715,27 @@ mod tests {
         let recent_count = body.matches("- Recent ").count();
         assert!(recent_count > 0 && recent_count <= MAX_DIGEST_ITEMS_PER_RECIPIENT);
         assert!(body.contains(&format!("You have {recent_count} held message(s)")));
+        // Over the cap only the newest are listed; the count and a last line
+        // say how many there are in all.
+        let one = store.list(None).unwrap().swap_remove(0);
+        let held = vec![one; MAX_DIGEST_ITEMS_PER_RECIPIENT + 1];
+        let total = MAX_DIGEST_ITEMS_PER_RECIPIENT + 7;
+        let body = String::from_utf8(digest_message(
+            "mx.test",
+            "ann@example.test",
+            &held,
+            total,
+            now,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            body.matches("- Recent ").count(),
+            MAX_DIGEST_ITEMS_PER_RECIPIENT
+        );
+        assert!(body.contains(&format!("You have {total} held message(s)")));
+        assert!(body.contains(&format!("{total} message(s) addressed to you")));
+        assert!(body.contains("... and 7 more; see https://mx.test/quarantine/"));
     }
 
     #[test]
@@ -2121,6 +2153,7 @@ mod tests {
             "mx.example.test",
             "ann@example.test",
             &held,
+            held.len(),
             100,
             Some(&key),
         ))
@@ -2135,7 +2168,14 @@ mod tests {
         assert_eq!(claim.expires, 100 + RELEASE_LINK_SECS);
         assert!(text.contains("https://mx.example.test/api/v1/user/quarantine/link?t="));
         // Without a server secret there are no links at all.
-        let plain = digest_message("mx.example.test", "ann@example.test", &held, 100, None);
+        let plain = digest_message(
+            "mx.example.test",
+            "ann@example.test",
+            &held,
+            held.len(),
+            100,
+            None,
+        );
         assert!(!String::from_utf8(plain).unwrap().contains("?t="));
     }
 

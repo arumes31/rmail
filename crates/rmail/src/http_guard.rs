@@ -275,6 +275,170 @@ pub async fn guard(
     }
 }
 
+/// Bytes of large request bodies the signed-in surfaces (webmail, JMAP, DAV,
+/// ActiveSync) may be receiving at once, server-wide; one permit per byte.
+/// The first [`FREE_BODY_BYTES`] of every body are free, so small and
+/// anonymous bodies (every route read before sign-in takes 64 KiB at most)
+/// never charge or wait. Past that a body of known size takes the rest of it
+/// at once, capped at the budget, and never waits again: uploads that do not
+/// fit together run one after another. Bodies of unknown size are charged as
+/// their bytes arrive. Everything is given back when the body has arrived in
+/// full, fails or is dropped; an upload that finds the budget full waits
+/// (the socket is not read meanwhile) until room is freed or its own read
+/// deadline ends it. What a handler keeps after reading is capped by each
+/// surface's own large-body slots.
+const BODY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+const FREE_BODY_BYTES: u64 = 1024 * 1024;
+static BODY_BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BODY_BUDGET_BYTES);
+
+/// Middleware: charge large request bodies to the server-wide in-flight
+/// budget (see [`BODY_BUDGET_BYTES`]). Attach with `axum::middleware::from_fn`.
+pub async fn body_budget(request: Request, next: Next) -> Response {
+    charge_body(&BODY_BUDGET, BODY_BUDGET_BYTES as u32, request, next).await
+}
+
+async fn charge_body(
+    budget: &'static tokio::sync::Semaphore,
+    budget_bytes: u32,
+    request: Request,
+    next: Next,
+) -> Response {
+    let declared = axum::body::HttpBody::size_hint(request.body()).upper();
+    if declared.is_some_and(|bytes| bytes <= FREE_BODY_BYTES) {
+        return next.run(request).await;
+    }
+    let request = request.map(|inner| {
+        axum::body::Body::new(ChargedBody {
+            inner,
+            budget,
+            budget_bytes,
+            declared,
+            received: 0,
+            held: None,
+            waiting: None,
+        })
+    });
+    next.run(request).await
+}
+
+type Acquire = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<tokio::sync::SemaphorePermit<'static>, tokio::sync::AcquireError>,
+            > + Send,
+    >,
+>;
+
+/// A request body that takes budget for its bytes past the free share before
+/// passing them on, and gives all of it back at end of stream, on an error
+/// or when dropped.
+struct ChargedBody {
+    inner: axum::body::Body,
+    budget: &'static tokio::sync::Semaphore,
+    /// All permits `budget` was made with.
+    budget_bytes: u32,
+    /// The body's size when known (`Content-Length`).
+    declared: Option<u64>,
+    received: u64,
+    held: Option<tokio::sync::SemaphorePermit<'static>>,
+    /// A frame already read, waiting for its budget.
+    waiting: Option<(http_body::Frame<axum::body::Bytes>, Acquire)>,
+}
+
+impl ChargedBody {
+    /// Permits `frame` needs before it may be passed on.
+    fn charge_for(&mut self, frame: &http_body::Frame<axum::body::Bytes>) -> u32 {
+        let over = |bytes: u64| bytes.saturating_sub(FREE_BODY_BYTES);
+        let len = frame.data_ref().map_or(0, |data| data.len() as u64);
+        let fresh = over(self.received + len) - over(self.received);
+        self.received += len;
+        let held = self
+            .held
+            .as_ref()
+            .map_or(0, |held| held.num_permits() as u64);
+        let want = match self.declared {
+            _ if fresh == 0 => 0,
+            // The whole declared size was taken with the first charged byte.
+            Some(_) if held > 0 => 0,
+            Some(declared) => over(declared).max(over(self.received)),
+            // shortcut: chunked bodies are charged per frame and can hold
+            // part of the budget while waiting for more; behind NPM bodies
+            // always arrive with a Content-Length.
+            None => fresh,
+        };
+        // Never more than the budget in all, so a body cannot wait on itself.
+        want.min(u64::from(self.budget_bytes).saturating_sub(held)) as u32
+    }
+
+    /// Keep `permit` with the rest of the charge and pass `frame` on; the
+    /// last frame gives the whole charge back.
+    fn pass(
+        &mut self,
+        frame: http_body::Frame<axum::body::Bytes>,
+        permit: Option<tokio::sync::SemaphorePermit<'static>>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<axum::body::Bytes>, axum::Error>>> {
+        match (&mut self.held, permit) {
+            (Some(held), Some(permit)) => held.merge(permit),
+            (held, permit @ Some(_)) => *held = permit,
+            (_, None) => {}
+        }
+        if http_body::Body::is_end_stream(&self.inner) {
+            self.held = None;
+        }
+        std::task::Poll::Ready(Some(Ok(frame)))
+    }
+}
+
+impl http_body::Body for ChargedBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        loop {
+            if let Some((_, acquire)) = &mut this.waiting {
+                let Poll::Ready(permit) = acquire.as_mut().poll(cx) else {
+                    return Poll::Pending;
+                };
+                let Some((frame, _)) = this.waiting.take() else {
+                    unreachable!("checked above");
+                };
+                // The budget is static and never closed.
+                return this.pass(frame, permit.ok());
+            }
+            let frame = match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => frame,
+                Poll::Ready(end) => {
+                    this.held = None;
+                    return Poll::Ready(end);
+                }
+                Poll::Pending => return Poll::Pending,
+            };
+            let permits = this.charge_for(&frame);
+            if permits == 0 {
+                return this.pass(frame, None);
+            }
+            if let Ok(permit) = this.budget.try_acquire_many(permits) {
+                return this.pass(frame, Some(permit));
+            }
+            // Wait for room; the next turn polls the wait so it can wake us.
+            this.waiting = Some((frame, Box::pin(this.budget.acquire_many(permits))));
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.waiting.is_none() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 fn error_response(
     status: StatusCode,
     code: &'static str,
@@ -552,5 +716,146 @@ mod tests {
             }
         );
         assert_eq!(state.tracked_keys(), 1);
+    }
+
+    /// A body that declares `size` like a `Content-Length` (`None`: chunked)
+    /// and yields what the test sends; ends when the sender is dropped.
+    struct Declared(
+        tokio::sync::mpsc::UnboundedReceiver<axum::body::Bytes>,
+        Option<u64>,
+    );
+
+    impl http_body::Body for Declared {
+        type Data = axum::body::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            self.0
+                .poll_recv(cx)
+                .map(|chunk| chunk.map(|chunk| Ok(http_body::Frame::data(chunk))))
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            self.1
+                .map_or_else(http_body::SizeHint::new, http_body::SizeHint::with_exact)
+        }
+    }
+
+    type Sender = tokio::sync::mpsc::UnboundedSender<axum::body::Bytes>;
+
+    fn declared(size: Option<u64>) -> (Sender, Body) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (tx, Body::new(Declared(rx, size)))
+    }
+
+    #[tokio::test]
+    async fn large_request_bodies_share_one_budget_as_they_arrive() {
+        use http_body_util::BodyExt;
+        const MIB: usize = 1024 * 1024;
+        const FULL: usize = 4 * MIB;
+        static BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(FULL);
+        let left = || BUDGET.available_permits();
+        // `/read` reads its body to the end and reports what is left, still
+        // holding the body (like a Ping that then waits); `/one` reads one
+        // frame, reports and drops the rest.
+        let app = Router::new()
+            .route(
+                "/read",
+                axum::routing::post(|mut body: Body| async move {
+                    while let Some(frame) = body.frame().await {
+                        frame.unwrap();
+                    }
+                    BUDGET.available_permits().to_string()
+                }),
+            )
+            .route(
+                "/one",
+                axum::routing::post(|mut body: Body| async move {
+                    body.frame().await.unwrap().unwrap();
+                    BUDGET.available_permits().to_string()
+                }),
+            )
+            .layer(middleware::from_fn(|request: Request, next: Next| {
+                charge_body(&BUDGET, FULL as u32, request, next)
+            }));
+        let start = |uri: &'static str, body: Body| {
+            let app = app.clone();
+            tokio::spawn(async move { send(&app, Request::post(uri).body(body).unwrap()).await })
+        };
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(50));
+        let bytes = |n: usize| axum::body::Bytes::from(vec![0u8; n]);
+        let full = FULL.to_string();
+
+        // Chunked 1-byte frames within the free first MiB charge nothing.
+        let (tx, body) = declared(None);
+        let trickle = start("/read", body);
+        for _ in 0..4095 {
+            tx.send(bytes(1)).unwrap();
+        }
+        settle().await;
+        assert_eq!(left(), FULL);
+        // Past it a chunked body is charged frame by frame.
+        tx.send(bytes(MIB)).unwrap();
+        settle().await;
+        assert_eq!(left(), FULL - 4095);
+        tx.send(bytes(1000)).unwrap();
+        settle().await;
+        assert_eq!(left(), FULL - 5095);
+        drop(tx);
+        assert_eq!(trickle.await.unwrap().2, full, "given back at the end");
+
+        // A declared body takes all it still needs with its first charged
+        // byte, and never waits after that.
+        let (tx, body) = declared(Some(3 * MIB as u64));
+        let upload = start("/read", body);
+        tx.send(bytes(MIB)).unwrap();
+        settle().await;
+        assert_eq!(left(), FULL);
+        tx.send(bytes(1)).unwrap();
+        settle().await;
+        assert_eq!(left(), FULL - 2 * MIB);
+        let other = BUDGET.try_acquire_many((2 * MIB) as u32).unwrap();
+        tx.send(bytes(2 * MIB - 1)).unwrap();
+        drop(tx);
+        assert_eq!(upload.await.unwrap().2, (2 * MIB).to_string());
+        drop(other);
+        assert_eq!(left(), FULL);
+
+        // Two that do not fit together run one after the other.
+        let (first_tx, body) = declared(Some(4 * MIB as u64));
+        let first = start("/read", body);
+        first_tx.send(bytes(MIB + 1)).unwrap();
+        settle().await;
+        assert_eq!(left(), MIB);
+        let (second_tx, body) = declared(Some(4 * MIB as u64));
+        let second = start("/read", body);
+        second_tx.send(bytes(MIB + 1)).unwrap();
+        drop(second_tx);
+        settle().await;
+        assert!(!second.is_finished(), "waits for room");
+        // Small bodies pass while it waits.
+        let small = start("/read", Body::from(vec![0u8; 1024]));
+        assert_eq!(small.await.unwrap().0, StatusCode::OK);
+        drop(first_tx);
+        // Its release goes straight to the waiting upload.
+        assert_eq!(first.await.unwrap().2, MIB.to_string());
+        assert_eq!(second.await.unwrap().2, full);
+
+        // A declared size over the budget takes all of it, not forever; a
+        // body dropped unread gives it back.
+        let (tx, body) = declared(Some(64 * MIB as u64));
+        tx.send(bytes(MIB + 1)).unwrap();
+        assert_eq!(start("/one", body).await.unwrap().2, "0");
+        assert_eq!(left(), FULL);
+        drop(tx);
+        // So does one chunked frame larger than the budget.
+        let (tx, body) = declared(None);
+        tx.send(bytes(FULL + 2 * MIB)).unwrap();
+        assert_eq!(start("/one", body).await.unwrap().2, "0");
+        assert_eq!(left(), FULL);
+        drop(tx);
     }
 }
