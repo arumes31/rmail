@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -137,9 +137,6 @@ pub struct ActiveSync {
     sieve: Option<Arc<crate::sieve_store::SieveLibrary>>,
     /// Directory for the address book (Search in the GAL).
     pool: Option<sqlx::PgPool>,
-    /// One lock per collection state file: a retried Sync waits for the try
-    /// still running, so it sees what that one sent.
-    collection_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     /// Tests: messages "submitted" (recipients, message) instead of the queue.
     #[cfg(test)]
     outbox: Option<std::sync::Mutex<Vec<Submitted>>>,
@@ -167,7 +164,6 @@ impl ActiveSync {
             learner: None,
             sieve: None,
             pool: None,
-            collection_locks: Mutex::default(),
             #[cfg(test)]
             outbox: None,
             #[cfg(test)]
@@ -175,14 +171,14 @@ impl ActiveSync {
         }
     }
 
-    /// The lock of one collection state file; entries nobody holds are dropped.
-    fn collection_lock(&self, path: &Path) -> Arc<Mutex<()>> {
-        let mut locks = self
-            .collection_locks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-        locks.entry(path.to_owned()).or_default().clone()
+    /// Cross-process exclusive lock for one collection state file (distinct
+    /// filename from DAV's `.rmail.lock` so nested collection locks never collide).
+    fn collection_lock(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        crate::util::lock_file(&lock_path)
     }
 
     pub fn with_learner(mut self, learner: Option<crate::spam_learn::Learner>) -> Self {
@@ -262,7 +258,7 @@ fn valid_address(address: &str) -> bool {
 
 // ---- protocol endpoint -------------------------------------------------
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 struct EasQuery {
     #[serde(rename = "Cmd", default)]
     cmd: String,
@@ -486,21 +482,33 @@ async fn endpoint(
     let Some(device_dir) = state.device_dir(&address, &query.device_id) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if device_dir.join("blocked").exists() || !device_admitted(&device_dir) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    // Pending wipe or a policy the device has not accepted: provision first.
-    if query.cmd != "Provision" {
-        let policy = load_policy(&state.state_root);
-        let accepted = std::fs::read_to_string(device_dir.join("policy_key")).unwrap_or_default();
-        let must_accept = policy.require_password && accepted.trim() != policy.key().to_string();
-        if device_dir.join("wipe").exists() || must_accept {
-            return with_eas_headers(
-                StatusCode::from_u16(449)
-                    .unwrap_or(StatusCode::FORBIDDEN)
-                    .into_response(),
-            );
+    let check_dir = device_dir.clone();
+    let check_root = state.state_root.clone();
+    let check_cmd = query.cmd.clone();
+    let gate = tokio::task::spawn_blocking(move || {
+        if check_dir.join("blocked").exists() || !device_admitted(&check_dir) {
+            return Err(StatusCode::FORBIDDEN);
         }
+        if check_cmd != "Provision" {
+            let policy = load_policy(&check_root);
+            let accepted =
+                std::fs::read_to_string(check_dir.join("policy_key")).unwrap_or_default();
+            let must_accept =
+                policy.require_password && accepted.trim() != policy.key().to_string();
+            if check_dir.join("wipe").exists() || must_accept {
+                return Err(StatusCode::from_u16(449).unwrap_or(StatusCode::FORBIDDEN));
+            }
+        }
+        Ok(())
+    })
+    .await;
+    match gate {
+        Ok(Ok(())) => {}
+        Ok(Err(status)) if status.as_u16() == 449 => {
+            return with_eas_headers(status.into_response());
+        }
+        Ok(Err(status)) => return status.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
     // Read the body only after auth, method, device and policy checks pass.
     let body = match read_body(
@@ -519,7 +527,13 @@ async fn endpoint(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    touch_device(&device_dir, &query, &user_agent);
+    let touch_dir = device_dir.clone();
+    let touch_query = query.clone();
+    let touch_ua = user_agent.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        touch_device(&touch_dir, &touch_query, &touch_ua);
+    })
+    .await;
     let is_mime = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -588,7 +602,13 @@ async fn endpoint(
                 .await
         }
         "Search" => session.search(request).await,
-        "Provision" => provision(request.as_ref(), &state.state_root, &session.device_dir),
+        "Provision" => {
+            let root = state.state_root.clone();
+            let dir = session.device_dir.clone();
+            tokio::task::spawn_blocking(move || provision(request.as_ref(), &root, &dir))
+                .await
+                .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+        }
         "SendMail" | "SmartReply" | "SmartForward" => {
             let save = query.save_in_sent.eq_ignore_ascii_case("T");
             session
@@ -823,8 +843,9 @@ impl Session {
             current.push(CALENDAR_ID.to_owned());
         }
         let path = self.device_dir.join("folders.json");
-        let lock = self.state.collection_lock(&path);
-        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(_held) = self.state.collection_lock(&path) else {
+            return folder_status(6);
+        };
         let stored: FolderState = read_json(&path).unwrap_or_default();
         let known: Vec<String> = match key {
             "0" => Vec::new(),
@@ -939,8 +960,9 @@ impl Session {
                 .with(Element::text("AirSync:Status", status))
         };
         let path = self.collection_path(folder);
-        let lock = self.state.collection_lock(&path);
-        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(_held) = self.state.collection_lock(&path) else {
+            return reply(key, "5");
+        };
         let mut state: CollectionState = read_json(&path).unwrap_or_default();
         apply_options(&mut state, request.child("AirSync:Options"));
         let Ok(Some(snapshot)) = mailbox.snapshot(folder) else {
@@ -1808,6 +1830,7 @@ impl Session {
         for collection in collections
             .iter()
             .flat_map(|c| c.children_named("GetItemEstimate:Collection"))
+            .take(MAX_SYNC_COLLECTIONS)
         {
             let folder = collection
                 .child_text("GetItemEstimate:CollectionId")
@@ -1868,7 +1891,11 @@ impl Session {
         let mut root = Element::new("Move:MoveItems");
         // Whether each destination exists, read once per folder.
         let mut exists: HashMap<String, bool> = HashMap::new();
-        for item in request.iter().flat_map(|r| r.children_named("Move:Move")) {
+        for item in request
+            .iter()
+            .flat_map(|r| r.children_named("Move:Move"))
+            .take(MAX_WINDOW)
+        {
             let source_id = item.child_text("Move:SrcMsgId").unwrap_or("");
             let from = item.child_text("Move:SrcFldId").unwrap_or("");
             let to = item.child_text("Move:DstFldId").unwrap_or("");
@@ -1929,6 +1956,7 @@ impl Session {
         for fetch in request
             .iter()
             .flat_map(|r| r.children_named("ItemOperations:Fetch"))
+            .take(MAX_WINDOW)
         {
             response.push(self.fetch_item(&mailbox, fetch, &mut budget));
         }
@@ -1951,6 +1979,9 @@ impl Session {
         };
         // MS-ASCMD ItemOperations Status 11: the requested data is too large.
         let too_large = "11";
+        if budget.count >= MAX_WINDOW {
+            return failed(too_large);
+        }
         // Attachment: FileReference "<folder>:<uid>:<part>".
         if let Some(reference) = fetch.child_text("AirSyncBase:FileReference") {
             let Some((rest, part)) = reference.rsplit_once(':') else {
@@ -1959,7 +1990,14 @@ impl Session {
             let (Some((folder, uid)), Ok(part)) = (split_id(rest), part.parse::<usize>()) else {
                 return failed("15");
             };
-            let Some(message) = load_message(mailbox, folder, self.current_uid(folder, uid)) else {
+            let resolved_uid = self.current_uid(folder, uid);
+            let Some(meta) = mailbox.message_by_uid(folder, resolved_uid).ok().flatten() else {
+                return failed("15");
+            };
+            if meta.size > MAX_FETCH_BYTES as u64 {
+                return failed(too_large);
+            }
+            let Some(message) = load_message(mailbox, folder, resolved_uid) else {
                 return failed("15");
             };
             let parts = crate::mime::parts(&message.raw);
@@ -1994,12 +2032,16 @@ impl Session {
         else {
             return failed("6");
         };
-        let Some(message) = load_message(mailbox, folder, self.current_uid(folder, uid)) else {
+        let resolved_uid = self.current_uid(folder, uid);
+        let Some(meta) = mailbox.message_by_uid(folder, resolved_uid).ok().flatten() else {
             return failed("6");
         };
-        if !budget.take(message.raw.len()) {
+        if !budget.take(meta.size as usize) {
             return failed(too_large);
         }
+        let Some(message) = load_message(mailbox, folder, resolved_uid) else {
+            return failed("6");
+        };
         let mut state: CollectionState =
             read_json(&self.collection_path(folder)).unwrap_or_default();
         apply_options(&mut state, fetch.child("ItemOperations:Options"));
@@ -2022,27 +2064,34 @@ impl Session {
             heartbeat: u64,
             folders: Vec<String>,
         }
-        let mut settings: PingSettings = read_json(&saved).unwrap_or_default();
-        if let Some(request) = &request {
-            if let Some(beat) = request
-                .child_text("Ping:HeartbeatInterval")
-                .and_then(|h| h.parse::<u64>().ok())
-            {
-                settings.heartbeat = beat;
+        let saved_clone = saved.clone();
+        let req_clone = request.clone();
+        let settings = tokio::task::spawn_blocking(move || {
+            let mut settings: PingSettings = read_json(&saved_clone).unwrap_or_default();
+            if let Some(request) = &req_clone {
+                if let Some(beat) = request
+                    .child_text("Ping:HeartbeatInterval")
+                    .and_then(|h| h.parse::<u64>().ok())
+                {
+                    settings.heartbeat = beat;
+                }
+                if let Some(folders) = request.child("Ping:Folders") {
+                    settings.folders = folders
+                        .children_named("Ping:Folder")
+                        .filter(|f| {
+                            f.child_text("Ping:Class")
+                                .is_none_or(|c| matches!(c, "Email" | "Contacts" | "Calendar"))
+                        })
+                        .filter_map(|f| f.child_text("Ping:Id").map(str::to_owned))
+                        .take(64)
+                        .collect();
+                }
+                let _ = write_json(&saved_clone, &settings);
             }
-            if let Some(folders) = request.child("Ping:Folders") {
-                settings.folders = folders
-                    .children_named("Ping:Folder")
-                    .filter(|f| {
-                        f.child_text("Ping:Class")
-                            .is_none_or(|c| matches!(c, "Email" | "Contacts" | "Calendar"))
-                    })
-                    .filter_map(|f| f.child_text("Ping:Id").map(str::to_owned))
-                    .take(64)
-                    .collect();
-            }
-            let _ = write_json(&saved, &settings);
-        }
+            settings
+        })
+        .await
+        .unwrap_or_default();
         if settings.folders.is_empty() || settings.heartbeat == 0 {
             return wbxml_reply(&Element::new("Ping:Ping").with(Element::text("Ping:Status", "3")));
         }
@@ -2194,7 +2243,7 @@ impl Session {
             .and_then(|source| {
                 let folder = source.child_text("ComposeMail:FolderId")?;
                 let uid = uid_of(source.child_text("ComposeMail:ItemId")?, folder)?;
-                Some((folder.to_owned(), self.current_uid(folder, uid)))
+                Some((folder.to_owned(), uid))
             });
         let verb = match command {
             "SmartReply" => Some("\\Answered"),
@@ -2261,6 +2310,10 @@ impl Session {
                             .parent()
                             .zip(path.file_name().and_then(|n| n.to_str()))
                             .map(|(dir, name)| {
+                                let _col_lock = crate::dav_server::lock_collection(dir)?;
+                                if !crate::dav_server::fits(&path, forward.stored.len()) {
+                                    return Err(std::io::Error::other("calendar full"));
+                                }
                                 crate::dav_server::write_atomic(
                                     dir,
                                     name,
@@ -2281,6 +2334,7 @@ impl Session {
             if let (Some((folder, uid)), Some(flag), Some(mut mailbox)) =
                 (source, verb, self.mailbox())
             {
+                let uid = self.current_uid(&folder, uid);
                 let _ = mailbox.store_flags(
                     &folder,
                     uid,
@@ -3608,18 +3662,32 @@ fn provision(request: Option<&Element>, state_root: &Path, device_dir: &Path) ->
         .and_then(|p| p.child("Provision:Policy"))
         .and_then(|p| p.child_text("Provision:Status"));
     let mut policy = Element::new("Provision:Policy")
-        .with(Element::text("Provision:PolicyType", policy_type))
-        .with(Element::text("Provision:Status", "1"))
-        .with(Element::text("Provision:PolicyKey", key.clone()));
+        .with(Element::text("Provision:PolicyType", policy_type));
     match acknowledged {
         // The device applied the policy it was sent.
         Some(acked) if acked == key && ack_status == Some("1") => {
-            if let Err(error) = std::fs::write(device_dir.join("policy_key"), &key) {
+            policy.push(Element::text("Provision:Status", "1"));
+            policy.push(Element::text("Provision:PolicyKey", key.clone()));
+            if let Err(error) =
+                crate::dav_server::write_atomic(device_dir, "policy_key", key.as_bytes())
+            {
                 eprintln!("rmail: activesync could not store the policy key: {error}");
             }
         }
-        Some(_) => {}
+        Some(acked) if acked != key => {
+            // MS-ASPROV §3.2.5.1.1: invalid/stale PolicyKey.
+            policy.push(Element::text("Provision:Status", "5"));
+        }
+        Some(_) => {
+            let status = match ack_status {
+                Some("2" | "3" | "4") => ack_status.unwrap_or("2"),
+                _ => "2",
+            };
+            policy.push(Element::text("Provision:Status", status));
+        }
         None => {
+            policy.push(Element::text("Provision:Status", "1"));
+            policy.push(Element::text("Provision:PolicyKey", key.clone()));
             let mut doc = Element::new("Provision:EASProvisionDoc").with(Element::text(
                 "Provision:DevicePasswordEnabled",
                 if device_policy.require_password {
@@ -3754,8 +3822,12 @@ impl Session {
         };
         let _ = std::fs::create_dir_all(&dir);
         let path = self.collection_path(folder);
-        let lock = self.state.collection_lock(&path);
-        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(_held) = self.state.collection_lock(&path) else {
+            return reply(key, "5");
+        };
+        let Ok(_col_lock) = crate::dav_server::lock_collection(&dir) else {
+            return reply(key, "5");
+        };
         let mut state: PimCollection = read_json(&path).unwrap_or_default();
         if key == "0" {
             state = PimCollection {
@@ -4233,6 +4305,7 @@ impl Session {
         for item in request
             .iter()
             .flat_map(|r| r.children_named("MeetingResponse:Request"))
+            .take(MAX_WINDOW)
         {
             let id = item.child_text("MeetingResponse:RequestId").unwrap_or("");
             let folder = item
@@ -4296,22 +4369,30 @@ fn server_pim_id(folder: &str, stem: &str) -> String {
     format!("{folder}:{stem}")
 }
 
-/// Properties of a vCard or the first VEVENT, by name (value unescaped).
+/// Properties of a vCard or the first VEVENT (skipping nested sub-components
+/// such as `VALARM`), by name (value unescaped).
 fn props(text: &str, component: &str) -> Vec<(String, String, String)> {
     let lines = crate::pim::lines(text);
-    let begin = format!("BEGIN:{component}");
-    let mut inside = component == "VCARD";
+    let mut depth = 0usize;
+    let mut started = false;
     let mut out = Vec::new();
     for (name, params, value) in lines {
-        let line = format!("{name}:{value}");
-        if line.eq_ignore_ascii_case(&begin) {
-            inside = true;
+        if name == "BEGIN" {
+            depth += 1;
+            if !started && value.eq_ignore_ascii_case(component) {
+                started = true;
+            }
             continue;
         }
-        if name == "END" && value.eq_ignore_ascii_case(component) {
-            break;
+        if name == "END" {
+            if started && value.eq_ignore_ascii_case(component) {
+                break;
+            }
+            depth = depth.saturating_sub(1);
+            continue;
         }
-        if inside {
+        let wanted_depth = if component == "VCARD" { 1 } else { 2 };
+        if (component == "VCARD" && depth == wanted_depth) || (started && depth == wanted_depth) {
             let bare = name
                 .rsplit_once('.')
                 .map_or(name.as_str(), |(_, n)| n)
@@ -4326,10 +4407,17 @@ fn props(text: &str, component: &str) -> Vec<(String, String, String)> {
 /// / all-day default via `freebusy::event_length`, falling back to `DTSTART`.
 fn event_end_time(text: &str, props: &[(String, String, String)]) -> Option<String> {
     let get = |n: &str| props.iter().find(|(name, _, _)| name == n);
+    let start_params = get("DTSTART").map(|(_, p, _)| p.as_str()).unwrap_or("");
     if let Some((_, params, end)) = get("DTEND") {
-        return Some(utc_time(text, params, end));
+        let effective_params =
+            if crate::freebusy::tzid_param(params).is_none() && !end.trim().ends_with(['Z', 'z']) {
+                start_params
+            } else {
+                params
+            };
+        return Some(utc_time(text, effective_params, end));
     }
-    let (_, start_params, start_val) = get("DTSTART")?;
+    let (_, _, start_val) = get("DTSTART")?;
     let event = crate::pim::Vevent::from_props(props.to_vec());
     if let Some((start, utc)) = crate::pim::parse_ics(start_val)
         && let Some(length) = crate::freebusy::event_length(text, &event)
@@ -4400,11 +4488,9 @@ fn phone_zone(data: &Element) -> Option<(String, jiff::tz::TimeZone)> {
 /// The zone of a stored event's series master DTSTART, as `(TZID, zone)`:
 /// a phone's edit is written back in it.
 fn stored_zone(text: &str) -> Option<(String, jiff::tz::TimeZone)> {
-    let events = vevents(text);
-    let master = events
-        .iter()
-        .find(|e| !e.iter().any(|(n, _, _)| n == "RECURRENCE-ID"))?;
-    let (_, params, value) = master.iter().find(|(n, _, _)| n == "DTSTART")?;
+    let events = crate::pim::vevents(text);
+    let master = events.iter().find(|e| e.get("RECURRENCE-ID").is_none())?;
+    let (_, params, value) = master.get("DTSTART")?;
     let tz = value_zone(text, params, value)?;
     Some((param(params, "TZID")?, tz))
 }
@@ -4413,7 +4499,8 @@ fn stored_zone(text: &str) -> Option<(String, jiff::tz::TimeZone)> {
 fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
     let mut data = Element::new("AirSync:ApplicationData");
     if calendar {
-        let events = vevents(text);
+        let events: Vec<Vec<(String, String, String)>> =
+            crate::pim::vevents(text).into_iter().map(|e| e.props).collect();
         // The series master has no RECURRENCE-ID; edited occurrences do.
         let is_override =
             |e: &Vec<(String, String, String)>| e.iter().any(|(n, _, _)| n == "RECURRENCE-ID");
@@ -4492,7 +4579,8 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
             data.push(list);
         }
         if let Some((_, _, rule)) = get("RRULE")
-            && let Some(recurrence) = recurrence_from(rule)
+            && let Some(recurrence) =
+                recurrence_from(rule, get("DTSTART").map(|(_, p, v)| (p.as_str(), v.as_str())))
         {
             data.push(recurrence);
             // Deleted occurrences of the series.
@@ -4523,7 +4611,7 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
                             .with(Element::text(instance, start)),
                     );
                 }
-                // Edited occurrences: their own times, title and place.
+                // Edited or cancelled occurrences.
                 for event in &overrides {
                     let prop = |n: &str| event.iter().find(|(name, _, _)| name == n);
                     let field = |n: &str| prop(n).map(|p| p.2.as_str());
@@ -4531,6 +4619,16 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
                     let Some(original) = time("RECURRENCE-ID").filter(|t| !t.is_empty()) else {
                         continue;
                     };
+                    let cancelled = field("STATUS")
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("CANCELLED"));
+                    if cancelled {
+                        exceptions.push(
+                            Element::new("Calendar:Exception")
+                                .with(Element::text("Calendar:Deleted", "1"))
+                                .with(Element::text(instance, original)),
+                        );
+                        continue;
+                    }
                     let mut exception = Element::new("Calendar:Exception")
                         .with(Element::text("Calendar:Deleted", "0"))
                         .with(Element::text(instance, original));
@@ -4540,7 +4638,7 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
                     if let Some(start) = time("DTSTART") {
                         exception.push(Element::text("Calendar:StartTime", start));
                     }
-                    if let Some(end) = time("DTEND") {
+                    if let Some(end) = event_end_time(text, event) {
                         exception.push(Element::text("Calendar:EndTime", end));
                     }
                     if let Some(place) = field("LOCATION") {
@@ -4571,12 +4669,23 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
     };
     let fn_name = get("FN").unwrap_or_default();
     data.push(Element::text("Contacts:FileAs", fn_name.clone()));
-    let (last, first) = match get("N") {
+    let raw_props = crate::pim::raw_lines(text);
+    let get_raw = |n: &str| {
+        raw_props
+            .iter()
+            .find(|(name, _, _)| {
+                name.rsplit_once('.')
+                    .map_or(name.as_str(), |(_, bare)| bare)
+                    == n
+            })
+            .map(|p| p.2.as_str())
+    };
+    let (last, first) = match get_raw("N") {
         Some(n) => {
-            let mut parts = n.split(';');
+            let parts = crate::pim::components(n);
             (
-                parts.next().unwrap_or("").to_owned(),
-                parts.next().unwrap_or("").to_owned(),
+                parts.first().cloned().unwrap_or_default(),
+                parts.get(1).cloned().unwrap_or_default(),
             )
         }
         None => (fn_name.clone(), String::new()),
@@ -4619,10 +4728,11 @@ fn pim_data(text: &str, calendar: bool, version: u16) -> Element {
             data.push(Element::text(name, number.as_str()));
         }
     }
-    if let Some(org) = get("ORG") {
+    if let Some(org) = get_raw("ORG") {
+        let parts = crate::pim::components(org);
         data.push(Element::text(
             "Contacts:CompanyName",
-            org.split(';').next().unwrap_or("").to_owned(),
+            parts.first().cloned().unwrap_or_default(),
         ));
     }
     if let Some(title) = get("TITLE") {
@@ -4878,7 +4988,7 @@ fn merge_pim(stored: &str, fresh: &str, calendar: bool, only: Option<&[&str]>) -
                 .is_none_or(|i| {
                     crate::pim::lines(&old[i])
                         .first()
-                        .and_then(|(_, _, rule)| recurrence_from(rule))
+                        .and_then(|(_, _, rule)| recurrence_from(rule, None))
                         .is_some()
                 });
         let exceptions = series && only.is_none_or(|o| o.contains(&"RECURRENCE-ID"));
@@ -5128,7 +5238,8 @@ impl Series {
         })
     }
 
-    /// Whether occurrence `when` was cancelled (an EXDATE of the master).
+    /// Whether occurrence `when` was cancelled (an EXDATE of the master or a
+    /// `STATUS:CANCELLED` override).
     fn cancelled(&self, when: &str) -> bool {
         top_level(&self.lines, self.master)
             .into_iter()
@@ -5136,6 +5247,17 @@ impl Series {
             .filter(|l| prop_name(l) == "EXDATE")
             .flat_map(|l| l.rsplit(':').next().unwrap_or("").split(','))
             .any(|value| self.names(value, when))
+            || vevent_ranges(&self.lines).into_iter().any(|r| {
+                self.line(r, "RECURRENCE-ID")
+                    .is_some_and(|l| self.names(l.rsplit(':').next().unwrap_or(""), when))
+                    && self.line(r, "STATUS").is_some_and(|l| {
+                        l.rsplit(':')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .eq_ignore_ascii_case("CANCELLED")
+                    })
+            })
     }
 
     /// Whether `when` (compact UTC, a date for all-day) is an occurrence of
@@ -5484,24 +5606,6 @@ fn top_level(lines: &[String], (start, end): (usize, usize)) -> Vec<usize> {
     out
 }
 
-/// Every VEVENT's properties, in file order.
-fn vevents(text: &str) -> Vec<Vec<(String, String, String)>> {
-    let mut events = Vec::new();
-    let mut current: Option<Vec<(String, String, String)>> = None;
-    for (name, params, value) in crate::pim::lines(text) {
-        match (name.as_str(), value.to_ascii_uppercase().as_str()) {
-            ("BEGIN", "VEVENT") => current = Some(Vec::new()),
-            ("END", "VEVENT") => events.extend(current.take()),
-            _ => {
-                if let Some(event) = current.as_mut() {
-                    event.push((name, params, value));
-                }
-            }
-        }
-    }
-    events
-}
-
 fn mailto(value: &str) -> String {
     let v = value.trim();
     v.strip_prefix("mailto:")
@@ -5530,45 +5634,68 @@ const WEEKDAYS: [(&str, u8); 7] = [
     ("SA", 64),
 ];
 
-/// RRULE -> ActiveSync `Calendar:Recurrence` (daily, weekly, monthly by
-/// date, yearly; other rules are left out).
-fn recurrence_from(rule: &str) -> Option<Element> {
+/// RRULE -> ActiveSync `Calendar:Recurrence` (daily, weekly, monthly,
+/// monthly-nth, yearly, yearly-nth).
+fn recurrence_from(rule: &str, dtstart: Option<(&str, &str)>) -> Option<Element> {
     let parts: BTreeMap<String, String> = rule
         .split(';')
         .filter_map(|p| p.split_once('='))
         .map(|(k, v)| (k.to_ascii_uppercase(), v.to_owned()))
         .collect();
+    let has_byday = parts.contains_key("BYDAY");
     let kind = match parts.get("FREQ")?.to_ascii_uppercase().as_str() {
         "DAILY" => "0",
         "WEEKLY" => "1",
+        "MONTHLY" if has_byday => "3",
         "MONTHLY" => "2",
+        "YEARLY" if has_byday => "6",
         "YEARLY" => "5",
         _ => return None,
     };
+    let start_date = dtstart
+        .and_then(|(_, val)| crate::pim::parse_ics(val))
+        .map(|((d, _), _)| d);
     let mut recurrence =
         Element::new("Calendar:Recurrence").with(Element::text("Calendar:Type", kind));
-    if let Some(interval) = parts.get("INTERVAL").filter(|i| i.parse::<u32>().is_ok()) {
+    if let Some(interval) = parts
+        .get("INTERVAL")
+        .filter(|i| i.parse::<u32>().is_ok_and(|n| n >= 1))
+    {
         recurrence.push(Element::text("Calendar:Interval", interval.as_str()));
     }
     if let Some(until) = parts.get("UNTIL") {
         recurrence.push(Element::text("Calendar:Until", eas_time(until)));
     }
-    if let Some(count) = parts.get("COUNT").filter(|c| c.parse::<u32>().is_ok()) {
+    if let Some(count) = parts
+        .get("COUNT")
+        .filter(|c| c.parse::<u32>().is_ok_and(|n| n >= 1))
+    {
         recurrence.push(Element::text("Calendar:Occurrences", count.as_str()));
     }
-    if let Some(month_day) = parts
-        .get("BYMONTHDAY")
-        .and_then(|v| v.split(',').next())
-        .filter(|d| d.parse::<u32>().is_ok_and(|n| (1..=31).contains(&n)))
-    {
-        recurrence.push(Element::text("Calendar:DayOfMonth", month_day));
+    if kind == "2" || kind == "5" {
+        if let Some(month_day) = parts
+            .get("BYMONTHDAY")
+            .and_then(|v| v.split(',').next())
+            .filter(|d| d.parse::<u32>().is_ok_and(|n| (1..=31).contains(&n)))
+        {
+            recurrence.push(Element::text("Calendar:DayOfMonth", month_day));
+        } else if let Some(d) = start_date {
+            recurrence.push(Element::text("Calendar:DayOfMonth", d.day().to_string()));
+        }
     }
-    if let Some(month) = parts
-        .get("BYMONTH")
-        .and_then(|v| v.split(',').next())
-        .filter(|m| m.parse::<u32>().is_ok_and(|n| (1..=12).contains(&n)))
-    {
-        recurrence.push(Element::text("Calendar:MonthOfYear", month));
+    if kind == "5" || kind == "6" {
+        if let Some(month) = parts
+            .get("BYMONTH")
+            .and_then(|v| v.split(',').next())
+            .filter(|m| m.parse::<u32>().is_ok_and(|n| (1..=12).contains(&n)))
+        {
+            recurrence.push(Element::text("Calendar:MonthOfYear", month));
+        } else if let Some(d) = start_date {
+            recurrence.push(Element::text(
+                "Calendar:MonthOfYear",
+                u8::from(d.month()).to_string(),
+            ));
+        }
     }
     if let Some(days) = parts.get("BYDAY") {
         let first = days.split(',').next().unwrap_or("").trim();
@@ -5602,6 +5729,19 @@ fn recurrence_from(rule: &str) -> Option<Element> {
         if mask != 0 {
             recurrence.push(Element::text("Calendar:DayOfWeek", mask.to_string()));
         }
+    } else if kind == "1"
+        && let Some(d) = start_date
+    {
+        let bit = match d.weekday() {
+            time::Weekday::Sunday => 1,
+            time::Weekday::Monday => 2,
+            time::Weekday::Tuesday => 4,
+            time::Weekday::Wednesday => 8,
+            time::Weekday::Thursday => 16,
+            time::Weekday::Friday => 32,
+            time::Weekday::Saturday => 64,
+        };
+        recurrence.push(Element::text("Calendar:DayOfWeek", bit.to_string()));
     }
     Some(recurrence)
 }
@@ -5622,10 +5762,14 @@ fn rrule_from(recurrence: &Element) -> Option<String> {
         _ => return None,
     };
     let mut rule = format!("FREQ={freq}");
-    if let Ok(interval) = text("Calendar:Interval").trim().parse::<u32>() {
+    if let Ok(interval) = text("Calendar:Interval").trim().parse::<u32>()
+        && interval >= 1
+    {
         rule.push_str(&format!(";INTERVAL={interval}"));
     }
-    if let Ok(count) = text("Calendar:Occurrences").trim().parse::<u32>() {
+    if let Ok(count) = text("Calendar:Occurrences").trim().parse::<u32>()
+        && count >= 1
+    {
         rule.push_str(&format!(";COUNT={count}"));
     } else {
         let digits: String = text("Calendar:Until")
@@ -5652,12 +5796,15 @@ fn rrule_from(recurrence: &Element) -> Option<String> {
             Some(w @ 1..=4) => w.to_string(),
             _ => String::new(),
         };
-        let days: Vec<String> = WEEKDAYS
+        let codes: Vec<&str> = WEEKDAYS
             .iter()
             .filter(|(_, bit)| mask & bit != 0)
-            .map(|(name, _)| format!("{prefix}{name}"))
+            .map(|(name, _)| *name)
             .collect();
-        if !days.is_empty() {
+        if codes.len() > 1 && !prefix.is_empty() {
+            rule.push_str(&format!(";BYDAY={};BYSETPOS={prefix}", codes.join(",")));
+        } else if !codes.is_empty() {
+            let days: Vec<String> = codes.into_iter().map(|name| format!("{prefix}{name}")).collect();
             rule.push_str(&format!(";BYDAY={}", days.join(",")));
         }
     }
@@ -5732,18 +5879,21 @@ async fn block_device(
     let Some(dir) = sync.device_dir(&request.address.to_ascii_lowercase(), &request.device) else {
         return admin_reply(StatusCode::BAD_REQUEST, "invalid device");
     };
-    let marker = dir.join("blocked");
-    let result = if request.blocked {
-        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&marker, b""))
-    } else {
-        match std::fs::remove_file(&marker) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
+    let result = tokio::task::spawn_blocking(move || {
+        let marker = dir.join("blocked");
+        if request.blocked {
+            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&marker, b""))
+        } else {
+            match std::fs::remove_file(&marker) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            }
         }
-    };
+    })
+    .await;
     match result {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => admin_reply(
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        _ => admin_reply(
             StatusCode::SERVICE_UNAVAILABLE,
             "could not change the device",
         ),
@@ -5761,12 +5911,17 @@ async fn wipe_device(
     let Some(dir) = sync.device_dir(&request.address.to_ascii_lowercase(), &request.device) else {
         return admin_reply(StatusCode::BAD_REQUEST, "invalid device");
     };
-    if !dir.is_dir() {
-        return admin_reply(StatusCode::NOT_FOUND, "no such device");
-    }
-    match std::fs::write(dir.join("wipe"), b"") {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => admin_reply(
+    let result = tokio::task::spawn_blocking(move || {
+        if !dir.is_dir() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        std::fs::write(dir.join("wipe"), b"").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(StatusCode::NOT_FOUND)) => admin_reply(StatusCode::NOT_FOUND, "no such device"),
+        _ => admin_reply(
             StatusCode::SERVICE_UNAVAILABLE,
             "could not request the wipe",
         ),
@@ -5777,7 +5932,11 @@ async fn show_policy(State((sync, authorizer)): State<AdminState>, headers: Head
     if !authorizer.authorize(&headers) {
         return admin_reply(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    Json(load_policy(&sync.state_root)).into_response()
+    let root = sync.state_root.clone();
+    match tokio::task::spawn_blocking(move || load_policy(&root)).await {
+        Ok(policy) => Json(policy).into_response(),
+        Err(_) => admin_reply(StatusCode::SERVICE_UNAVAILABLE, "could not read the policy"),
+    }
 }
 
 async fn update_policy(
@@ -5791,9 +5950,11 @@ async fn update_policy(
     if policy.min_password_length > 16 {
         return admin_reply(StatusCode::BAD_REQUEST, "the minimum length is at most 16");
     }
-    match write_json(&sync.state_root.join("policy.json"), &policy) {
-        Ok(()) => Json(policy).into_response(),
-        Err(_) => admin_reply(StatusCode::SERVICE_UNAVAILABLE, "could not save the policy"),
+    let path = sync.state_root.join("policy.json");
+    let saved = policy;
+    match tokio::task::spawn_blocking(move || write_json(&path, &saved)).await {
+        Ok(Ok(())) => Json(policy).into_response(),
+        _ => admin_reply(StatusCode::SERVICE_UNAVAILABLE, "could not save the policy"),
     }
 }
 
@@ -5808,12 +5969,12 @@ async fn remove_device(
     let Some(dir) = sync.device_dir(&request.address.to_ascii_lowercase(), &request.device) else {
         return admin_reply(StatusCode::BAD_REQUEST, "invalid device");
     };
-    match std::fs::remove_dir_all(&dir) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             admin_reply(StatusCode::NOT_FOUND, "no such device")
         }
-        Err(_) => admin_reply(
+        _ => admin_reply(
             StatusCode::SERVICE_UNAVAILABLE,
             "could not remove the device",
         ),
@@ -6821,10 +6982,10 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
         // The answer is lost, and the contact is edited on the server meanwhile.
         let file = std::fs::read_dir(&book)
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("vcf"))
+            .unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, text.replace("Cid", "Cyd")).unwrap();
         let retried = session.sync_pim(&pim_request("1", Some(add)), None);
@@ -7006,7 +7167,11 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
         );
         assert_eq!(session.pim_pending(CONTACTS_ID), 0);
         assert_eq!(
-            std::fs::read_dir(&book).unwrap().count(),
+            std::fs::read_dir(&book)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("vcf"))
+                .count(),
             3,
             "Add not applied"
         );
@@ -7110,7 +7275,7 @@ Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n",
         );
         let back = ics_from(&data, "r1", None);
         assert!(back.contains("RECURRENCE-ID:20261120T080000Z\r\nSUMMARY:Standup (moved)\r\nDTSTART:20261120T100000Z"), "{back}");
-        assert_eq!(vevents(&back).len(), 2);
+        assert_eq!(crate::pim::vevents(&back).len(), 2);
         assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
         assert!(wbxml::decode(&wbxml::encode(&data)).is_ok());
     }
@@ -9399,11 +9564,11 @@ DTSTART;TZID=Europe/Vienna:20261102T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             version: 161,
             grant: None,
         };
-        // Deterministic: a Sync waits while its collection's lock is held.
-        let lock = session
+        // Deterministic: a Sync waits while its collection's file lock is held.
+        let held = session
             .state
-            .collection_lock(&session.collection_path("Drafts"));
-        let held = lock.lock().unwrap();
+            .collection_lock(&session.collection_path("Drafts"))
+            .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let response = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -9417,7 +9582,6 @@ DTSTART;TZID=Europe/Vienna:20261102T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             drop(held);
             rx.recv().unwrap()
         });
-        drop(lock);
         let first = decoded(response).await;
         let mut key = collection(&first)
             .child_text("AirSync:SyncKey")
@@ -9462,10 +9626,6 @@ DTSTART;TZID=Europe/Vienna:20261102T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
                 .unwrap()
                 .to_owned();
         }
-        assert!(
-            session.state.collection_locks.lock().unwrap().len() <= 1,
-            "unheld locks are dropped"
-        );
     }
 
     #[tokio::test]
@@ -9828,15 +9988,27 @@ TEL;TYPE=FAX:+1000\r\nitem1.TEL;TYPE=WORK:+2000\r\nEND:VCARD\r\n";
             xml.child_text("Contacts:BusinessPhoneNumber"),
             Some("+2000")
         );
-        // #68: DayOfMonth / MonthOfYear / WeekOfMonth round-trip.
-        let yearly = recurrence_from("FREQ=YEARLY;BYMONTH=5;BYMONTHDAY=12").unwrap();
+        // #68: DayOfMonth / MonthOfYear / WeekOfMonth round-trip + Type 3/6.
+        let yearly = recurrence_from("FREQ=YEARLY;BYMONTH=5;BYMONTHDAY=12", None).unwrap();
+        assert_eq!(yearly.child_text("Calendar:Type"), Some("5"));
         assert_eq!(yearly.child_text("Calendar:MonthOfYear"), Some("5"));
         assert_eq!(yearly.child_text("Calendar:DayOfMonth"), Some("12"));
         let rrule = rrule_from(&yearly).unwrap();
         assert!(rrule.contains("BYMONTH=5") && rrule.contains("BYMONTHDAY=12"));
-        let nth = recurrence_from("FREQ=MONTHLY;BYDAY=2TU").unwrap();
+        let nth = recurrence_from("FREQ=MONTHLY;BYDAY=2TU", None).unwrap();
+        assert_eq!(nth.child_text("Calendar:Type"), Some("3"));
         assert_eq!(nth.child_text("Calendar:WeekOfMonth"), Some("2"));
         assert!(rrule_from(&nth).unwrap().contains("BYDAY=2TU"));
+        let ynth = recurrence_from("FREQ=YEARLY;BYMONTH=11;BYDAY=4TH", None).unwrap();
+        assert_eq!(ynth.child_text("Calendar:Type"), Some("6"));
+        let last_wd = Element::new("Calendar:Recurrence")
+            .with(Element::text("Calendar:Type", "3"))
+            .with(Element::text("Calendar:WeekOfMonth", "5"))
+            .with(Element::text("Calendar:DayOfWeek", "62"));
+        assert_eq!(
+            rrule_from(&last_wd).as_deref(),
+            Some("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1")
+        );
         // #69: Provision Status != "1" never persists policy_key.
         let root = tempfile::tempdir().unwrap();
         let first = decoded(provision(None, root.path(), root.path())).await;
@@ -9857,7 +10029,14 @@ TEL;TYPE=FAX:+1000\r\nitem1.TEL;TYPE=WORK:+2000\r\nEND:VCARD\r\n";
                     .with(Element::text("Provision:Status", "2")),
             ),
         );
-        let _ = provision(Some(&rejected), root.path(), root.path());
+        let rejected_res = decoded(provision(Some(&rejected), root.path(), root.path())).await;
+        assert_eq!(
+            rejected_res
+                .child("Provision:Policies")
+                .and_then(|p| p.child("Provision:Policy"))
+                .and_then(|p| p.child_text("Provision:Status")),
+            Some("2")
+        );
         assert!(!root.path().join("policy_key").exists());
         // #72: DURATION and all-day without DTEND compute real EndTime.
         let dur_ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n\

@@ -180,9 +180,12 @@ fn request(
     }
     let uid = crate::itip::event_value(&crate::itip::unfold(ics), "UID")?;
     let path = crate::itip::invite_path(dav_root, resource, ics, &[resource.to_owned()]).ok()?;
+    let col_dir = path.parent()?;
+    std::fs::create_dir_all(col_dir).ok()?;
+    let _col_lock = crate::dav_server::lock_collection(col_dir).ok()?;
     let decline = |reason: String| {
         // A booking moved onto a time it cannot have is given up.
-        crate::itip::file_invite(&path, ics, resource, "DECLINED").ok()?;
+        crate::itip::file_invite_unlocked(&path, ics, resource, "DECLINED").ok()?;
         Some(("DECLINED", Some(reason)))
     };
     let from = jiff::Timestamp::from_second(i64::try_from(now).ok()?).ok()?;
@@ -215,7 +218,37 @@ fn request(
                 })
                 .and_then(|until| crate::freebusy::zoned_instant_for(ics, "", until))
                 .is_some_and(|t| t >= to);
-            start_after || until_after
+            let count_after = event
+                .get("RRULE")
+                .filter(|(_, _, rule)| {
+                    rule.split(';').any(|p| {
+                        p.split_once('=')
+                            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("COUNT"))
+                    })
+                })
+                .is_some_and(|(_, _, rule)| {
+                    let Some((_, params, start_val)) = event.get("DTSTART") else {
+                        return false;
+                    };
+                    let Some((start, utc)) = crate::pim::parse_ics(start_val) else {
+                        return false;
+                    };
+                    match crate::pim::expand(rule, start, utc, &[], None, None) {
+                        Some(starts) => {
+                            starts.len() >= crate::pim::MAX_OCCURRENCES
+                                || starts.last().is_some_and(|&at| {
+                                    crate::freebusy::zoned_instant_for(
+                                        ics,
+                                        params,
+                                        &crate::pim::format_ics(at, utc),
+                                    )
+                                    .is_some_and(|t| t >= to)
+                                })
+                        }
+                        None => false,
+                    }
+                });
+            start_after || until_after || count_after
         });
     wanted.capped |= reaches_beyond;
     if let Some(reason) = incomplete(&wanted) {
@@ -238,8 +271,15 @@ fn request(
         .max()?
         .checked_add(day)
         .ok()?;
-    let taken =
-        crate::freebusy::owner_scan(dav_root, resource, first, last, Some(&uid), Mode::Booking)?;
+    let taken = match crate::freebusy::owner_scan(dav_root, resource, first, last, Some(&uid), Mode::Booking) {
+        Some(taken) => taken,
+        None => {
+            if path.exists() {
+                return None;
+            }
+            return decline(TOO_FULL.to_owned());
+        }
+    };
     if taken.capped {
         // Keep an existing valid booking on edits when the calendar is too full to recheck.
         if path.exists() {
@@ -256,7 +296,7 @@ fn request(
     });
     match conflict {
         None => {
-            crate::itip::file_invite(&path, ics, resource, "ACCEPTED").ok()?;
+            crate::itip::file_invite_unlocked(&path, ics, resource, "ACCEPTED").ok()?;
             Some(("ACCEPTED", None))
         }
         Some(taken) => {
@@ -275,9 +315,13 @@ fn cancel(dav_root: &Path, resource: &str, ics: &str) {
     // Only the organiser's own booking (invite_path checks the ORGANIZER).
     if let Ok(path) = crate::itip::invite_path(dav_root, resource, ics, &[resource.to_owned()])
         && path.exists()
-        && let Err(error) = crate::itip::cancel_at(&path, ics)
     {
-        eprintln!("rmail: resource {resource}: cancel not applied: {error}");
+        let _col_lock = path
+            .parent()
+            .and_then(|dir| crate::dav_server::lock_collection(dir).ok());
+        if let Err(error) = crate::itip::cancel_at_unlocked(&path, ics) {
+            eprintln!("rmail: resource {resource}: cancel not applied: {error}");
+        }
     }
 }
 
@@ -286,6 +330,40 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_793_000_000; // 2026-10-26
+
+    #[test]
+    fn count_bounded_multi_year_series_reaching_past_horizon_is_declined() {
+        let root = tempfile::tempdir().unwrap();
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n\
+UID:yearly-count\r\nSEQUENCE:1\r\nDTSTAMP:20261026T000000Z\r\n\
+DTSTART:20261102T090000Z\r\nDTEND:20261102T100000Z\r\n\
+RRULE:FREQ=YEARLY;INTERVAL=4;COUNT=3\r\n\
+ORGANIZER:mailto:alice@example.test\r\n\
+ATTENDEE;CUTYPE=ROOM:mailto:room@example.test\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let mail = crate::itip::compose(
+            "alice@example.test",
+            &["room@example.test".to_owned()],
+            crate::itip::Method::Request,
+            ics,
+            NOW,
+        );
+        let replies = book_submitted(
+            root.path(),
+            "alice@example.test",
+            |_| false,
+            &["room@example.test".to_owned()],
+            |r| r == "room@example.test",
+            &mail,
+            NOW,
+        );
+        assert_eq!(replies.len(), 1);
+        let text = String::from_utf8_lossy(&replies[0].reply);
+        assert!(text.contains("Subject: Declined:"), "{text}");
+        let cal = crate::itip::calendar_part(&replies[0].reply, crate::itip::Method::Reply)
+            .expect("reply calendar part");
+        assert!(cal.contains("PARTSTAT=DECLINED"), "{cal}");
+    }
 
     fn request_mail(uid: &str, organizer: &str, start: &str, end: &str, seq: u32) -> Vec<u8> {
         invite(uid, organizer, start, end, seq, "REQUEST", "")

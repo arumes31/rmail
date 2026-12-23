@@ -198,9 +198,16 @@ async fn legacy_redirect(State(state): State<Arc<DavState>>, request: Request) -
         Ok((address, _)) => address,
         Err(error) => return error.response(unauthorized),
     };
-    let shared = legacy_share_path(&state.root, path)
-        .filter(|(sharee, _)| *sharee == address)
-        .map(|(_, path)| path);
+    let path = request.uri().path().to_owned();
+    let root = state.root.clone();
+    let shared = tokio::task::spawn_blocking(move || {
+        legacy_share_path(&root, &path)
+            .filter(|(sharee, _)| *sharee == address)
+            .map(|(_, path)| path)
+    })
+    .await
+    .ok()
+    .flatten();
     redirect_to_dav(request.method(), request.uri(), shared)
 }
 
@@ -866,14 +873,21 @@ fn etag_matches(header: &str, current: Option<&str>) -> bool {
     header.split(',').any(|tag| strip_weak(tag) == current)
 }
 
-/// Serializes every share-list write in this process, so a read-modify-write
-/// ([`update_shares`]) never loses a concurrent change.
-static SHARES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type SharedCache = std::collections::HashMap<
+    (PathBuf, String, u8),
+    (std::time::Instant, Vec<(String, String, bool)>),
+>;
 
-fn shares_guard() -> std::sync::MutexGuard<'static, ()> {
-    SHARES_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+static SHARED_CACHE: std::sync::OnceLock<std::sync::Mutex<SharedCache>> = std::sync::OnceLock::new();
+
+fn shared_cache() -> &'static std::sync::Mutex<SharedCache> {
+    SHARED_CACHE.get_or_init(Default::default)
+}
+
+fn invalidate_shared_cache() {
+    if let Ok(mut cache) = shared_cache().lock() {
+        cache.clear();
+    }
 }
 
 /// Write the share list of `owner`'s collection (the owner only).
@@ -884,7 +898,8 @@ pub fn set_shares(
     collection: &str,
     list: &[Share],
 ) -> std::io::Result<()> {
-    let _guard = shares_guard();
+    let dir = root.join(owner).join(kind.dir()).join(collection);
+    let _guard = lock_collection(&dir)?;
     write_shares(root, owner, kind, collection, list)
 }
 
@@ -897,7 +912,8 @@ pub fn update_shares(
     collection: &str,
     change: impl FnOnce(&mut Vec<Share>),
 ) -> std::io::Result<()> {
-    let _guard = shares_guard();
+    let dir = root.join(owner).join(kind.dir()).join(collection);
+    let _guard = lock_collection(&dir)?;
     let mut list = read_shares(root, owner, kind, collection);
     change(&mut list);
     write_shares(root, owner, kind, collection, &list)
@@ -912,7 +928,9 @@ fn write_shares(
 ) -> std::io::Result<()> {
     let dir = root.join(owner).join(kind.dir()).join(collection);
     let bytes = serde_json::to_vec(list).map_err(|_| std::io::ErrorKind::InvalidData)?;
-    write_atomic(&dir, ".shares.json", &bytes)
+    write_atomic(&dir, ".shares.json", &bytes)?;
+    invalidate_shared_cache();
+    Ok(())
 }
 
 /// Replace `dir/name` atomically (the directory must exist).
@@ -989,8 +1007,17 @@ fn collections(state: &DavState, owner: &str, kind: Kind) -> Vec<String> {
     names
 }
 
-/// Calendars other users shared with `user`: (owner, collection, write).
-fn shared_with(state: &DavState, user: &str) -> Vec<(String, String, bool)> {
+/// Collections of `kind` other users shared with `user`: (owner, collection, write).
+fn shared_with(state: &DavState, user: &str, kind: Kind) -> Vec<(String, String, bool)> {
+    let kind_key = u8::from(kind == Kind::Contacts);
+    let cache_key = (state.root.clone(), user.to_ascii_lowercase(), kind_key);
+    let now = std::time::Instant::now();
+    if let Ok(cache) = shared_cache().lock()
+        && let Some((at, list)) = cache.get(&cache_key)
+        && now.duration_since(*at) < std::time::Duration::from_secs(15)
+    {
+        return list.clone();
+    }
     let mut found = Vec::new();
     let Ok(owners) = std::fs::read_dir(&state.root) else {
         return found;
@@ -1002,7 +1029,7 @@ fn shared_with(state: &DavState, user: &str) -> Vec<(String, String, bool)> {
         if owner_name == user || !segment_ok(&owner_name) {
             continue;
         }
-        let home = owner.path().join(Kind::Calendar.dir());
+        let home = owner.path().join(kind.dir());
         let Ok(read) = std::fs::read_dir(home) else {
             continue;
         };
@@ -1010,13 +1037,19 @@ fn shared_with(state: &DavState, user: &str) -> Vec<(String, String, bool)> {
             let Ok(name) = collection.file_name().into_string() else {
                 continue;
             };
-            if let Some(share) = shares(state, &owner_name, Kind::Calendar, &name)
+            if let Some(share) = shares(state, &owner_name, kind, &name)
                 .into_iter()
                 .find(|s| s.address.eq_ignore_ascii_case(user))
             {
                 found.push((owner_name.clone(), name, share.write));
             }
         }
+    }
+    if let Ok(mut cache) = shared_cache().lock() {
+        if cache.len() >= 1_000 {
+            cache.clear();
+        }
+        cache.insert(cache_key, (now, found.clone()));
     }
     found
 }
@@ -1110,11 +1143,47 @@ fn read_item(path: &Path, name: &str, budget: &mut u64) -> Result<Option<Vec<u8>
     Ok(Some(bytes))
 }
 
+type EtagCacheKey = (PathBuf, u64, Option<std::time::SystemTime>, Option<std::time::SystemTime>);
+static ETAG_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<EtagCacheKey, (String, bool)>>> =
+    std::sync::OnceLock::new();
+
+fn cached_etag(
+    dir: &Path,
+    legacy: Option<&LegacyState>,
+    legacy_stamp: Option<std::time::SystemTime>,
+    name: &str,
+    bytes: &[u8],
+) -> (String, bool) {
+    let path = dir.join(name);
+    let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    let key = (path, bytes.len() as u64, mtime, legacy_stamp);
+    let cache = ETAG_CACHE.get_or_init(Default::default);
+    if mtime.is_some()
+        && let Ok(map) = cache.lock()
+        && let Some(hit) = map.get(&key)
+    {
+        return hit.clone();
+    }
+    let result = served_etag(legacy, name, bytes);
+    if mtime.is_some()
+        && let Ok(mut map) = cache.lock()
+    {
+        if map.len() >= 50_000 {
+            map.clear();
+        }
+        map.insert(key, result.clone());
+    }
+    result
+}
+
 fn to_items(dir: &Path, read: Vec<(String, Vec<u8>)>) -> Vec<Item> {
     let legacy = read_legacy_state(dir);
+    let legacy_stamp = std::fs::metadata(dir.join(LEGACY_STATE_FILE))
+        .ok()
+        .and_then(|m| m.modified().ok());
     read.into_iter()
         .map(|(name, bytes)| {
-            let (etag, imported) = served_etag(legacy.as_ref(), &name, &bytes);
+            let (etag, imported) = cached_etag(dir, legacy.as_ref(), legacy_stamp, &name, &bytes);
             Item {
                 name,
                 etag,
@@ -1249,14 +1318,12 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
     let state2 = state.clone();
     match tokio::task::spawn_blocking(move || {
         let scheduled = scheduled_item(&state2, &user, &method, &target, &headers);
-        let old = scheduled
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok());
-        let response = dispatch(&state2, &user, &method, &target, &headers, &body);
+        let (response, locked_change) =
+            dispatch_with_change(&state2, &user, &method, &target, &headers, &body, scheduled.is_some());
         if let Some(path) = scheduled
             && response.status().is_success()
+            && let Some((old, new)) = locked_change
         {
-            let new = std::fs::read_to_string(&path).ok();
             schedule(&state2, &user, grant, &path, old.as_deref(), new.as_deref());
         }
         response
@@ -1268,6 +1335,9 @@ async fn handle(State(state): State<Arc<DavState>>, request: Request) -> Respons
     }
 }
 
+type LockedChange = Option<(Option<String>, Option<String>)>;
+
+#[cfg(test)]
 fn dispatch(
     state: &DavState,
     user: &str,
@@ -1276,6 +1346,19 @@ fn dispatch(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Response {
+    dispatch_with_change(state, user, method, target, headers, body, false).0
+}
+
+fn dispatch_with_change(
+    state: &DavState,
+    user: &str,
+    method: &Method,
+    target: &Target,
+    headers: &HeaderMap,
+    body: &Bytes,
+    capture_change: bool,
+) -> (Response, LockedChange) {
+    let plain = |r: Response| (r, None);
     let method = method.as_str();
     let depth_one = headers
         .get("depth")
@@ -1299,11 +1382,11 @@ fn dispatch(
                 Target::Root => "/dav/".to_owned(),
                 _ => principal,
             };
-            multistatus(&[prop_response(&href, &props)])
+            plain(multistatus(&[prop_response(&href, &props)]))
         }
         ("PROPFIND", Target::Home(kind, owner)) => {
             if owner != user {
-                return StatusCode::FORBIDDEN.into_response();
+                return plain(StatusCode::FORBIDDEN.into_response());
             }
             let home = format!("/dav/{}/{user}/", kind.dir());
             let mut responses = vec![prop_response(
@@ -1321,33 +1404,30 @@ fn dispatch(
                         None => over_limit_response(*kind, &href, &name),
                     });
                 }
-                if *kind == Kind::Calendar {
-                    for (owner, name, write) in shared_with(state, user) {
-                        let dir = state.collection_dir(&owner, Kind::Calendar, &name);
-                        let href = format!("/dav/calendars/{owner}/{name}/");
-                        let label = format!("{name} ({owner})");
-                        responses.push(match items(&dir, Kind::Calendar) {
-                            Some(list) => prop_response(
-                                &href,
-                                &collection_props(Kind::Calendar, &label, &list, write),
-                            ),
-                            None => over_limit_response(Kind::Calendar, &href, &label),
-                        });
-                    }
+                for (owner, name, write) in shared_with(state, user, *kind) {
+                    let dir = state.collection_dir(&owner, *kind, &name);
+                    let href = format!("/dav/{}/{owner}/{name}/", kind.dir());
+                    let label = format!("{name} ({owner})");
+                    responses.push(match items(&dir, *kind) {
+                        Some(list) => {
+                            prop_response(&href, &collection_props(*kind, &label, &list, write))
+                        }
+                        None => over_limit_response(*kind, &href, &label),
+                    });
                 }
             }
-            multistatus(&responses)
+            plain(multistatus(&responses))
         }
         ("PROPFIND", Target::Collection(kind, owner, name)) => {
             let Some(write) = access(state, user, owner, *kind, name) else {
-                return StatusCode::FORBIDDEN.into_response();
+                return plain(StatusCode::FORBIDDEN.into_response());
             };
             let dir = state.collection_dir(owner, *kind, name);
             if !dir.is_dir() {
-                return StatusCode::NOT_FOUND.into_response();
+                return plain(StatusCode::NOT_FOUND.into_response());
             }
             let Some(list) = items(&dir, *kind) else {
-                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+                return plain(StatusCode::INSUFFICIENT_STORAGE.into_response());
             };
             let href = format!("/dav/{}/{owner}/{name}/", kind.dir());
             let mut responses = vec![prop_response(
@@ -1362,24 +1442,24 @@ fn dispatch(
                     ));
                 }
             }
-            multistatus(&responses)
+            plain(multistatus(&responses))
         }
         ("REPORT", Target::Collection(kind, owner, name)) => {
             if access(state, user, owner, *kind, name).is_none() {
-                return StatusCode::FORBIDDEN.into_response();
+                return plain(StatusCode::FORBIDDEN.into_response());
             }
             let text = String::from_utf8_lossy(body);
             let Ok(query) = crate::dav::DavReportQuery::parse_xml(&text) else {
-                return StatusCode::BAD_REQUEST.into_response();
+                return plain(StatusCode::BAD_REQUEST.into_response());
             };
             let dir = state.collection_dir(owner, *kind, name);
             // Else a missing collection (e.g. an old share URL) reads as empty
             // and the client deletes its copy.
             if !dir.is_dir() {
-                return StatusCode::NOT_FOUND.into_response();
+                return plain(StatusCode::NOT_FOUND.into_response());
             }
             if let crate::dav::DavReportQuery::FreeBusyQuery(range) = &query {
-                return match kind {
+                return plain(match kind {
                     Kind::Calendar
                         if !crate::freebusy::rate_ok(user, std::time::Instant::now()) =>
                     {
@@ -1387,7 +1467,7 @@ fn dispatch(
                     }
                     Kind::Calendar => free_busy_report(&dir, range),
                     Kind::Contacts => StatusCode::FORBIDDEN.into_response(),
-                };
+                });
             }
             let names_of = |hrefs: &[String]| -> Vec<String> {
                 let mut seen = std::collections::BTreeSet::new();
@@ -1408,7 +1488,7 @@ fn dispatch(
                 _ => items(&dir, *kind),
             };
             let Some(list) = list else {
-                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+                return plain(StatusCode::INSUFFICIENT_STORAGE.into_response());
             };
             let base = format!("/dav/{}/{owner}/{name}/", kind.dir());
             let all = || list.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
@@ -1437,7 +1517,7 @@ fn dispatch(
                     let legacy = read_legacy_state(&dir);
                     match sync_changes(q.sync_token.as_deref(), &current, legacy.as_ref(), &list) {
                         Some(names) => (names, false, true),
-                        None => return invalid_sync_token(),
+                        None => return plain(invalid_sync_token()),
                     }
                 }
                 // Answered above.
@@ -1459,8 +1539,6 @@ fn dispatch(
                 }
             }
             if sync {
-                let mut response = multistatus(&responses);
-                // The token goes inside multistatus; rebuild with it appended.
                 let body = format!(
                     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<d:multistatus xmlns:d=\"DAV:\" \
 xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:card=\"urn:ietf:params:xml:ns:carddav\" \
@@ -1468,17 +1546,16 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
                     responses.concat(),
                     ctag(&list)
                 );
-                *response.body_mut() = axum::body::Body::from(body);
-                return response;
+                return (dav_response(StatusCode::MULTI_STATUS, body), None);
             }
-            multistatus(&responses)
+            plain(multistatus(&responses))
         }
         ("GET" | "HEAD", Target::Item(kind, owner, name, item)) => {
             if access(state, user, owner, *kind, name).is_none() {
-                return StatusCode::FORBIDDEN.into_response();
+                return plain(StatusCode::FORBIDDEN.into_response());
             }
             let dir = state.collection_dir(owner, *kind, name);
-            match std::fs::read(dir.join(item)) {
+            plain(match std::fs::read(dir.join(item)) {
                 Ok(bytes) => {
                     let etag = item_etag(&dir, item, &bytes);
                     let mut response = bytes.into_response();
@@ -1493,14 +1570,14 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
                     response
                 }
                 Err(_) => StatusCode::NOT_FOUND.into_response(),
-            }
+            })
         }
         ("PUT", Target::Item(kind, owner, name, item)) => {
             if access(state, user, owner, *kind, name) != Some(true) {
-                return StatusCode::FORBIDDEN.into_response();
+                return plain(StatusCode::FORBIDDEN.into_response());
             }
             if !has_extension(item, kind.extension()) {
-                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+                return plain(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response());
             }
             let marker = match kind {
                 Kind::Calendar => "BEGIN:VCALENDAR",
@@ -1510,20 +1587,21 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
                 .trim_start()
                 .starts_with(marker)
             {
-                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+                return plain(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response());
             }
             let dir = state.collection_dir(owner, *kind, name);
             if !dir.is_dir() {
-                return StatusCode::CONFLICT.into_response();
+                return plain(StatusCode::CONFLICT.into_response());
             }
             let Ok(_lock) = lock_collection(&dir) else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                return plain(StatusCode::INTERNAL_SERVER_ERROR.into_response());
             };
             let path = dir.join(item);
             let legacy = read_legacy_state(&dir);
-            let current = std::fs::read(&path)
-                .ok()
-                .map(|b| served_etag(legacy.as_ref(), item, &b).0);
+            let old_bytes = std::fs::read(&path).ok();
+            let current = old_bytes
+                .as_ref()
+                .map(|b| served_etag(legacy.as_ref(), item, b).0);
             let header_value = |name: &str| {
                 headers
                     .get(name)
@@ -1531,22 +1609,26 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
                     .map(str::trim)
             };
             if header_value("if-none-match") == Some("*") && current.is_some() {
-                return StatusCode::PRECONDITION_FAILED.into_response();
+                return plain(StatusCode::PRECONDITION_FAILED.into_response());
             }
             if let Some(expected) = header_value("if-match")
                 && !etag_matches(expected, current.as_deref())
             {
-                return StatusCode::PRECONDITION_FAILED.into_response();
+                return plain(StatusCode::PRECONDITION_FAILED.into_response());
             }
-            let old = current
-                .is_some()
-                .then(|| std::fs::metadata(&path).map_or(0, |m| m.len()));
-            if !Usage::of(&dir, kind.extension()).admit(old, body.len()) {
-                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+            let old_len = old_bytes.as_ref().map(|b| b.len() as u64);
+            if !Usage::of(&dir, kind.extension()).admit(old_len, body.len()) {
+                return plain(StatusCode::INSUFFICIENT_STORAGE.into_response());
             }
             if write_atomic(&dir, item, body).is_err() {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                return plain(StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
+            let change = capture_change.then(|| {
+                (
+                    old_bytes.and_then(|b| String::from_utf8(b).ok()),
+                    std::str::from_utf8(body).ok().map(str::to_owned),
+                )
+            });
             let mut response = if current.is_some() {
                 StatusCode::NO_CONTENT
             } else {
@@ -1556,54 +1638,62 @@ xmlns:cs=\"http://calendarserver.org/ns/\">\n{}<d:sync-token>{SYNC_PREFIX}{}</d:
             if let Ok(value) = HeaderValue::from_str(&served_etag(legacy.as_ref(), item, body).0) {
                 response.headers_mut().insert(header::ETAG, value);
             }
-            response
+            (response, change)
         }
         ("DELETE", Target::Item(kind, owner, name, item)) => {
             if access(state, user, owner, *kind, name) != Some(true) {
-                return StatusCode::FORBIDDEN.into_response();
+                return plain(StatusCode::FORBIDDEN.into_response());
             }
             let dir = state.collection_dir(owner, *kind, name);
+            if !dir.is_dir() {
+                return plain(StatusCode::NOT_FOUND.into_response());
+            }
             let Ok(_lock) = lock_collection(&dir) else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                return plain(StatusCode::INTERNAL_SERVER_ERROR.into_response());
             };
             let path = dir.join(item);
+            let old_bytes = std::fs::read(&path).ok();
             if let Some(expected) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
-                let current = std::fs::read(&path).ok().map(|b| item_etag(&dir, item, &b));
+                let current = old_bytes.as_ref().map(|b| item_etag(&dir, item, b));
                 if !etag_matches(expected, current.as_deref()) {
-                    return StatusCode::PRECONDITION_FAILED.into_response();
+                    return plain(StatusCode::PRECONDITION_FAILED.into_response());
                 }
             }
             match std::fs::remove_file(path) {
-                Ok(()) => StatusCode::NO_CONTENT.into_response(),
-                Err(_) => StatusCode::NOT_FOUND.into_response(),
+                Ok(()) => (
+                    StatusCode::NO_CONTENT.into_response(),
+                    capture_change
+                        .then(|| (old_bytes.and_then(|b| String::from_utf8(b).ok()), None)),
+                ),
+                Err(_) => plain(StatusCode::NOT_FOUND.into_response()),
             }
         }
         ("MKCALENDAR" | "MKCOL", Target::Collection(kind, owner, name)) => {
             if owner != user {
-                return StatusCode::FORBIDDEN.into_response();
+                return plain(StatusCode::FORBIDDEN.into_response());
             }
             if collections(state, user, *kind).len() >= MAX_COLLECTIONS {
-                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+                return plain(StatusCode::INSUFFICIENT_STORAGE.into_response());
             }
             let dir = state.collection_dir(owner, *kind, name);
             if dir.exists() {
-                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                return plain(StatusCode::METHOD_NOT_ALLOWED.into_response());
             }
-            match std::fs::create_dir_all(dir) {
+            plain(match std::fs::create_dir_all(dir) {
                 Ok(()) => StatusCode::CREATED.into_response(),
                 Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            }
+            })
         }
         ("DELETE", Target::Collection(kind, owner, name)) => {
             if owner != user || name == "default" {
-                return StatusCode::FORBIDDEN.into_response();
+                return plain(StatusCode::FORBIDDEN.into_response());
             }
-            match std::fs::remove_dir_all(state.collection_dir(owner, *kind, name)) {
+            plain(match std::fs::remove_dir_all(state.collection_dir(owner, *kind, name)) {
                 Ok(()) => StatusCode::NO_CONTENT.into_response(),
                 Err(_) => StatusCode::NOT_FOUND.into_response(),
-            }
+            })
         }
-        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        _ => plain(StatusCode::METHOD_NOT_ALLOWED.into_response()),
     }
 }
 
@@ -2109,7 +2199,7 @@ END:VEVENT\r\nEND:VCALENDAR\r\n";
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            shared_with(&state, "bob@x.test"),
+            shared_with(&state, "bob@x.test", Kind::Calendar),
             vec![("ann@x.test".to_owned(), "default".to_owned(), false)]
         );
         let bad = Bytes::from_static(b"not a calendar");

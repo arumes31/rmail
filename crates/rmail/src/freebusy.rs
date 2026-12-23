@@ -35,13 +35,44 @@ pub struct Busy {
 }
 
 /// A property's TZID parameter, case kept (custom VTIMEZONE ids).
-fn tzid(params: &str) -> Option<&str> {
+pub(crate) fn tzid_param(params: &str) -> Option<&str> {
     params.split(';').find_map(|p| {
         let (k, v) = p.split_once('=')?;
         k.trim()
             .eq_ignore_ascii_case("TZID")
             .then(|| v.trim().trim_matches('"'))
     })
+}
+
+fn tzid(params: &str) -> Option<&str> {
+    tzid_param(params)
+}
+
+/// Convert an `EXDATE` or `RECURRENCE-ID` value (with its own `TZID` or `Z`)
+/// into the master event's `Moment` coordinate system.
+pub(crate) fn normalize_master_moment(
+    text: &str,
+    params: &str,
+    value: &str,
+    master_utc: bool,
+    master_zone: Option<&jiff::tz::TimeZone>,
+) -> Option<crate::pim::Moment> {
+    let (m, m_utc) = crate::pim::parse_ics(value)?;
+    if m.1.is_none() {
+        return Some(m);
+    }
+    if m_utc == master_utc && (master_utc || tzid_param(params).is_none()) {
+        return Some(m);
+    }
+    let ts = zoned_instant_for(text, params, value)?;
+    let formatted = if master_utc {
+        crate::ical_tz::utc_value(ts)
+    } else if let Some(tz) = master_zone {
+        crate::ical_tz::local_in(ts, tz)
+    } else {
+        return Some(m);
+    };
+    crate::pim::parse_ics(&formatted).map(|(moment, _)| moment)
 }
 
 /// An iCalendar DURATION (`PT1H30M`, `P1D`, `-P1W`) in seconds.
@@ -113,12 +144,12 @@ fn scan_file(
 ) {
     use crate::pim::parse_ics;
     let events = crate::pim::vevents(text);
-    let overrides: Vec<(Option<String>, crate::pim::Moment, bool)> = events
+    let overrides: Vec<(Option<String>, String, String)> = events
         .iter()
         .filter_map(|e| {
             let uid = e.get("UID").map(|(_, _, v)| v.trim().to_owned());
-            let (m, utc) = parse_ics(&e.get("RECURRENCE-ID")?.2)?;
-            Some((uid, m, utc))
+            let (_, params, value) = e.get("RECURRENCE-ID")?;
+            Some((uid, params.clone(), value.clone()))
         })
         .collect();
     let day = |at: Timestamp, days: i64| {
@@ -182,28 +213,18 @@ fn scan_file(
         let starts = match rule {
             Some((_, _, rule)) => {
                 let event_uid = event.get("UID").map(|(_, _, v)| v.trim());
-                let to_master_moment = |m: crate::pim::Moment, m_utc: bool| {
-                    if m_utc == utc || m.1.is_none() || zone.is_none() {
-                        return Some(m);
-                    }
-                    let tz = zone.as_ref()?;
-                    let ts = moment_instant(m, m_utc, (!m_utc).then_some(tz))?;
-                    let value = if utc {
-                        crate::ical_tz::utc_value(ts)
-                    } else {
-                        crate::ical_tz::local_in(ts, tz)
-                    };
-                    parse_ics(&value).map(|(m, _)| m)
-                };
                 let mut excluded: Vec<crate::pim::Moment> = overrides
                     .iter()
                     .filter(|(uid, _, _)| uid.as_deref() == event_uid)
-                    .map(|(_, m, m_utc)| to_master_moment(*m, *m_utc).unwrap_or(*m))
+                    .filter_map(|(_, p, v)| {
+                        normalize_master_moment(text, p, v, utc, zone.as_ref())
+                            .or_else(|| parse_ics(v).map(|(m, _)| m))
+                    })
                     .collect();
-                for (_, _, list) in event.props.iter().filter(|(n, _, _)| n == "EXDATE") {
+                for (_, p, list) in event.props.iter().filter(|(n, _, _)| n == "EXDATE") {
                     excluded.extend(list.split(',').filter_map(|v| {
-                        let (m, m_utc) = parse_ics(v)?;
-                        Some(to_master_moment(m, m_utc).unwrap_or(m))
+                        normalize_master_moment(text, p, v, utc, zone.as_ref())
+                            .or_else(|| parse_ics(v).map(|(m, _)| m))
                     }));
                 }
                 // A day of slack each side for the zone, more for long events.
@@ -236,18 +257,6 @@ fn scan_file(
 fn rule_supported(rule: &str) -> bool {
     let day = time::Date::from_calendar_date(2000, time::Month::January, 3).ok();
     day.is_some_and(|d| crate::pim::expand(rule, (d, None), false, &[], None, Some(d)).is_some())
-}
-
-/// Whether a (not cancelled) series in `text` uses recurrence that
-/// [`crate::pim::expand`] cannot expand (see the module notes).
-pub fn unsupported_recurrence(text: &str) -> bool {
-    crate::pim::vevents(text).iter().any(|e| {
-        e.get("RECURRENCE-ID").is_none()
-            && e.get("STATUS")
-                .is_none_or(|(_, _, v)| !v.trim().eq_ignore_ascii_case("CANCELLED"))
-            && (e.get("RDATE").is_some()
-                || e.get("RRULE").is_some_and(|(_, _, r)| !rule_supported(r)))
-    })
 }
 
 /// The start of the series (or single event) in `text`, the first VEVENT
@@ -831,7 +840,17 @@ DTEND:20261110T100000Z
 RRULE:FREQ=MONTHLY;BYMONTHDAY=10,20
 END:VEVENT
 ");
-        assert!(unsupported_recurrence(&text));
+        let is_unsupported = |t: &str| {
+            scan(
+                [t],
+                at("20000101T000000Z"),
+                at("20000102T000000Z"),
+                None,
+                Mode::Booking,
+            )
+            .unsupported
+        };
+        assert!(is_unsupported(&text));
         let busy = texts_busy(
             [text.as_str()],
             at("20261101T000000Z"),
@@ -855,7 +874,7 @@ DTEND:20261110T100000Z
 END:VEVENT
 "
             ));
-            assert!(!unsupported_recurrence(&text), "{supported}");
+            assert!(!is_unsupported(&text), "{supported}");
         }
         for unsupported in [
             "RDATE:20261201T090000Z",
@@ -871,7 +890,7 @@ DTEND:20261110T100000Z
 END:VEVENT
 "
             ));
-            assert!(unsupported_recurrence(&text), "{unsupported}");
+            assert!(is_unsupported(&text), "{unsupported}");
         }
     }
 

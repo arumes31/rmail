@@ -175,7 +175,7 @@ pub(crate) fn lines(text: &str) -> Vec<(String, String, String)> {
 }
 
 /// Like [`lines`], values still escaped.
-fn raw_lines(text: &str) -> Vec<(String, String, String)> {
+pub(crate) fn raw_lines(text: &str) -> Vec<(String, String, String)> {
     crate::itip::unfold(text)
         .iter()
         .filter(|line| line.contains(':'))
@@ -1029,12 +1029,12 @@ pub(crate) fn expand(
 fn file_events(text: &str, owner: &str, file: &str, from: &str, to: &str) -> Vec<Value> {
     let day = |v: &str| parse_ics(&v.get(..10)?.replace('-', "")).map(|((d, _), _)| d);
     let events = vevents(text);
-    let overrides: Vec<(Option<String>, Moment)> = events
+    let overrides: Vec<(Option<String>, String, String)> = events
         .iter()
         .filter_map(|e| {
             let uid = e.get("UID").map(|(_, _, v)| v.trim().to_owned());
-            let (m, _) = parse_ics(&e.get("RECURRENCE-ID")?.2)?;
-            Some((uid, m))
+            let (_, params, value) = e.get("RECURRENCE-ID")?;
+            Some((uid, params.clone(), value.clone()))
         })
         .collect();
     // Overrides show the series' repeat, which editing changes.
@@ -1044,6 +1044,13 @@ fn file_events(text: &str, owner: &str, file: &str, from: &str, to: &str) -> Vec
         .map(|e| repeat_json(e.get("RRULE").map(|f| f.2.as_str())));
     let mut out = Vec::new();
     for event in &events {
+        if event.get("RECURRENCE-ID").is_some()
+            && event
+                .get("STATUS")
+                .is_some_and(|(_, _, v)| v.trim().eq_ignore_ascii_case("CANCELLED"))
+        {
+            continue;
+        }
         let Some(mut value) = event_value(event, owner, file) else {
             continue;
         };
@@ -1053,19 +1060,33 @@ fn file_events(text: &str, owner: &str, file: &str, from: &str, to: &str) -> Vec
         let rule = event
             .get("RRULE")
             .filter(|_| event.get("RECURRENCE-ID").is_none());
-        let start = event.get("DTSTART").and_then(|f| parse_ics(&f.2));
-        let (Some(rule), Some((start, utc))) = (rule, start) else {
+        let start = event
+            .get("DTSTART")
+            .and_then(|(_, params, v)| Some((params, parse_ics(v)?)));
+        let (Some(rule), Some((start_params, (start, utc)))) = (rule, start) else {
             out.push(value);
             continue;
+        };
+        let master_zone = if utc || start.1.is_none() {
+            None
+        } else {
+            crate::freebusy::tzid_param(start_params)
+                .and_then(|id| crate::ical_tz::file_zone(text, id))
         };
         let event_uid = event.get("UID").map(|(_, _, v)| v.trim());
         let mut excluded: Vec<Moment> = overrides
             .iter()
-            .filter(|(uid, _)| uid.as_deref() == event_uid)
-            .map(|(_, m)| *m)
+            .filter(|(uid, _, _)| uid.as_deref() == event_uid)
+            .filter_map(|(_, p, v)| {
+                crate::freebusy::normalize_master_moment(text, p, v, utc, master_zone.as_ref())
+                    .or_else(|| parse_ics(v).map(|(m, _)| m))
+            })
             .collect();
-        for (_, _, list) in event.props.iter().filter(|(n, _, _)| n == "EXDATE") {
-            excluded.extend(list.split(',').filter_map(|v| parse_ics(v).map(|(m, _)| m)));
+        for (_, p, list) in event.props.iter().filter(|(n, _, _)| n == "EXDATE") {
+            excluded.extend(list.split(',').filter_map(|v| {
+                crate::freebusy::normalize_master_moment(text, p, v, utc, master_zone.as_ref())
+                    .or_else(|| parse_ics(v).map(|(m, _)| m))
+            }));
         }
         let Some(starts) = expand(&rule.2, start, utc, &excluded, day(from), day(to)) else {
             out.push(value);
@@ -1326,20 +1347,21 @@ DTSTAMP:{}\r\nSUMMARY:{}\r\nDTSTART{kind}:{start}\r\n",
     }
     ics.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
     let ics = with_vtimezone(ics, &kind, &start);
-    let path = state.dir(&user, Kind::Calendar).join(format!("{uid}.ics"));
     let ics_bytes = ics.clone().into_bytes();
-    let dir = state.dir(&user, Kind::Calendar);
+    let state2 = state.clone();
     let written = tokio::task::spawn_blocking(move || {
+        let dir = state2.dir(&user, Kind::Calendar);
+        let path = dir.join(format!("{uid}.ics"));
         if !crate::dav_server::fits(&path, ics_bytes.len()) {
             return Err(StatusCode::INSUFFICIENT_STORAGE);
         }
         crate::util::write_atomic(&path, &ics_bytes, 0o600)
+            .map(|()| (path, uid))
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     })
     .await;
     match written {
-        Ok(Ok(())) => {
-            let path = dir.join(format!("{uid}.ics"));
+        Ok(Ok((path, uid))) => {
             state.schedule(&headers, &path, None, Some(&ics));
             (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response()
         }
@@ -1764,60 +1786,66 @@ async fn update_event(
     {
         return reply(StatusCode::BAD_REQUEST, "check the new time");
     }
-    let dir = state.dir(&user, Kind::Calendar);
-    let path = dir.join(format!("{uid}.ics"));
-    let _guard = dir
-        .is_dir()
-        .then(|| crate::dav_server::lock_collection(&dir).ok())
-        .flatten();
-    let Ok(mut updated) = std::fs::read_to_string(&path) else {
-        return reply(StatusCode::NOT_FOUND, "not found");
-    };
-    let old = updated.clone();
-    if let Some(reminder) = change.reminder {
-        let Some(text) = with_reminder(&updated, reminder) else {
-            return reply(StatusCode::BAD_REQUEST, "not an event");
+    let state2 = state.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let dir = state2.dir(&user, Kind::Calendar);
+        let path = dir.join(format!("{uid}.ics"));
+        let _guard = dir
+            .is_dir()
+            .then(|| crate::dav_server::lock_collection(&dir).ok())
+            .flatten();
+        let Ok(mut updated) = std::fs::read_to_string(&path) else {
+            return Err((StatusCode::NOT_FOUND, "not found"));
         };
-        updated = text;
-    }
-    if change.summary.is_some()
-        || change.location.is_some()
-        || change.description.is_some()
-        || change.shift_minutes.is_some()
-        || change.extend_minutes.is_some()
-    {
-        match edited_event(&updated, &change) {
-            Ok(text) => updated = text,
-            Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+        let old = updated.clone();
+        if let Some(reminder) = change.reminder {
+            let Some(text) = with_reminder(&updated, reminder) else {
+                return Err((StatusCode::BAD_REQUEST, "not an event"));
+            };
+            updated = text;
         }
-    }
-    if let Some(repeat) = &change.repeat {
-        let zone = match change.zone.as_deref() {
-            Some(zone) => match zoned(
-                zone,
-                change.start.as_deref().unwrap_or(""),
-                change.end.as_deref(),
-            ) {
-                Some(times) => Some(times),
-                None => return reply(StatusCode::BAD_REQUEST, "check the start time"),
-            },
-            None => None,
-        };
-        match changed_repeat(&updated, repeat, zone) {
-            Ok(text) => updated = text,
-            Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+        if change.summary.is_some()
+            || change.location.is_some()
+            || change.description.is_some()
+            || change.shift_minutes.is_some()
+            || change.extend_minutes.is_some()
+        {
+            match edited_event(&updated, &change) {
+                Ok(text) => updated = text,
+                Err(message) => return Err((StatusCode::BAD_REQUEST, message)),
+            }
         }
-    }
-    if !crate::dav_server::fits(&path, updated.len()) {
-        return reply(StatusCode::INSUFFICIENT_STORAGE, "the calendar is full");
-    }
-    // Unique fsynced temp renamed over the event: no cut-off or racing writes.
-    match crate::util::write_atomic(&path, updated.as_bytes(), 0o600) {
-        Ok(()) => {
-            // A meeting's attendees (and booked resources) follow the change.
+        if let Some(repeat) = &change.repeat {
+            let zone = match change.zone.as_deref() {
+                Some(zone) => match zoned(
+                    zone,
+                    change.start.as_deref().unwrap_or(""),
+                    change.end.as_deref(),
+                ) {
+                    Some(times) => Some(times),
+                    None => return Err((StatusCode::BAD_REQUEST, "check the start time")),
+                },
+                None => None,
+            };
+            match changed_repeat(&updated, repeat, zone) {
+                Ok(text) => updated = text,
+                Err(message) => return Err((StatusCode::BAD_REQUEST, message)),
+            }
+        }
+        if !crate::dav_server::fits(&path, updated.len()) {
+            return Err((StatusCode::INSUFFICIENT_STORAGE, "the calendar is full"));
+        }
+        crate::util::write_atomic(&path, updated.as_bytes(), 0o600)
+            .map(|()| (path, old, updated))
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"))
+    })
+    .await;
+    match result {
+        Ok(Ok((path, old, updated))) => {
             state.schedule(&headers, &path, Some(&old), Some(&updated));
             StatusCode::NO_CONTENT.into_response()
         }
+        Ok(Err((status, message))) => reply(status, message),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
     }
 }
@@ -1827,38 +1855,36 @@ async fn delete_event(
     headers: HeaderMap,
     UrlPath(uid): UrlPath<String>,
 ) -> Response {
+    let Some(user) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
     if !safe_uid(&uid) {
         return reply(StatusCode::BAD_REQUEST, "invalid id");
     }
-    let old = state.users.signed_in(&headers).and_then(|user| {
-        let path = state.dir(&user, Kind::Calendar).join(format!("{uid}.ics"));
-        Some((std::fs::read_to_string(&path).ok()?, path))
-    });
-    let response = remove(&state, &headers, Kind::Calendar, &uid, "ics");
-    if let Some((old, path)) = old
-        && response.status().is_success()
-    {
-        state.schedule(&headers, &path, Some(&old), None);
-    }
-    response
-}
-
-fn remove(
-    state: &PimState,
-    headers: &HeaderMap,
-    kind: Kind,
-    uid: &str,
-    extension: &str,
-) -> Response {
-    let Some(user) = state.users.signed_in(headers) else {
-        return reply(StatusCode::UNAUTHORIZED, "sign in first");
-    };
-    if !safe_uid(uid) {
-        return reply(StatusCode::BAD_REQUEST, "invalid id");
-    }
-    match std::fs::remove_file(state.dir(&user, kind).join(format!("{uid}.{extension}"))) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => reply(StatusCode::NOT_FOUND, "not found"),
+    let state2 = state.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let dir = state2.dir(&user, Kind::Calendar);
+        let _guard = dir
+            .is_dir()
+            .then(|| crate::dav_server::lock_collection(&dir).ok())
+            .flatten();
+        let path = dir.join(format!("{uid}.ics"));
+        let old = std::fs::read_to_string(&path).ok();
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok((path, old)),
+            Err(_) => Err((StatusCode::NOT_FOUND, "not found")),
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok((path, old))) => {
+            if let Some(old) = old {
+                state.schedule(&headers, &path, Some(&old), None);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Err((status, message))) => reply(status, message),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
     }
 }
 
@@ -1983,23 +2009,29 @@ async fn list_tasks(State(state): State<Arc<PimState>>, headers: HeaderMap) -> R
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    let Some(list) = files(&state.tasks_dir(&user), ".ics") else {
-        return reply(StatusCode::INSUFFICIENT_STORAGE, "tasks too large to show");
-    };
-    let mut tasks: Vec<Value> = list
-        .iter()
-        .filter_map(|(file, text)| task_json(text, file))
-        .collect();
-    // Open tasks first, then by due date (none last).
-    tasks.sort_by_key(|t| {
-        (
-            t["completed"].as_bool().unwrap_or(false),
-            t["due"]
-                .as_str()
-                .map_or_else(|| "~".to_owned(), str::to_owned),
-        )
-    });
-    Json(json!({ "tasks": tasks })).into_response()
+    let tasks = tokio::task::spawn_blocking(move || {
+        let list = files(&state.tasks_dir(&user), ".ics")?;
+        let mut tasks: Vec<Value> = list
+            .iter()
+            .filter_map(|(file, text)| task_json(text, file))
+            .collect();
+        // Open tasks first, then by due date (none last).
+        tasks.sort_by_key(|t| {
+            (
+                t["completed"].as_bool().unwrap_or(false),
+                t["due"]
+                    .as_str()
+                    .map_or_else(|| "~".to_owned(), str::to_owned),
+            )
+        });
+        Some(tasks)
+    })
+    .await;
+    match tasks {
+        Ok(Some(tasks)) => Json(json!({ "tasks": tasks })).into_response(),
+        Ok(None) => reply(StatusCode::INSUFFICIENT_STORAGE, "tasks too large to show"),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2290,14 +2322,6 @@ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
     .into_bytes()
 }
 
-/// Serialises read-modify-write of task files between webmail and the
-/// reminder sweep (CalDAV clients still write without it).
-static TASKS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn tasks_lock() -> std::sync::MutexGuard<'static, ()> {
-    TASKS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Reminders older than this when first seen (server was down) are skipped.
 const REMINDER_GRACE_SECS: i64 = 24 * 3600;
 
@@ -2336,8 +2360,8 @@ pub fn send_due_reminders(
             if path.extension().and_then(|e| e.to_str()) != Some("ics") {
                 continue;
             }
-            // Held from read to write so a webmail edit in between is not lost.
-            let guard = tasks_lock();
+            // Held from read to write across processes/CalDAV so edits are not lost.
+            let guard = crate::dav_server::lock_collection(&dir).ok();
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -2500,18 +2524,21 @@ async fn create_task(
         ),
         |ics, (name, line)| with_todo_property(&ics, name, line),
     );
-    let path = state.tasks_dir(&user).join(format!("{uid}.ics"));
     let written = tokio::task::spawn_blocking(move || {
+        let dir = state.tasks_dir(&user);
+        let path = dir.join(format!("{uid}.ics"));
+        let _guard = crate::dav_server::lock_collection(&dir)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if !crate::dav_server::fits(&path, ics.len()) {
             return Err(StatusCode::INSUFFICIENT_STORAGE);
         }
-        let _guard = tasks_lock();
         crate::util::write_atomic(&path, ics.as_bytes(), 0o600)
+            .map(|()| uid)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     })
     .await;
     match written {
-        Ok(Ok(())) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
+        Ok(Ok(uid)) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
         Ok(Err(StatusCode::INSUFFICIENT_STORAGE)) => {
             reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full")
         }
@@ -2576,19 +2603,29 @@ async fn complete_task(
             },
         ));
     }
-    let path = state.tasks_dir(&user).join(format!("{uid}.ics"));
-    let _guard = tasks_lock();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return reply(StatusCode::NOT_FOUND, "not found");
-    };
-    let out = properties.iter().fold(text, |text, (name, line)| {
-        with_todo_property(&text, name, line)
-    });
-    if !crate::dav_server::fits(&path, out.len()) {
-        return reply(StatusCode::INSUFFICIENT_STORAGE, "the task list is full");
-    }
-    match crate::util::write_atomic(&path, out.as_bytes(), 0o600) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+    let result = tokio::task::spawn_blocking(move || {
+        let dir = state.tasks_dir(&user);
+        let path = dir.join(format!("{uid}.ics"));
+        let _guard = dir
+            .is_dir()
+            .then(|| crate::dav_server::lock_collection(&dir).ok())
+            .flatten();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Err((StatusCode::NOT_FOUND, "not found"));
+        };
+        let out = properties.iter().fold(text, |text, (name, line)| {
+            with_todo_property(&text, name, line)
+        });
+        if !crate::dav_server::fits(&path, out.len()) {
+            return Err((StatusCode::INSUFFICIENT_STORAGE, "the task list is full"));
+        }
+        crate::util::write_atomic(&path, out.as_bytes(), 0o600)
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"))
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err((status, message))) => reply(status, message),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"),
     }
 }
@@ -2604,10 +2641,19 @@ async fn delete_task(
     if !safe_uid(&uid) {
         return reply(StatusCode::BAD_REQUEST, "invalid id");
     }
-    let _guard = tasks_lock();
-    match std::fs::remove_file(state.tasks_dir(&user).join(format!("{uid}.ics"))) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => reply(StatusCode::NOT_FOUND, "not found"),
+    let result = tokio::task::spawn_blocking(move || {
+        let dir = state.tasks_dir(&user);
+        let _guard = dir
+            .is_dir()
+            .then(|| crate::dav_server::lock_collection(&dir).ok())
+            .flatten();
+        std::fs::remove_file(dir.join(format!("{uid}.ics")))
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(_)) => reply(StatusCode::NOT_FOUND, "not found"),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "tasks unavailable"),
     }
 }
 
@@ -2622,7 +2668,10 @@ async fn get_shares(State(state): State<Arc<PimState>>, headers: HeaderMap) -> R
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    Json(json!({ "shares": shares_of(&state.dir(&user, Kind::Calendar)) })).into_response()
+    match tokio::task::spawn_blocking(move || shares_of(&state.dir(&user, Kind::Calendar))).await {
+        Ok(shares) => Json(json!({ "shares": shares })).into_response(),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2658,10 +2707,14 @@ async fn put_shares(
             write: s.write,
         })
         .collect();
-    state.dir(&user, Kind::Calendar);
-    match crate::dav_server::set_shares(&state.root, &user, Kind::Calendar, "default", &shares) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
+    match tokio::task::spawn_blocking(move || {
+        state.dir(&user, Kind::Calendar);
+        crate::dav_server::set_shares(&state.root, &user, Kind::Calendar, "default", &shares)
+    })
+    .await
+    {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        _ => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
     }
 }
 
@@ -2802,7 +2855,10 @@ async fn get_sharing(State(state): State<Arc<PimState>>, headers: HeaderMap) -> 
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    Json(json!({ "other_domains": crate::freebusy::opted_in(&state.root, &user) })).into_response()
+    match tokio::task::spawn_blocking(move || crate::freebusy::opted_in(&state.root, &user)).await {
+        Ok(opted_in) => Json(json!({ "other_domains": opted_in })).into_response(),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2818,9 +2874,13 @@ async fn put_sharing(
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    match crate::freebusy::set_opt_in(&state.root, &user, request.other_domains) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
+    match tokio::task::spawn_blocking(move || {
+        crate::freebusy::set_opt_in(&state.root, &user, request.other_domains)
+    })
+    .await
+    {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        _ => reply(StatusCode::SERVICE_UNAVAILABLE, "calendar unavailable"),
     }
 }
 
@@ -2828,8 +2888,8 @@ async fn list_contacts(State(state): State<Arc<PimState>>, headers: HeaderMap) -
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    let dir = state.dir(&user, Kind::Contacts);
     let contacts: Option<Vec<Value>> = tokio::task::spawn_blocking(move || {
+        let dir = state.dir(&user, Kind::Contacts);
         Some(
             files(&dir, ".vcf")?
                 .into_iter()
@@ -2898,7 +2958,7 @@ fn bare_name(name: &str) -> &str {
 
 /// Unescaped components of a structured value (`N`, `ADR`): split on
 /// unescaped semicolons.
-fn components(raw: &str) -> Vec<String> {
+pub(crate) fn components(raw: &str) -> Vec<String> {
     let mut parts = vec![String::new()];
     let mut chars = raw.chars();
     while let Some(c) = chars.next() {
@@ -3304,17 +3364,21 @@ async fn create_contact(
         &format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nEND:VCARD\r\n"),
         &[names.to_vec(), properties].concat(),
     );
-    let path = state.dir(&user, Kind::Contacts).join(format!("{uid}.vcf"));
     let written = tokio::task::spawn_blocking(move || {
+        let dir = state.dir(&user, Kind::Contacts);
+        let path = dir.join(format!("{uid}.vcf"));
+        let _guard = crate::dav_server::lock_collection(&dir)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if !crate::dav_server::fits(&path, vcf.len()) {
             return Err(StatusCode::INSUFFICIENT_STORAGE);
         }
         crate::util::write_atomic(&path, vcf.as_bytes(), 0o600)
+            .map(|()| uid)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     })
     .await;
     match written {
-        Ok(Ok(())) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
+        Ok(Ok(uid)) => (StatusCode::CREATED, Json(json!({ "uid": uid }))).into_response(),
         Ok(Err(StatusCode::INSUFFICIENT_STORAGE)) => {
             reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full")
         }
@@ -3327,7 +3391,26 @@ async fn delete_contact(
     headers: HeaderMap,
     UrlPath(uid): UrlPath<String>,
 ) -> Response {
-    remove(&state, &headers, Kind::Contacts, &uid, "vcf")
+    let Some(user) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
+    if !safe_uid(&uid) {
+        return reply(StatusCode::BAD_REQUEST, "invalid id");
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let dir = state.dir(&user, Kind::Contacts);
+        let _guard = dir
+            .is_dir()
+            .then(|| crate::dav_server::lock_collection(&dir).ok())
+            .flatten();
+        std::fs::remove_file(dir.join(format!("{uid}.vcf")))
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(_)) => reply(StatusCode::NOT_FOUND, "not found"),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"),
+    }
 }
 
 /// `card` with every `property` line replaced by `replacement` (may be empty),
@@ -3374,37 +3457,48 @@ async fn update_contact(
         Ok(properties) => properties,
         Err(message) => return reply(StatusCode::BAD_REQUEST, message),
     };
-    let path = state.dir(&user, Kind::Contacts).join(format!("{uid}.vcf"));
-    let Ok(card) = std::fs::read_to_string(&path) else {
-        return reply(StatusCode::NOT_FOUND, "not found");
-    };
-    if update.first.is_some() || update.last.is_some() {
-        let current = contact_json(&uid, &card);
-        let pick = |new: &Option<String>, key: &str| {
-            new.clone()
-                .unwrap_or_else(|| current[key].as_str().unwrap_or_default().to_owned())
+    let result = tokio::task::spawn_blocking(move || {
+        let dir = state.dir(&user, Kind::Contacts);
+        let path = dir.join(format!("{uid}.vcf"));
+        let _guard = dir
+            .is_dir()
+            .then(|| crate::dav_server::lock_collection(&dir).ok())
+            .flatten();
+        let Ok(card) = std::fs::read_to_string(&path) else {
+            return Err((StatusCode::NOT_FOUND, "not found"));
         };
-        let org = pick(&update.org, "org");
-        let fallback = if org.trim().is_empty() {
-            current["email"].as_str().unwrap_or_default().to_owned()
-        } else {
-            org
-        };
-        match name_properties(
-            &pick(&update.first, "first"),
-            &pick(&update.last, "last"),
-            &fallback,
-        ) {
-            Ok(names) => properties.extend(names),
-            Err(message) => return reply(StatusCode::BAD_REQUEST, message),
+        if update.first.is_some() || update.last.is_some() {
+            let current = contact_json(&uid, &card);
+            let pick = |new: &Option<String>, key: &str| {
+                new.clone()
+                    .unwrap_or_else(|| current[key].as_str().unwrap_or_default().to_owned())
+            };
+            let org = pick(&update.org, "org");
+            let fallback = if org.trim().is_empty() {
+                current["email"].as_str().unwrap_or_default().to_owned()
+            } else {
+                org
+            };
+            match name_properties(
+                &pick(&update.first, "first"),
+                &pick(&update.last, "last"),
+                &fallback,
+            ) {
+                Ok(names) => properties.extend(names),
+                Err(message) => return Err((StatusCode::BAD_REQUEST, message)),
+            }
         }
-    }
-    let card = with_properties(&card, &properties);
-    if !crate::dav_server::fits(&path, card.len()) {
-        return reply(StatusCode::INSUFFICIENT_STORAGE, "the address book is full");
-    }
-    match crate::util::write_atomic(&path, card.as_bytes(), 0o600) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        let card = with_properties(&card, &properties);
+        if !crate::dav_server::fits(&path, card.len()) {
+            return Err((StatusCode::INSUFFICIENT_STORAGE, "the address book is full"));
+        }
+        crate::util::write_atomic(&path, card.as_bytes(), 0o600)
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"))
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err((status, message))) => reply(status, message),
         Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, "contacts unavailable"),
     }
 }
@@ -3440,6 +3534,14 @@ fn import_card(card: &str) -> Option<(String, String)> {
     if card.len() > MAX_CARD_BYTES {
         return None;
     }
+    let raw_fields = raw_lines(card);
+    let get_raw = |name: &str| {
+        raw_fields
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, _, v)| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
     let fields = lines(card);
     let get = |name: &str| {
         fields
@@ -3448,12 +3550,14 @@ fn import_card(card: &str) -> Option<(String, String)> {
             .map(|(_, _, v)| v.trim().to_owned())
             .filter(|v| !v.is_empty())
     };
-    let name = get("N")
+    let name = get_raw("N")
         .map(|n| {
             // N is family;given;additional;prefix;suffix.
-            let parts: Vec<&str> = n.split(';').map(str::trim).collect();
-            let given = parts.get(1).copied().unwrap_or("");
-            format!("{given} {}", parts[0]).trim().to_owned()
+            let parts = components(&n);
+            let given = parts.get(1).map(String::as_str).unwrap_or("");
+            format!("{given} {}", parts.first().map(String::as_str).unwrap_or(""))
+                .trim()
+                .to_owned()
         })
         .filter(|n| !n.is_empty());
     let display = get("FN").or(name).or_else(|| get("EMAIL"))?;
@@ -3498,17 +3602,20 @@ async fn import_contacts(
             "choose a .vcf file with 1 to 5000 contacts",
         );
     }
-    let dir = state.dir(&user, Kind::Contacts);
     let counts = tokio::task::spawn_blocking(move || {
+        let dir = state.dir(&user, Kind::Contacts);
         let (mut imported, mut skipped) = (0usize, 0usize);
         let mut usage = crate::dav_server::Usage::of(&dir, "vcf");
         for card in cards {
-            let Some((uid, text)) = import_card(&card).filter(|(_, t)| usage.admit(None, t.len()))
-            else {
+            let Some((uid, text)) = import_card(&card) else {
                 skipped += 1;
                 continue;
             };
             let path = dir.join(format!("{uid}.vcf"));
+            if path.exists() || !usage.admit(None, text.len()) {
+                skipped += 1;
+                continue;
+            }
             // Importing the same file twice must not duplicate or overwrite.
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
@@ -3561,9 +3668,9 @@ async fn export_contacts(
     let Some(user) = state.users.signed_in(&headers) else {
         return reply(StatusCode::UNAUTHORIZED, "sign in first");
     };
-    let dir = state.dir(&user, Kind::Contacts);
     let group = query.group.filter(|g| !g.trim().is_empty());
     let text = tokio::task::spawn_blocking(move || {
+        let dir = state.dir(&user, Kind::Contacts);
         let mut out = String::new();
         for (_, card) in files(&dir, ".vcf")? {
             let in_group = group.as_deref().is_none_or(|wanted| {
@@ -3756,16 +3863,6 @@ TRIGGER;VALUE=DATE-TIME:{trigger}\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR\r\
                 serde_json::from_value(serde_json::json!({ "reminder": reminder })).unwrap();
             assert!(task_properties(&bad.extras).is_err(), "{reminder}");
         }
-    }
-
-    #[test]
-    fn tasks_lock_survives_a_panicking_holder() {
-        let _ = std::thread::spawn(|| {
-            let _guard = tasks_lock();
-            panic!("poison the lock");
-        })
-        .join();
-        drop(tasks_lock());
     }
 
     #[test]
@@ -4579,6 +4676,14 @@ DTEND;TZID=Europe/Vienna:20261102T110000\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEV
         let utc = SERIES
             .replace(";TZID=Europe/Vienna:20261102T090000", ":20261102T090000Z")
             .replace(";TZID=Europe/Vienna:20261102T091500", ":20261102T091500Z")
+            .replace(
+                "EXDATE;TZID=Europe/Vienna:20261109T090000",
+                "EXDATE;TZID=Europe/Vienna:20261109T100000",
+            )
+            .replace(
+                "RECURRENCE-ID;TZID=Europe/Vienna:20261116T090000",
+                "RECURRENCE-ID:20261116T090000Z",
+            )
             .replace("COUNT=3", "UNTIL=20261124T000000Z");
         let listed = file_events(&utc, "a", "w.ics", "2026-11-01", "2026-12-01");
         let starts: Vec<&str> = listed.iter().filter_map(|e| e["start"].as_str()).collect();
