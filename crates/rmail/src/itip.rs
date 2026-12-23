@@ -1281,9 +1281,9 @@ fn until_instant(until: &str, zone: Option<&str>) -> Option<jiff::Timestamp> {
 /// For a COUNT rule: (instances starting before `cut`, COUNT). DTSTART is
 /// the first; EXDATEs still count (RFC 5545), RDATEs do not. None for a
 /// rule this cannot count exactly.
-/// shortcut: only DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL, WKST and
-/// (weekly) plain BYDAY, cut within ~100 years; expand other BY* parts if
-/// clients send them.
+/// shortcut: only HOURLY (no BY*), DAILY/WEEKLY/MONTHLY/YEARLY with
+/// INTERVAL, WKST, BYMONTHDAY, (weekly) plain and (monthly) ordinal BYDAY,
+/// cut within ~100 years; expand other BY* parts if clients send them.
 fn count_before(
     rule: &str,
     start_params: &str,
@@ -1340,6 +1340,33 @@ fn count_before_simple(
         }
     }
     let count = count?;
+    if freq == "HOURLY" {
+        if days.is_some() || monthdays.is_some() || start.len() < 15 {
+            return None;
+        }
+        // Wall-clock hours in DTSTART's zone; a time the zone skips (DST)
+        // is no instance and does not count (RFC 5545 3.3.10).
+        let zone = param(start_params, "TZID").filter(|_| !start.ends_with('Z'));
+        let local = start.trim_end_matches('Z');
+        let mut before = 0u32;
+        // shortcut: ~11 years of hours at most; longer cuts are refused.
+        for n in 0..100_000i64 {
+            if before == count {
+                return Some((before, count));
+            }
+            let value = crate::ical_tz::shift_local(local, n * interval * 3600)?;
+            let at = crate::ical_tz::instant(&value, zone.as_deref())?;
+            if n > 0 && zone.is_some() && crate::ical_tz::local_value(at, zone.as_deref())? != value
+            {
+                continue;
+            }
+            if at >= cut {
+                return Some((before, count));
+            }
+            before += 1;
+        }
+        return None;
+    }
     let first = jiff::civil::Date::strptime("%Y%m%d", start.get(..8)?).ok()?;
     let time = start.get(8..)?;
     let pos = |code: &str| WEEK.iter().position(|w| *w == code);
@@ -1381,6 +1408,7 @@ fn count_before_simple(
         _ => None,
     };
     let days: Vec<usize> = match (freq.as_str(), days.as_deref(), &monthdays, &ord_byday) {
+        ("WEEKLY", None, Some(_), _) => return None,
         ("DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY", None, _, _) => vec![day_pos(first)],
         ("WEEKLY", Some(d), None, None) => {
             d.split(',').map(|c| pos(c.trim())).collect::<Option<_>>()?
@@ -1414,7 +1442,9 @@ fn count_before_simple(
         };
         let fits = n == 0
             || match freq.as_str() {
-                "DAILY" => n % interval == 0,
+                "DAILY" => {
+                    n % interval == 0 && monthdays.as_ref().is_none_or(|md| fits_monthday(date, md))
+                }
                 "WEEKLY" => days.contains(&day_pos(date)) && (n + lead) / 7 % interval == 0,
                 "MONTHLY" => {
                     months % interval == 0
@@ -2713,6 +2743,83 @@ mod tests {
             ),
             Some((2, 5))
         );
+        // Last Friday: 29 Jan, 26 Feb, 26 Mar 2027 before the 30th.
+        let cut_last = instant_of("", "20270330T000000Z", None).unwrap();
+        assert_eq!(
+            count_before(
+                "FREQ=MONTHLY;BYDAY=-1FR;COUNT=4",
+                "",
+                "20270129T090000Z",
+                cut_last
+            ),
+            Some((3, 4))
+        );
+        // Daily limited to the 1st and 15th: 1 Feb, 15 Feb, 1 Mar.
+        assert_eq!(
+            count_before(
+                "FREQ=DAILY;BYMONTHDAY=1,15;COUNT=6",
+                "",
+                "20270201T100000Z",
+                cut
+            ),
+            Some((3, 6))
+        );
+        // BYMONTHDAY is not allowed in a weekly rule (RFC 5545): not counted.
+        assert_eq!(
+            count_before(
+                "FREQ=WEEKLY;BYMONTHDAY=1;COUNT=3",
+                "",
+                "20270201T100000Z",
+                cut
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cut_series_counts_hourly() {
+        let utc = |v: &str| instant_of("", v, None).unwrap();
+        // Every two hours from 10:00: 10, 12, 14 before 15:00.
+        assert_eq!(
+            count_before(
+                "FREQ=HOURLY;INTERVAL=2;COUNT=10",
+                "",
+                "20270201T100000Z",
+                utc("20270201T150000Z")
+            ),
+            Some((3, 10))
+        );
+        // A series already over before the cut keeps its COUNT.
+        assert_eq!(
+            count_before(
+                "FREQ=HOURLY;COUNT=2",
+                "",
+                "20270201T100000Z",
+                utc("20270301T000000Z")
+            ),
+            Some((2, 2))
+        );
+        // Vienna skips 02:00 on 28 Mar 2027: 00, 01, 03 before 04:00 local.
+        let zone = ";TZID=Europe/Vienna";
+        assert_eq!(
+            count_before(
+                "FREQ=HOURLY;COUNT=10",
+                zone,
+                "20270328T000000",
+                instant_of(zone, "20270328T040000", None).unwrap()
+            ),
+            Some((3, 10))
+        );
+        // Other BY* parts in an hourly rule are not counted.
+        assert_eq!(
+            count_before(
+                "FREQ=HOURLY;BYHOUR=9,10;COUNT=4",
+                "",
+                "20270201T090000Z",
+                utc("20270203T000000Z")
+            ),
+            None
+        );
     }
 
     #[test]
@@ -3632,6 +3739,15 @@ RECURRENCE-ID;RANGE=THISANDFUTURE:20270531T100000Z\r\nEND:VEVENT\r\nEND:VCALENDA
         assert_eq!(
             rule(cut("FREQ=MONTHLY;BYDAY=1MO;COUNT=5", "20270315T100000Z")),
             "RRULE:FREQ=MONTHLY;BYDAY=1MO;COUNT=2"
+        );
+        assert_eq!(
+            rule(cut("FREQ=HOURLY;INTERVAL=2;COUNT=10", "20270201T150000Z")),
+            "RRULE:FREQ=HOURLY;INTERVAL=2;COUNT=3"
+        );
+        // An hourly series without COUNT ends a second before the cut.
+        assert_eq!(
+            rule(cut("FREQ=HOURLY", "20270201T130000Z")),
+            "RRULE:FREQ=HOURLY;UNTIL=20270201T125959Z"
         );
         // A rule this still cannot count is refused.
         assert!(cut("FREQ=YEARLY;BYSETPOS=-1;COUNT=5", "20270315T100000Z").is_none());
