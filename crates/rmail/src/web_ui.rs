@@ -5,7 +5,8 @@
 //! extra volume. The pages carry no data and no credentials: the admin center
 //! signs in through `/api/v1/admin/session` and calls the authenticated admin
 //! API (see `admin_api`) with a bearer token held only in page memory. The web
-//! client has no mailbox backend yet and shows a "not available" state.
+//! client signs in through `/api/v1/user/session` and uses the `/api/v1/user/`
+//! mail, calendar, contacts, tasks, and settings APIs.
 
 use axum::{
     Router,
@@ -145,6 +146,9 @@ static TAG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     for asset in [
+        WEB_HTML,
+        ADM_HTML,
+        QUARANTINE_HTML,
         BASE_CSS,
         ICONS_CSS,
         WEB_CSS,

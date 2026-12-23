@@ -69,7 +69,7 @@ pub async fn subscribe(
            SELECT 1 FROM rmail.webmail_push_subscriptions \
            WHERE address = $1 AND endpoint_hash = $4)",
     )
-    .bind(address)
+    .bind(&mailbox)
     .bind(sealed)
     .bind(MAX_DEVICES)
     .bind(hash)
@@ -223,8 +223,15 @@ fn push_headers(vapid: &crate::jmap::Vapid, contact: &str, endpoint: &str) -> Op
     ))
 }
 
-/// `(UIDVALIDITY, highest UID)` of the account's INBOX.
-fn inbox_mark(state: &WebmailState, address: &str) -> Option<(u32, u32)> {
+type SeenMark = (Option<Vec<std::time::SystemTime>>, (u32, u32));
+
+/// `(UIDVALIDITY, highest UID)` of the account's INBOX, skipped when the
+/// change token matches `previous`.
+fn inbox_mark(
+    state: &WebmailState,
+    address: &str,
+    previous: Option<&SeenMark>,
+) -> Option<SeenMark> {
     // Opening creates a missing Maildir: never for a deleted mailbox.
     let (user, domain) = address.split_once('@')?;
     let path = crate::user_mailbox::user_maildir_path(
@@ -239,10 +246,19 @@ fn inbox_mark(state: &WebmailState, address: &str) -> Option<(u32, u32)> {
         return None;
     }
     let mailbox = state.open_address(address).ok()?;
+    let token = mailbox.change_token("INBOX");
+    if let (Some(tok), Some((prev_tok, prev_mark))) = (&token, previous)
+        && prev_tok.as_ref() == Some(tok)
+    {
+        return Some((token, *prev_mark));
+    }
     let snapshot = mailbox.snapshot("INBOX").ok()??;
     Some((
-        snapshot.uid_validity,
-        snapshot.messages.last().map_or(0, |m| m.uid),
+        token,
+        (
+            snapshot.uid_validity,
+            snapshot.messages.last().map_or(0, |m| m.uid),
+        ),
     ))
 }
 
@@ -264,18 +280,18 @@ impl WebmailState {
                         state.authserv.as_deref().unwrap_or("localhost")
                     )
                 });
-            let mut vapid = None;
             let slots = Arc::new(tokio::sync::Semaphore::new(MAX_POSTS));
-            // Per address: the INBOX mark last seen (none yet: no push).
-            let mut seen: HashMap<String, (u32, u32)> = HashMap::new();
+            // Per address: `(change_token, (UIDVALIDITY, highest UID))` last seen.
+            let mut seen: HashMap<String, SeenMark> = HashMap::new();
             let mut tick = tokio::time::interval(POLL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                if vapid.is_none() {
-                    vapid = crate::jmap::load_vapid(&pool).await.ok();
-                }
-                let Some(vapid) = vapid.as_ref() else {
+                let Ok(vapid) = state
+                    .vapid
+                    .get_or_try_init(|| crate::jmap::load_vapid(&pool))
+                    .await
+                else {
                     continue;
                 };
                 // Only enabled mailboxes with storage (as for shared mailboxes).
@@ -291,26 +307,40 @@ impl WebmailState {
                 };
                 seen.retain(|address, _| addresses.contains(address));
                 for address in addresses {
-                    let (inner, who) = (state.clone(), address.clone());
-                    let Ok(Some(mark)) =
-                        tokio::task::spawn_blocking(move || inbox_mark(&inner, &who)).await
+                    let prev = seen.get(&address).cloned();
+                    let (inner, who, prev_for_worker) = (state.clone(), address.clone(), prev.clone());
+                    let Ok(Some((token, mark))) = tokio::task::spawn_blocking(move || {
+                        inbox_mark(&inner, &who, prev_for_worker.as_ref())
+                    })
+                    .await
                     else {
                         continue;
                     };
-                    let before = seen.insert(address.clone(), mark);
                     let new_mail =
-                        before.is_some_and(|(validity, uid)| validity == mark.0 && mark.1 > uid);
+                        prev.is_some_and(|(_, (validity, uid))| validity == mark.0 && mark.1 > uid);
                     if !new_mail {
+                        seen.insert(address, (token, mark));
                         continue;
                     }
-                    // Acquire a slot before claiming/spawning so slow push services
-                    // never queue unbounded tasks past the cooldown.
-                    if slots.available_permits() == 0 {
+                    // Acquire a slot before claiming or advancing `seen` so slow push
+                    // services never drop notifications or burn device cooldowns.
+                    let Ok(first_slot) = slots.clone().try_acquire_owned() else {
                         continue;
-                    }
+                    };
+                    seen.insert(address.clone(), (token, mark));
+                    let mut first_slot = Some(first_slot);
                     for endpoint in claim(&pool, &address).await.unwrap_or_default() {
-                        let Ok(slot) = slots.clone().try_acquire_owned() else {
-                            break;
+                        let slot = match first_slot.take() {
+                            Some(slot) => slot,
+                            None => match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                slots.clone().acquire_owned(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(slot)) => slot,
+                                _ => break,
+                            },
                         };
                         let Some(headers) = push_headers(vapid, &contact, &endpoint) else {
                             continue;
@@ -344,7 +374,12 @@ pub(super) async fn push_key(
     let Some(pool) = &state.pool else {
         return Json(json!({ "key": null, "registered": false })).into_response();
     };
-    let key = crate::jmap::load_vapid(pool).await.ok().map(|v| v.public);
+    let key = state
+        .vapid
+        .get_or_try_init(|| crate::jmap::load_vapid(pool))
+        .await
+        .ok()
+        .map(|v| v.public.clone());
     let registered = match &query.endpoint {
         Some(endpoint) => registered(pool, &address, endpoint).await.unwrap_or(false),
         None => false,
@@ -399,6 +434,43 @@ pub(super) async fn push_subscribe(
             "the push address must be an https:// URL",
         );
     };
+    // Enforce per-account cap and hourly rate limit before DNS in vet_url().
+    const MAX_CREATES_PER_HOUR: u32 = 20;
+    static CREATES: std::sync::Mutex<std::collections::BTreeMap<String, (u64, u32)>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let now = crate::util::unix_now();
+    let allowed = {
+        let mut counts = CREATES.lock().unwrap_or_else(|e| e.into_inner());
+        counts.retain(|_, (start, _)| now < *start + 3600);
+        if counts.len() >= 10_000 {
+            false
+        } else {
+            let (_, used) = counts
+                .entry(address.to_ascii_lowercase())
+                .or_insert((now, 0));
+            *used += 1;
+            *used <= MAX_CREATES_PER_HOUR
+        }
+    };
+    if !allowed {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many notification registrations; try again later",
+        );
+    }
+    let existing: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rmail.webmail_push_subscriptions WHERE address = $1",
+    )
+    .bind(address.to_ascii_lowercase())
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    if existing >= MAX_DEVICES && !registered(pool, &address, &request.endpoint).await.unwrap_or(false) {
+        return reply(
+            StatusCode::CONFLICT,
+            "notifications are already on for 10 browsers; turn one off first",
+        );
+    }
     if crate::jmap::vet_url(&url).await.is_err() {
         return reply(
             StatusCode::BAD_REQUEST,

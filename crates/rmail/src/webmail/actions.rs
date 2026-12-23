@@ -92,6 +92,19 @@ pub(crate) fn move_and_learn(
     uids: &[u32],
     to: &str,
 ) -> Result<(usize, Vec<u32>), MailboxError> {
+    move_and_learn_opts(mailbox, learner, from, uids, to, true)
+}
+
+/// Like [`move_and_learn`], skipping the target (and source, when not learning)
+/// folder snapshots when `collect_landed` is false.
+pub(crate) fn move_and_learn_opts(
+    mailbox: &mut UserMailbox,
+    learner: Option<&crate::spam_learn::Learner>,
+    from: &str,
+    uids: &[u32],
+    to: &str,
+    collect_landed: bool,
+) -> Result<(usize, Vec<u32>), MailboxError> {
     let class = learner.and_then(|_| crate::spam_learn::learn_class(from, to));
     let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
     const MAX_LEARN_MESSAGE_BYTES: u64 = 4 * 1024 * 1024;
@@ -100,13 +113,17 @@ pub(crate) fn move_and_learn(
     let mut learned_bytes = 0u64;
     // A move keeps the file's unique name: that finds the messages in `to` again.
     let mut names = std::collections::HashSet::new();
-    if let Some(snapshot) = mailbox.snapshot(from)? {
+    if (class.is_some() || collect_landed)
+        && let Some(snapshot) = mailbox.snapshot(from)?
+    {
         for mut message in snapshot
             .messages
             .into_iter()
             .filter(|m| wanted.contains(&m.uid))
         {
-            names.extend(message.source.as_deref().and_then(maildir_unique));
+            if collect_landed {
+                names.extend(message.source.as_deref().and_then(maildir_unique));
+            }
             if let Some(spam) = class
                 && message.size <= MAX_LEARN_MESSAGE_BYTES
                 && learned_bytes.saturating_add(message.size) <= MAX_LEARN_TOTAL_BYTES
@@ -122,6 +139,9 @@ pub(crate) fn move_and_learn(
         for (spam, raw) in bodies {
             learner.offer(mailbox.login().unwrap_or("?"), spam, &raw);
         }
+    }
+    if !collect_landed {
+        return Ok((moved.len(), Vec::new()));
     }
     // Best effort: the move is done; without the lookup there is just no Undo.
     // shortcut: lists the whole target folder; record the names in copy() if moves get slow.

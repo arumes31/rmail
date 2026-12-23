@@ -214,7 +214,10 @@ pub(crate) fn settings_script(settings: &MailSettings) -> Result<String, &'stati
             )
         };
         let target = rule.target.trim();
-        let folder_ok = !target.is_empty() && target.len() <= 128 && !target.contains(['/', '\\']);
+        let folder_ok = !target.is_empty()
+            && target.len() <= 128
+            && !target.contains(['/', '\\'])
+            && !target.chars().any(char::is_control);
         let action = match rule.action.as_str() {
             "move" if folder_ok => {
                 fileinto = true;

@@ -106,12 +106,6 @@ impl Blobs {
             .find(|blob| blob.account == account && blob.id == id && blob.expires > now)
             .map(|blob| (blob.media_type.clone(), blob.bytes.clone()))
     }
-
-    /// Forget `account`'s blob `id` (no-op for other ids).
-    pub(super) fn remove(&self, account: &str, id: &str) {
-        self.lock()
-            .retain(|blob| !(blob.account == account && blob.id == id));
-    }
 }
 
 /// The upload's `Content-Type` when it is a plain media type.

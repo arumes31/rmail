@@ -96,9 +96,17 @@ padding-top:8px;margin-bottom:16px\">{FORWARD_MARKER}<br>{}</div>",
     let original = super::prefs::sanitize_forwarded_html(original);
     // ASCII lowercasing keeps byte offsets, so positions map back to `original`.
     let lower = original.to_ascii_lowercase();
-    let body_end = lower
-        .find("<body")
-        .and_then(|start| lower[start..].find('>').map(|end| start + end + 1));
+    let mut at = 0;
+    let mut body_end = None;
+    while let Some(rel) = lower[at..].find("<body") {
+        let start = at + rel;
+        let next = lower.as_bytes().get(start + 5).copied();
+        if matches!(next, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            body_end = super::prefs::scan_attributes(&original, &lower, start + 5, |_, _| {});
+            break;
+        }
+        at = start + 5;
+    }
     Some(match body_end {
         Some(at) => format!("{}{block}{}", &original[..at], &original[at..]),
         None => format!("{block}{original}"),
@@ -134,7 +142,10 @@ pub(super) async fn add_forwarded(
                         cid: None,
                     });
                 }
-            } else if part.content_id.is_some() && part.media_type.starts_with("image/") {
+            } else if part.content_id.is_some()
+                && part.media_type.starts_with("image/")
+                && !part.media_type.eq_ignore_ascii_case("image/svg+xml")
+            {
                 inline_bytes = inline_bytes.saturating_add(part.body.len());
                 if inline_bytes <= MAX_INLINE_IMAGE_BYTES {
                     inline.push(part);
@@ -377,6 +388,7 @@ pub(crate) fn compose(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".@_-".contains(&b))
             || !media_type.starts_with("image/")
+            || media_type.eq_ignore_ascii_case("image/svg+xml")
         {
             return Err("an inline image could not be read");
         }

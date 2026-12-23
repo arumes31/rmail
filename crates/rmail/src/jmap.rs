@@ -358,12 +358,58 @@ fn parse_request(body: &[u8]) -> Result<Request, Response> {
     })
 }
 
+enum RefError {
+    Bad,
+    TooLarge,
+}
+
+fn charge_value(value: &Value, budget: &mut usize) -> bool {
+    let cost = match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(items) => {
+            if *budget < 2 {
+                return false;
+            }
+            *budget -= 2;
+            for item in items {
+                if !charge_value(item, budget) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        Value::Object(map) => {
+            if *budget < 2 {
+                return false;
+            }
+            *budget -= 2;
+            for (k, v) in map {
+                let key_cost = k.len().saturating_add(4);
+                if *budget < key_cost || !charge_value(v, budget) {
+                    return false;
+                }
+                *budget -= key_cost;
+            }
+            return true;
+        }
+    };
+    if *budget < cost {
+        return false;
+    }
+    *budget -= cost;
+    true
+}
+
 /// Replace `#name` arguments with the referenced earlier results (RFC 8620 3.7).
 fn resolve_references(
     args: Map<String, Value>,
     responses: &[Value],
 ) -> Result<Map<String, Value>, Value> {
     let mut out = Map::with_capacity(args.len());
+    let mut budget = MAX_SIZE_RESPONSE;
     for (key, value) in args.iter() {
         let Some(name) = key.strip_prefix('#') else {
             continue;
@@ -377,15 +423,19 @@ fn resolve_references(
                 &format!("bad reference in #{name}"),
             )
         };
+        let too_large = || error("requestTooLarge", "result reference exceeds response limit");
         let reference = value.as_object().ok_or_else(bad)?;
         let field = |key: &str| reference.get(key).and_then(Value::as_str).ok_or_else(bad);
         let (result_of, method, path) = (field("resultOf")?, field("name")?, field("path")?);
         let source = responses
             .iter()
-            .find(|response| response[2] == result_of)
-            .filter(|response| response[0] == method)
+            .find(|response| response[2] == result_of && response[0] == method)
             .ok_or_else(bad)?;
-        out.insert(name.to_owned(), pointer(&source[1], path).ok_or_else(bad)?);
+        let resolved = pointer_budget(&source[1], path, &mut budget).map_err(|err| match err {
+            RefError::Bad => bad(),
+            RefError::TooLarge => too_large(),
+        })?;
+        out.insert(name.to_owned(), resolved);
     }
     for (key, value) in args {
         if !key.starts_with('#') {
@@ -396,36 +446,57 @@ fn resolve_references(
 }
 
 /// JSON Pointer with JMAP's `*`: map over an array, flattening array results.
-fn pointer(value: &Value, path: &str) -> Option<Value> {
+fn pointer_budget(value: &Value, path: &str, budget: &mut usize) -> Result<Value, RefError> {
     if path.is_empty() {
-        return Some(value.clone());
+        if !charge_value(value, budget) {
+            return Err(RefError::TooLarge);
+        }
+        return Ok(value.clone());
     }
     let tokens: Vec<String> = path
-        .strip_prefix('/')?
+        .strip_prefix('/')
+        .ok_or(RefError::Bad)?
         .split('/')
         .map(|token| token.replace("~1", "/").replace("~0", "~"))
         .collect();
-    walk(value, &tokens)
+    walk_budget(value, &tokens, budget)
 }
 
-fn walk(value: &Value, tokens: &[String]) -> Option<Value> {
+fn walk_budget(value: &Value, tokens: &[String], budget: &mut usize) -> Result<Value, RefError> {
     let Some((token, rest)) = tokens.split_first() else {
-        return Some(value.clone());
+        if !charge_value(value, budget) {
+            return Err(RefError::TooLarge);
+        }
+        return Ok(value.clone());
     };
     match value {
         Value::Array(items) if token == "*" => {
             let mut out = Vec::new();
             for item in items {
-                match walk(item, rest)? {
+                match walk_budget(item, rest, budget)? {
                     Value::Array(inner) => out.extend(inner),
                     other => out.push(other),
                 }
             }
-            Some(Value::Array(out))
+            Ok(Value::Array(out))
         }
-        Value::Array(items) => walk(items.get(token.parse::<usize>().ok()?)?, rest),
-        Value::Object(map) => walk(map.get(token)?, rest),
-        _ => None,
+        Value::Array(items) => walk_budget(
+            items
+                .get(token.parse::<usize>().map_err(|_| RefError::Bad)?)
+                .ok_or(RefError::Bad)?,
+            rest,
+            budget,
+        ),
+        Value::Object(map) => walk_budget(map.get(token).ok_or(RefError::Bad)?, rest, budget),
+        _ => Err(RefError::Bad),
+    }
+}
+
+pub(super) fn or_null(map: Map<String, Value>) -> Value {
+    if map.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(map)
     }
 }
 

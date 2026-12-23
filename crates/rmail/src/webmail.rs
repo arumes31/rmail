@@ -121,7 +121,7 @@ mod snooze;
 pub(crate) use account::identity_list;
 use account::*;
 use actions::*;
-pub(crate) use actions::{maildir_unique, move_and_learn};
+pub(crate) use actions::{maildir_unique, move_and_learn, move_and_learn_opts};
 use compose::*;
 pub(crate) use compose::{
     DraftFile, MAX_ATTACHMENT_BYTES, PhoneDraft, SendRequest, Upload, base64_lines, compose,
@@ -174,6 +174,10 @@ pub struct WebmailState {
     searches: BodySlots,
     /// Each account's running search: a new one stops it ([`list::SearchRun`]).
     search_runs: list::SearchRuns,
+    /// Concurrent attachment ZIP / raw `.eml` downloads.
+    downloads: BodySlots,
+    /// Cached VAPID keypair for Web Push notifications.
+    vapid: tokio::sync::OnceCell<crate::jmap::Vapid>,
     /// Accounts with an open change stream (`mail/events`), one entry each.
     event_streams: std::sync::Mutex<Vec<String>>,
 }
@@ -196,6 +200,8 @@ impl WebmailState {
             queue: std::sync::OnceLock::new(),
             searches: BodySlots::new(4, 1),
             search_runs: std::sync::Mutex::default(),
+            downloads: BodySlots::new(8, 2),
+            vapid: tokio::sync::OnceCell::const_new(),
             event_streams: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -697,6 +703,19 @@ mod tests {
     #[test]
     fn remote_images_are_detected_and_view_links_verify() {
         assert!(has_remote_images(r#"<img SRC="https://t.example/p.gif">"#));
+        assert!(has_remote_images(
+            r#"<td background='https://x.example/bg.png'>"#
+        ));
+        assert!(has_remote_images(
+            r#"<img srcset="data:image/gif;base64,AA== 1x, https://cdn.example/hi.png 2x">"#
+        ));
+        assert!(has_remote_images(
+            r#"<video poster="https://cdn.example/p.jpg"></video>"#
+        ));
+        assert!(has_remote_images(r#"<img src = "//cdn.example/p.png">"#));
+        assert!(has_remote_images(
+            r#"<td style="background:url( https://x.example/b.png )">"#
+        ));
         assert!(has_remote_images(
             r#"<td style="background:url('http://x.example/b.png')">"#
         ));

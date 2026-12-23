@@ -50,15 +50,12 @@ pub(super) fn attached_message(raw: &[u8]) -> Value {
 
 /// One message with its content loaded, or 404.
 pub(super) fn load(mailbox: &UserMailbox, folder: &str, uid: u32) -> Result<Message, Response> {
-    let snapshot = mailbox
-        .snapshot(folder)
-        .map_err(mailbox_error)?
-        .ok_or_else(|| mailbox_error(MailboxError::NotFound))?;
-    let mut message = snapshot
-        .messages
-        .into_iter()
-        .find(|m| m.uid == uid)
-        .ok_or_else(|| reply(StatusCode::NOT_FOUND, "no such message"))?;
+    let Some(mut message) = mailbox.message_by_uid(folder, uid).map_err(mailbox_error)? else {
+        if mailbox.uid_validity(folder).map_err(mailbox_error)?.is_none() {
+            return Err(mailbox_error(MailboxError::NotFound));
+        }
+        return Err(reply(StatusCode::NOT_FOUND, "no such message"));
+    };
     mailbox
         .load_body(folder, &mut message)
         .map_err(mailbox_error)?;
@@ -266,21 +263,74 @@ pub(super) fn view_link(session: &str, address: &str, folder: &str, uid: u32) ->
     ))
 }
 
-/// `src`/`background`/`url(...)` pointing at http(s): images the formatted
-/// view blocks until the reader asks for them.
+fn is_remote_url(value: &str) -> bool {
+    let bytes = value
+        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+        .as_bytes();
+    bytes.starts_with(b"//")
+        || bytes
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || bytes
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+}
+
+/// `src`/`srcset`/`background`/`poster`/`url(...)` pointing at http(s) or
+/// protocol-relative URLs: images the formatted view blocks until requested.
 pub(super) fn has_remote_images(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
-    [
-        "src=\"http",
-        "src='http",
-        "src=http",
-        "background=\"http",
-        "url(http",
-        "url(\"http",
-        "url('http",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    let bytes = lower.as_bytes();
+    let mut found = false;
+    let mut i = 0;
+    while i < bytes.len() && !found {
+        if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+                j += 1;
+            }
+            if let Some(after) = scan_attributes(html, &lower, j, |attr, value| {
+                if found {
+                    return;
+                }
+                match attr {
+                    "src" | "background" | "poster" => found = is_remote_url(value),
+                    "srcset" => {
+                        found = value.split(',').any(|entry| {
+                            entry
+                                .split_ascii_whitespace()
+                                .next()
+                                .is_some_and(is_remote_url)
+                        });
+                    }
+                    _ => {}
+                }
+            }) {
+                i = after;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if found {
+        return true;
+    }
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("url(") {
+        let mut after = rest[pos + 4..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if let Some(stripped) = after
+            .strip_prefix('"')
+            .or_else(|| after.strip_prefix('\''))
+        {
+            after = stripped.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        }
+        if after.starts_with("http://") || after.starts_with("https://") || after.starts_with("//")
+        {
+            return true;
+        }
+        rest = &rest[pos + 4..];
+    }
+    false
 }
 
 #[derive(Deserialize)]
@@ -631,7 +681,7 @@ pub(super) async fn verified_one_click(
     resolver: &dyn crate::dns::DnsResolver,
 ) -> Option<String> {
     let (url, signatures) = one_click_candidate(raw, authserv)?;
-    for (at, domain, selector) in signatures {
+    for (at, domain, selector) in signatures.into_iter().take(5) {
         let records = resolver
             .txt(&format!("{selector}._domainkey.{domain}"))
             .await
@@ -723,18 +773,24 @@ pub(super) async fn one_click_unsubscribe(
             "one-click unsubscribe needs OUTBOUND_DNS_SERVER; use the unsubscribe page instead",
         );
     };
-    let Some(url) = verified_one_click(&raw, &authserv, &*resolver).await else {
+    if one_click_candidate(&raw, &authserv).is_none() {
         return reply(
             StatusCode::BAD_REQUEST,
             "this message has no verified one-click unsubscribe",
         );
-    };
+    }
     if !unsubscribe_allowed(&address, crate::util::unix_now()) {
         return reply(
             StatusCode::TOO_MANY_REQUESTS,
             "too many unsubscribes in the last hour; try again later",
         );
     }
+    let Some(url) = verified_one_click(&raw, &authserv, &*resolver).await else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "this message has no verified one-click unsubscribe",
+        );
+    };
     let headers =
         "User-Agent: rmail-webmail\r\nContent-Type: application/x-www-form-urlencoded\r\n";
     match crate::alerting::post_https(&url, headers, b"List-Unsubscribe=One-Click").await {
@@ -789,9 +845,23 @@ pub(super) async fn source(
     headers: HeaderMap,
     Query(query): Query<SourceQuery>,
 ) -> Response {
+    let Some(user) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
     let mailbox = match state.open(&headers) {
         Ok(mailbox) => mailbox,
         Err(response) => return response,
+    };
+    let _slot = if query.download {
+        let Some(slot) = state.downloads.try_acquire(&user) else {
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many downloads are running; try again in a moment",
+            );
+        };
+        Some(slot)
+    } else {
+        None
     };
     blocking(move || {
         let message = load(&mailbox, &query.folder, query.uid)?;
@@ -861,9 +931,18 @@ pub(super) async fn attachments_zip(
     headers: HeaderMap,
     Query(query): Query<MessageQuery>,
 ) -> Response {
+    let Some(user) = state.users.signed_in(&headers) else {
+        return reply(StatusCode::UNAUTHORIZED, "sign in first");
+    };
     let mailbox = match state.open(&headers) {
         Ok(mailbox) => mailbox,
         Err(response) => return response,
+    };
+    let Some(_slot) = state.downloads.try_acquire(&user) else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many downloads are running; try again in a moment",
+        );
     };
     blocking(move || {
         let message = load(&mailbox, &query.folder, query.uid)?;

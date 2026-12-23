@@ -39,14 +39,6 @@ const MAX_BODY_DEPTH: usize = 8;
 /// Text parts plus attachments of one created Email.
 pub(super) const MAX_PARTS: usize = 100;
 
-fn or_null(map: Map<String, Value>) -> Value {
-    if map.is_empty() {
-        Value::Null
-    } else {
-        Value::Object(map)
-    }
-}
-
 /// Bytes of an uploaded blob or of a message (part) in the mailbox. Mail is
 /// found through the request's cached index and charged to its read budget.
 fn blob_bytes(context: &mut Context, id: &str) -> Result<Vec<u8>, Value> {
@@ -488,8 +480,6 @@ pub(super) fn email_import(context: &mut Context, args: &Args) -> Result<Value, 
                     return Err(set_error("invalidEmail", "the blob is not an email", &[]));
                 }
                 let filed = file_email(context, &bytes, item)?;
-                // An imported upload has served its purpose: free its share.
-                context.state.blobs.remove(&context.account, id);
                 Ok(filed)
             });
         match result {
@@ -507,8 +497,8 @@ pub(super) fn email_import(context: &mut Context, args: &Args) -> Result<Value, 
         "accountId": context.account,
         "oldState": old_state,
         "newState": new_state,
-        "created": or_null(created),
-        "notCreated": or_null(not_created),
+        "created": super::or_null(created),
+        "notCreated": super::or_null(not_created),
     }))
 }
 
@@ -768,11 +758,11 @@ pub(super) fn mailbox_set(context: &mut Context, args: &Args) -> Result<Value, V
         "accountId": context.account,
         "oldState": old_state,
         "newState": new_state,
-        "created": or_null(created),
-        "updated": or_null(updated),
+        "created": super::or_null(created),
+        "updated": super::or_null(updated),
         "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-        "notCreated": or_null(not_created),
-        "notUpdated": or_null(not_updated),
-        "notDestroyed": or_null(not_destroyed),
+        "notCreated": super::or_null(not_created),
+        "notUpdated": super::or_null(not_updated),
+        "notDestroyed": super::or_null(not_destroyed),
     }))
 }
