@@ -161,14 +161,17 @@ With the published images use `-f compose.yaml -f compose.ghcr.yaml`, or set
   60 MiB, webmail attachments up to 52 MiB (only on send and draft; other
   webmail routes take 1 MiB). rmail gives such a body 120 s plus its declared
   size at 64 KiB/s to arrive, then drops the request. Large request bodies
-  (over 1 MiB or of unknown size) on the signed-in surfaces (webmail, JMAP,
-  DAV, ActiveSync) share one 256 MiB server-wide budget for the bytes being
-  received at once: bytes are charged as they arrive and given back when the
-  body has arrived in full or the request ends. When it is full, further
-  uploads wait (within their read deadline) instead of failing; smaller
-  bodies are exempt, so sign-ins and other small requests never wait. It
-  does not count what a handler keeps after reading; each surface's own
-  limit on concurrent large bodies covers that. With nginx: `client_max_body_size 64m;` and, for
+  on the signed-in surfaces (webmail, JMAP, DAV, ActiveSync) share one
+  256 MiB server-wide budget for the bytes being received at once. The first
+  1 MiB of every body is free, so sign-ins and other small requests never
+  wait. Past that, a body with a `Content-Length` takes the rest of its size
+  at once (at most the whole budget) and never waits again, so uploads that
+  do not fit together run one after another; a chunked body is charged as
+  its bytes arrive. The charge is given back when the body has arrived in
+  full or the request ends. When the budget is full, further uploads wait
+  (within their read deadline) instead of failing. It does not count what a
+  handler keeps after reading; each surface's own limit on concurrent large
+  bodies covers that. With nginx: `client_max_body_size 64m;` and, for
   `/Microsoft-Server-ActiveSync` and `/dav/`, `proxy_request_buffering off;`.
   Nginx Proxy Manager defaults to 1 MiB: add both to the host's custom config.
 - Always pass `X-Forwarded-For` (`proxy_set_header X-Forwarded-For
