@@ -20,10 +20,3 @@ updates:
     groups:
       cargo-minor:
         update-types: [minor, patch]
-  - package-ecosystem: pip
-    directory: /.github/gito
-    schedule:
-      interval: weekly
-    groups:
-      gito:
-        patterns: ["*"]

@@ -64,9 +64,6 @@ lcov.info
 Thumbs.db
 desktop.ini
 
-# Security scanner output (Strix)
-strix_runs/
-
 # Sync tools
 .stfolder/
 .stignore
