@@ -20,7 +20,7 @@ RUN cargo fetch --locked && cargo about generate --frozen --fail -o THIRD-PARTY-
 
 # One-shot legacy import (`docker compose --profile tools run --rm import ...`).
 # Kept as a separate image to isolate legacy migration code and dependencies.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS import
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS import
 LABEL org.opencontainers.image.title="Rmail import" \
       org.opencontainers.image.description="One-shot import of a legacy mail server data copy into rmail"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
@@ -39,7 +39,7 @@ ARG RMAIL_VERSION=
 LABEL org.opencontainers.image.version="$RMAIL_VERSION"
 ENTRYPOINT ["/usr/local/bin/rmail-import"]
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime-base
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime-base
 LABEL org.opencontainers.image.title="Rmail" \
       org.opencontainers.image.description="Self-hosted mail server written in Rust"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
