@@ -1053,14 +1053,15 @@ impl MaildirSink {
                 // reputation. File the copy in Junk instead.
                 SieveAction::Redirect { .. } if junk => Some("Junk"),
                 // A redirect to the recipient itself, to an address already in
-                // Delivered-To (or beyond the cap) would loop or amplify; keep
-                // the message locally instead.
+                // Delivered-To, in a second pass through this mailbox or beyond
+                // the cap would loop or amplify; keep the message locally instead.
                 SieveAction::Redirect {
                     address: target, ..
                 } if target.trim().eq_ignore_ascii_case(&address)
-                    || delivered_to
-                        .iter()
-                        .any(|seen| seen.eq_ignore_ascii_case(target.trim()))
+                    || delivered_to.iter().any(|seen| {
+                        seen.eq_ignore_ascii_case(target.trim())
+                            || seen.eq_ignore_ascii_case(&address)
+                    })
                     || (redirected.len() >= MAX_SIEVE_REDIRECTS
                         && !redirected
                             .iter()
@@ -1592,6 +1593,12 @@ impl MaildirSink {
             }
         }
         DeliveryResult::Delivered
+    }
+
+    /// Store `message` without running the mailbox's filter.
+    pub fn deliver_unfiltered(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
+        let junk = crate::spam_policy::is_junk(message) || spam_tagged(message);
+        self.marked(address, message, |sink| sink.keep(address, junk, message))
     }
 
     /// Send mail for the forward-only `address` on to its directory `targets`.
@@ -2675,19 +2682,20 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
             ),
             1
         );
-        // A target already in Delivered-To is a loop: kept here, not redirected.
-        assert_eq!(
-            redirecting.deliver(
-                "alice@example.test",
-                b"Delivered-To: <Outside@example.org>\r\nSubject: l\r\n\r\nloop\r\n"
-            ),
-            DeliveryResult::Delivered
-        );
-        assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
-        assert_eq!(
-            files(&mail_root.join("example.test").join("alice").join("Maildir")),
-            1
-        );
+        // The target or this mailbox already in Delivered-To is a loop: kept
+        // here, not redirected.
+        for (kept, seen) in [(1, "<Outside@example.org>"), (2, "Alice@example.test")] {
+            let message = format!("Delivered-To: {seen}\r\nSubject: l\r\n\r\nloop\r\n");
+            assert_eq!(
+                redirecting.deliver("alice@example.test", message.as_bytes()),
+                DeliveryResult::Delivered
+            );
+            assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
+            assert_eq!(
+                files(&mail_root.join("example.test").join("alice").join("Maildir")),
+                kept
+            );
+        }
 
         let mut missing_forwarder = MaildirSink::new(&mail_root, MaildirLimits::default())
             .unwrap()

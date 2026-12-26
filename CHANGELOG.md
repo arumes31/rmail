@@ -32,7 +32,8 @@ date until versioned releases start.
   `ALIAS_STORE_DIR`. Check old filter scripts before you update: their forwards
   and replies start to work.
 - Own mail to a disabled mailbox bounces with 5.2.1, like mail from outside.
-  Before, it was stored and the mailbox's filter ran.
+  Outside mail to a list with a disabled member is still stored there, but the
+  member's filter no longer runs.
 - A SIGTERM or SIGINT that arrives while `serve` is still starting, after its
   services began running, now shuts them down gracefully instead of killing
   the process.

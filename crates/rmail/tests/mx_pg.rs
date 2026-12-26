@@ -205,7 +205,8 @@ async fn mx_directory_postgres_contract() {
     );
     assert_eq!(rejected(route("nobody@alias.test").await), "5.1.1");
     assert_eq!(rejected(route("x@elsewhere.example").await), "5.7.1");
-    // For internal mail only: refused from outside, forwarded from the queue.
+    // For internal mail only: refused from outside, forwarded from the queue,
+    // also through a domain alias.
     exec(
         &mut owner,
         "UPDATE rmail.identity_users SET internal_only=true WHERE address='redir@example.test'",
@@ -213,7 +214,7 @@ async fn mx_directory_postgres_contract() {
     .await;
     assert_eq!(rejected(route("redir@example.test").await), "5.7.1");
     let queued = directory.clone();
-    let queued = tokio::task::spawn_blocking(move || queued.route_queued("redir@example.test"));
+    let queued = tokio::task::spawn_blocking(move || queued.route_queued("redir@alias.test"));
     assert_eq!(
         queued.await.unwrap(),
         Ok(Route::Deliver(vec![
