@@ -1315,9 +1315,10 @@ body
         );
         const OWN: &str = "app@local.test";
         const OUTSIDE: &str = "sender@example.net";
+        type Case = (&'static str, &'static [&'static str], Option<&'static str>, usize, usize);
         // Sender; written to; the only mailbox with a copy; bounces; mail that
         // waits, as an outside target does: this service has no outbound SMTP.
-        let cases: [(&str, &[&str], Option<&str>, usize, usize); 12] = [
+        let cases: [Case; 12] = [
             (OWN, &["team"], Some("ann"), 0, 0),
             (OWN, &["ann+tag"], Some("ann"), 0, 0),
             // For internal mail only.
