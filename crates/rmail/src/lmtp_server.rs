@@ -144,6 +144,11 @@ impl LocalDelivery {
         self.dav_root.as_deref()
     }
 
+    /// The queue for mail that a delivery creates.
+    pub fn forwarder(&self) -> Option<&(dyn AliasForwarder + Send + Sync)> {
+        self.alias_forwarder.as_deref()
+    }
+
     /// Calendar answers from outside need DMARC under this authserv-id
     /// (see [`MaildirSink::with_reply_authserv`]).
     pub fn with_reply_authserv(mut self, authserv_id: Option<String>) -> Self {

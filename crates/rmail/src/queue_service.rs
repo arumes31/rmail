@@ -44,7 +44,7 @@ use crate::mx::RecipientDirectory;
 use crate::outbound::{OutboundLimits, TlsPolicy};
 use crate::outbound_smtp::{PoolPolicy, SmtpClient, SmtpClientLimits};
 use crate::queue_dsn::DsnPolicy;
-use crate::queue_spool::{QueueJob, QueuePolicy, QueueSpool, RecipientOutcome, RecipientState};
+use crate::queue_spool::{QueueJob, QueuePolicy, QueueSpool, RecipientOutcome};
 use crate::queue_worker::{
     CycleSummary, Lane, RecipientResult, Slots, WorkerError, WorkerLimits, deliver_via_smtp,
     run_lane,
@@ -123,10 +123,10 @@ impl LocalRoute {
         // resources now, not at submission: cancelled before its time, it
         // booked nothing (see `crate::resources`).
         // First attempt only: a retry would send the resource's REPLY again.
-        if let (Some(owner), Some(root), Some(sink), 0) = (
+        if let (Some(owner), Some(root), Some(queue), 0) = (
             &job.owner,
             self.delivery.dav_root(),
-            sink.as_mut(),
+            self.delivery.forwarder(),
             job.attempts,
         ) {
             let local: Vec<String> = pending
@@ -143,22 +143,17 @@ impl LocalRoute {
                 &job.payload,
                 crate::util::unix_now(),
             );
-            // The organiser is a mailbox of the resource's domain, so local.
             for booking in bookings {
-                // The REPLY comes from the resource, as on an immediate send.
-                sink.set_sender(Some(booking.resource.as_str()));
-                let delivered = matches!(
-                    self.deliver_existing(sink, &booking.organizer, &[], &booking.reply),
-                    DeliveryResult::Delivered
-                );
-                if !delivered {
-                    eprintln!(
-                        "queue: reply of resource {} not delivered",
-                        booking.resource
-                    );
+                // The REPLY comes from the resource, queued as on an immediate
+                // send: the organiser may be a forward-only address.
+                let to = [booking.organizer];
+                if queue
+                    .publish(Some(&booking.resource), &to, &booking.reply)
+                    .is_err()
+                {
+                    eprintln!("queue: reply of resource {} not queued", booking.resource);
                 }
             }
-            sink.set_sender(Some(job.sender.as_str()).filter(|sender| *sender != "<>"));
         }
         for &index in pending {
             let address = &job.recipients[index].address;
@@ -174,26 +169,24 @@ impl LocalRoute {
                 Err(_) => results.push(deferred("4.3.0 recipient directory unavailable")),
                 Ok(true) => match sink.as_mut() {
                     None => results.push(deferred("4.3.0 local delivery unavailable")),
-                    Some(sink) => results.push(
-                        match self.deliver_existing(sink, address, &job.recipients, &job.payload) {
-                            DeliveryResult::Delivered => RecipientResult {
-                                index,
-                                target: None,
-                                outcome: RecipientOutcome::Delivered,
-                                status: Some("2.0.0 delivered".to_owned()),
-                            },
-                            DeliveryResult::Failed(failure) => RecipientResult {
-                                index,
-                                target: None,
-                                outcome: if failure.code / 100 == 4 {
-                                    RecipientOutcome::Deferred
-                                } else {
-                                    RecipientOutcome::Failed
-                                },
-                                status: Some(sanitize_status(&failure.status, &failure.text)),
-                            },
+                    Some(sink) => results.push(match self.deliver_existing(sink, address, job) {
+                        DeliveryResult::Delivered => RecipientResult {
+                            index,
+                            target: None,
+                            outcome: RecipientOutcome::Delivered,
+                            status: Some("2.0.0 delivered".to_owned()),
                         },
-                    ),
+                        DeliveryResult::Failed(failure) => RecipientResult {
+                            index,
+                            target: None,
+                            outcome: if failure.code / 100 == 4 {
+                                RecipientOutcome::Deferred
+                            } else {
+                                RecipientOutcome::Failed
+                            },
+                            status: Some(sanitize_status(&failure.status, &failure.text)),
+                        },
+                    }),
                 },
             }
         }
@@ -204,14 +197,12 @@ impl LocalRoute {
     /// accepted: bounce instead of recreating its Maildir for a later
     /// same-address account, or running a filter that may forward the mail.
     /// Mail from outside had its forwards resolved at RCPT; mail from our own
-    /// users arrives here with the address they wrote. `recipients`: all
-    /// addresses the same mail goes to.
+    /// users arrives here with the address they wrote.
     fn deliver_existing(
         &self,
         sink: &mut crate::maildir_sink::MaildirSink,
         address: &str,
-        recipients: &[RecipientState],
-        message: &[u8],
+        job: &QueueJob,
     ) -> DeliveryResult {
         if !sink.is_alias(address) {
             match self.directory.route_queued(address) {
@@ -230,20 +221,20 @@ impl LocalRoute {
                 Ok(crate::mx::Route::Deliver(mut targets)) if !lists(&targets, address) => {
                     // A mailbox this mail also goes to directly gets one copy.
                     targets.retain(|target| {
-                        !(recipients
-                            .iter()
-                            .any(|r| r.address.eq_ignore_ascii_case(target))
-                            && self.has_mailbox(target))
+                        !(job.recipients.iter().any(|r| {
+                            r.outcome != RecipientOutcome::Failed
+                                && r.address.eq_ignore_ascii_case(target)
+                        }) && self.has_mailbox(target))
                     });
                     if targets.is_empty() {
                         return DeliveryResult::Delivered;
                     }
-                    return sink.forward(address, targets, message);
+                    return sink.forward(address, targets, &job.payload);
                 }
                 Ok(_) => {}
             }
         }
-        sink.deliver(address, message)
+        sink.deliver(address, &job.payload)
     }
 
     /// Whether `address` is a mailbox, not only forwarded.
@@ -1302,11 +1293,13 @@ body
             "srs.test",
         );
         // Written to; the only mailbox with a copy; bounces; mail that waits.
-        let cases: [(&[&str], Option<&str>, usize, usize); 8] = [
+        let cases: [(&[&str], Option<&str>, usize, usize); 9] = [
             (&["team"], Some("ann"), 0, 0),
             (&["ann+tag"], Some("ann"), 0, 0),
             // Also written to directly: one copy.
             (&["team", "ann"], Some("ann"), 0, 0),
+            // The direct copy failed in an earlier attempt: only that one bounces.
+            (&["team", "!ann"], Some("ann"), 1, 0),
             // Mail from outside: the copy for the other target has its own job.
             (&["both"], Some("both"), 0, 0),
             (&["off"], None, 1, 0),
@@ -1333,17 +1326,23 @@ body
                 ),
             };
             let now = crate::util::unix_now();
-            let job = QueueJob::new(
+            let mut job = QueueJob::new(
                 "own",
                 "app@local.test",
                 to.iter()
-                    .map(|name| RecipientState::new(format!("{name}@local.test")).unwrap())
+                    .map(|name| format!("{}@local.test", name.trim_start_matches('!')))
+                    .map(|address| RecipientState::new(address).unwrap())
                     .collect(),
                 b"Subject: x\r\n\r\nbody\r\n".to_vec(),
                 now,
                 QueuePolicy::default(),
             )
             .unwrap();
+            for (recipient, name) in job.recipients.iter_mut().zip(to) {
+                if name.starts_with('!') {
+                    recipient.outcome = RecipientOutcome::Failed;
+                }
+            }
             spool.publish(&job).unwrap();
             let service = QueueService::local_only(spool, config(), local).unwrap();
             let mut failed = 0;
@@ -1356,7 +1355,9 @@ body
                 }
             }
             assert_eq!(failed, bounces, "{to:?}");
-            assert_eq!(service.spool().list(10).unwrap().jobs.len(), waiting);
+            // Without a DSN policy a failed job stays in the spool too.
+            let left = service.spool().list(10).unwrap().jobs.len();
+            assert_eq!(left, bounces + waiting, "{to:?}");
             // No other mailbox was created: nobody would read it.
             let found: Vec<_> = std::fs::read_dir(mail.join("local.test"))
                 .into_iter()
@@ -1432,9 +1433,11 @@ ORGANIZER:mailto:ann@local.test\r\nATTENDEE:mailto:room@local.test\r\nEND:VEVENT
             let calendar = dav.join("room@local.test/calendars/default");
             let booked = crate::pim::files(&calendar, ".ics").unwrap_or_default();
             assert_eq!(booked.len(), usize::from(books), "{id}");
-            // The REPLY reached the organiser's inbox, forwarded for the alias.
-            let later = crate::util::unix_now() + 60;
-            service.run_once(later).await.unwrap();
+            // The queued REPLY reaches the organiser's inbox, forwarded for the alias.
+            for round in 1..=2 {
+                let later = crate::util::unix_now() + round * 60;
+                service.run_once(later).await.unwrap();
+            }
             assert_eq!(
                 delivered_files(&mail),
                 1 + usize::from(books),
