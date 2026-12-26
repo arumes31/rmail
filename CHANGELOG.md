@@ -17,6 +17,11 @@ date until versioned releases start.
 ### Changed
 
 - Playwright 1.66.0 for the UI lab image and both test clients.
+- The antispam LLM image uses Qwen3.5-4B instead of 9B and runs without the
+  server's prompt cache, which Rmail never used. With 4 threads it needs less
+  than half the CPU time per message of the 9B with 8, and less memory, but it
+  called 2 of 49 genuine messages fraud (9B: none), which matters with
+  `ANTISPAM_MODE=enforce`. Lower `LLAMA_THREADS` in your own compose file too.
 
 ### Fixed
 

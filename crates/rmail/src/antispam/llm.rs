@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::{HeuristicReport, MessageSnapshot};
 
 /// Model served by the local llama.cpp sidecar. Used in audit evidence.
-const MODEL_NAME: &str = "qwen3.5-9b-q4_k_m";
+const MODEL_NAME: &str = "qwen3.5-4b-q4_k_m";
 
 /// Hard bound on the rendered prompt. The request envelope is slightly larger
 /// because it also carries the grammar. A token is at least one byte, so the
@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn model_name_matches_deployed_evidence() {
-        assert_eq!(model_name(), "qwen3.5-9b-q4_k_m");
+        assert_eq!(model_name(), "qwen3.5-4b-q4_k_m");
         assert!(!model_name().is_empty());
     }
 

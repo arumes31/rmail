@@ -22,7 +22,7 @@ use super::{AntispamConfig, HttpClient, MessageSnapshot, SnapshotParts, heuristi
 /// Messages waiting for review; more are dropped (and counted) rather than
 /// held in memory without bound.
 const QUEUE: usize = 500;
-/// One review: a 9B model on a busy CPU can take several minutes.
+/// One review: a long message on a busy CPU can take several minutes.
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// What the log line says about the message besides the LLM answer.
