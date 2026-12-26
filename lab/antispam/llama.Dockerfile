@@ -28,19 +28,19 @@ FROM ${LLAMA_CPP_IMAGE}
 # LAB ONLY: this server has no API key and no TLS by default. Publish no port
 # beyond an isolated lab network; add --api-key and a TLS proxy for anything
 # else. A missing GGUF fails the COPY below; there is no download fallback.
-ARG MODEL_FILE=Qwen3.5-9B-Q4_K_M.gguf
+ARG MODEL_FILE=Qwen3.5-4B-Q4_K_M.gguf
 # SHA-256 of the exact upstream LFS object for MODEL_FILE (see NOTICE-llama.md).
 # The COPY only proves a file exists; the RUN below proves it is the reviewed
 # bytes. Update this value and the NOTICE together when MODEL_FILE changes.
-ARG MODEL_SHA256=03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8
+ARG MODEL_SHA256=00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4
 
 LABEL org.opencontainers.image.title="Rmail antispam lab llama.cpp server" \
-      org.opencontainers.image.description="CPU-only llama.cpp server with Qwen3.5-9B for the synthetic Rmail antispam lab" \
+      org.opencontainers.image.description="CPU-only llama.cpp server with Qwen3.5-4B for the synthetic Rmail antispam lab" \
       org.opencontainers.image.version="0.0.0-lab" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.base.name="ghcr.io/ggml-org/llama.cpp:server" \
       org.opencontainers.image.base.digest="sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1" \
-      io.rmail.lab.component="llama.cpp server + Qwen3.5-9B GGUF" \
+      io.rmail.lab.component="llama.cpp server + Qwen3.5-4B GGUF" \
       io.rmail.lab.model-license="Apache-2.0" \
       io.rmail.lab.license-note="llama.cpp itself is MIT; the copied GGUF model has its own Apache-2.0 license, see NOTICE-llama.md"
 
@@ -90,7 +90,7 @@ EXPOSE 8080
 # compatible base image without curl keeps working. python3 is only the last
 # resort and may be absent from a minimal or derived base image. The endpoint
 # returns 503 until the model is loaded; that counts as unhealthy on purpose.
-# --start-period is generous enough for a cold CPU load of a 9B Q4_K_M GGUF.
+# --start-period is generous enough for a cold CPU load of the GGUF.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
     CMD if command -v curl >/dev/null 2>&1; then exec curl -fsS --max-time 5 http://127.0.0.1:8080/health >/dev/null; fi; \
         if command -v wget >/dev/null 2>&1; then exec wget -q -T 5 -O /dev/null http://127.0.0.1:8080/health; fi; \

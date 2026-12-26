@@ -12,6 +12,9 @@ if ! command -v llama-server >/dev/null 2>&1 && [ -x /app/llama-server ]; then
     export PATH
 fi
 
+# --cache-ram 0: Rmail sends every request with cache_prompt false, so the
+# server's prompt cache (8 GiB by default) would only fill memory.
+#
 # Fixed lab defaults come first; "$@" is appended unchanged so an operator can
 # add or override options explicitly. Nothing is parsed or rewritten here.
 #
@@ -25,6 +28,7 @@ exec llama-server \
     --ctx-size 16384 \
     --parallel 1 \
     --threads "${LLAMA_THREADS:-4}" \
+    --cache-ram 0 \
     --no-webui \
     --no-warmup \
     "$@"

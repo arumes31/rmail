@@ -421,7 +421,7 @@ async fn gray_classifier_with_spam_llm_is_quarantined() {
     assert!(outcome.evidence.tier2_invoked);
     assert!(!outcome.evidence.degraded);
     let llm_evidence = outcome.evidence.llm.expect("LLM evidence is present");
-    assert_eq!(llm_evidence.model, "qwen3.5-9b-q4_k_m");
+    assert_eq!(llm_evidence.model, "qwen3.5-4b-q4_k_m");
     assert!(llm_evidence.is_spam);
     assert!(!llm_evidence.is_phishing);
     assert_eq!(llm_evidence.risk, 3);

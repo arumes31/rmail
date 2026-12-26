@@ -471,6 +471,6 @@ fn grammar_mentions_every_key_and_reason() {
 
 #[test]
 fn model_name_is_pinned_to_the_deployed_gguf() {
-    assert_eq!(llm_model_name(), "qwen3.5-9b-q4_k_m");
+    assert_eq!(llm_model_name(), "qwen3.5-4b-q4_k_m");
     assert!(!llm_model_name().trim().is_empty());
 }

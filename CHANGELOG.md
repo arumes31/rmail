@@ -17,6 +17,9 @@ date until versioned releases start.
 ### Changed
 
 - Playwright 1.66.0 for the UI lab image and both test clients.
+- The antispam LLM image uses Qwen3.5-4B instead of 9B and runs without the
+  server's prompt cache, which Rmail never used: less than half the CPU time
+  per reviewed message, and less memory.
 
 ### Fixed
 

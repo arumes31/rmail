@@ -63,18 +63,20 @@ the available `llama-server` flags and `/health` semantics, so the entrypoint fl
 re-verified against the new build before use. This document records the pin; it does not
 claim that the image was built or run locally.
 
-## Qwen3.5-9B GGUF
+## Qwen3.5-4B GGUF
 
-- Base model: <https://huggingface.co/Qwen/Qwen3.5-9B>
-- GGUF repository: <https://huggingface.co/unsloth/Qwen3.5-9B-GGUF>
+- Base model: <https://huggingface.co/Qwen/Qwen3.5-4B>
+- GGUF repository: <https://huggingface.co/unsloth/Qwen3.5-4B-GGUF>
 - License: Apache-2.0, <https://www.apache.org/licenses/LICENSE-2.0>
-- Exact model file: `Qwen3.5-9B-Q4_K_M.gguf`
+- Exact model file: `Qwen3.5-4B-Q4_K_M.gguf`
 - Quantization: Q4_K_M
-- File size: 5680522464 bytes
+- File size: 2740937888 bytes
 - Expected SHA-256:
-  `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8`
-- Chosen on 2026-12-18 after a comparison on real mail (Qwen2.5 0.5B/3B/7B, Qwen3.5 4B/9B,
-  Gemma 4 E4B, Phi-4-mini): no false fraud calls on 49 genuine messages.
+  `00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4`
+- Chosen on 2026-12-26 to save CPU: with 4 threads it needs less than half the CPU time per
+  message of Qwen3.5-9B with 8 threads. In the comparison on real mail of 2026-12-18 it called
+  2 of 49 genuine messages fraud (9B: none) and 17 of 30 unwanted ones (9B: 15). Qwen3.5-2B
+  needs less than half the CPU time of the 4B, but called 3 of 24 genuine messages fraud.
 
 Apache-2.0 notice for the weights:
 
@@ -104,12 +106,12 @@ The GGUF is never downloaded by the Dockerfile. The operator must place the exac
 `lab/antispam/models/` and verify its SHA-256 **before every build**:
 
 ```sh
-sha256sum lab/antispam/models/Qwen3.5-9B-Q4_K_M.gguf
-# expected: 03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8
+sha256sum lab/antispam/models/Qwen3.5-4B-Q4_K_M.gguf
+# expected: 00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4
 ```
 
 ```powershell
-Get-FileHash -Algorithm SHA256 lab\antispam\models\Qwen3.5-9B-Q4_K_M.gguf
+Get-FileHash -Algorithm SHA256 lab\antispam\models\Qwen3.5-4B-Q4_K_M.gguf
 ```
 
 - A missing file fails `COPY models/${MODEL_FILE} /models/model.gguf`; a present but wrong
@@ -135,7 +137,8 @@ Get-FileHash -Algorithm SHA256 lab\antispam\models\Qwen3.5-9B-Q4_K_M.gguf
 ## Runtime assumptions and limits
 
 - CPU only: the pinned `:server` build is the CPU variant. `LLAMA_THREADS` (default 4) must
-  match the container cpuset; the server is started with one slot and `--ctx-size 16384`.
+  match the container cpuset; the server is started with one slot, `--ctx-size 16384` and no
+  prompt cache.
 - No authentication and no TLS are configured. Binding `0.0.0.0:8080` is only acceptable on
   an isolated lab network or behind a loopback-only proxy.
 - `GET /health` returns 503 while the model is loading and 200 when it is ready. The
