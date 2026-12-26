@@ -558,7 +558,8 @@ impl MaildirSink {
     }
 
     /// Envelope sender for a forward to `target`: SRS-rewritten when
-    /// the target is not hosted here, so SPF passes at the receiver.
+    /// the target is not hosted here, so SPF passes at the receiver. A sender
+    /// SRS cannot carry becomes the null sender, as in the MX.
     fn redirect_sender(&self, target: &str) -> Result<Option<String>, ()> {
         let (Some(srs), Some(sender)) = (self.srs.as_ref(), self.sender.as_deref()) else {
             return Ok(self.sender.clone());
@@ -571,7 +572,7 @@ impl MaildirSink {
         if hosted {
             return Ok(Some(sender.to_owned()));
         }
-        srs.forward(sender).map(Some)
+        Ok(srs.forward(sender).ok())
     }
 
     // shortcut: "hosted here" means a domain directory under the mail root; pass the directory's is_local_domain if homes move elsewhere.
@@ -1125,7 +1126,7 @@ impl MaildirSink {
                     let Ok(sender) = self.redirect_sender(target) else {
                         return DeliveryResult::Failed(Failure::temporary(
                             "4.3.0",
-                            "SRS rewrite failed",
+                            "Recipient directory unavailable",
                         ));
                     };
                     let copy = format!("{address}\0redirect\0{target}");
@@ -1563,7 +1564,10 @@ impl MaildirSink {
         let mut groups: Vec<(Option<String>, Vec<String>)> = Vec::new();
         for target in targets {
             let Ok(sender) = self.redirect_sender(&target) else {
-                return DeliveryResult::Failed(Failure::temporary("4.3.0", "SRS rewrite failed"));
+                return DeliveryResult::Failed(Failure::temporary(
+                    "4.3.0",
+                    "Recipient directory unavailable",
+                ));
             };
             match groups.iter_mut().find(|(s, _)| *s == sender) {
                 Some((_, targets)) => targets.push(target),
@@ -1594,12 +1598,13 @@ impl MaildirSink {
     pub fn forward(
         &mut self,
         address: &str,
-        mut targets: Vec<String>,
+        targets: Vec<String>,
         message: &[u8],
     ) -> DeliveryResult {
-        let passed = passed_through(message);
-        targets.retain(|target| !passed.iter().any(|seen| seen.eq_ignore_ascii_case(target)));
-        if targets.is_empty() {
+        if passed_through(message)
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(address))
+        {
             return DeliveryResult::Failed(Failure::permanent("5.4.6", "Forwarding loop"));
         }
         let Some(forwarder) = self.alias_forwarder.clone() else {
@@ -2964,6 +2969,17 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
             "{external}"
         );
         assert_eq!(sender_of("bob@local.test"), "sender@example.net");
+
+        // A sender too long for SRS still goes out, with the null sender.
+        sink.set_sender(Some(&format!("{}@example.net", "v".repeat(65))));
+        assert_eq!(
+            sink.deliver("alice@example.test", b"Subject: long\r\n\r\nbody\r\n"),
+            DeliveryResult::Delivered
+        );
+        let jobs = spool.list(10).unwrap().jobs;
+        assert!(jobs.iter().any(
+            |(_, job)| job.sender == "<>" && job.recipients[0].address == "outside@example.org"
+        ));
     }
 
     #[test]
