@@ -115,8 +115,7 @@ Get-FileHash -Algorithm SHA256 lab\antispam\models\Qwen3.5-4B-Q4_K_M.gguf
 ```
 
 - A missing file fails `COPY models/${MODEL_FILE} /models/model.gguf`; a present but wrong
-  file does **not** fail the build. There is no checksum gate in the Dockerfile, so the hash
-  check is a mandatory operator step, not an automatic guarantee.
+  file fails the `sha256sum -c` step right after it.
 - The digest above pins one exact upstream LFS object. It is not a signature and not a trust
   anchor: the Hugging Face metadata used to obtain it is not authenticated by this file.
   If the local file differs, do not build; do not "fix" the hash.

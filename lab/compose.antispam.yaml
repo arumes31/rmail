@@ -69,7 +69,7 @@ services:
       HOME: /tmp
       TMPDIR: /tmp
     networks: [antispam]
-    mem_limit: 2g
+    mem_limit: 4g
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
