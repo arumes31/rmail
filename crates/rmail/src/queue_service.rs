@@ -200,6 +200,8 @@ impl LocalRoute {
 
     /// Deliver unless the mailbox was deleted after the job was accepted:
     /// bounce instead of recreating its Maildir for a later same-address account.
+    /// Mail from outside had its forwards resolved at RCPT; mail from our own
+    /// users arrives here with the address they wrote.
     fn deliver_existing(
         &self,
         sink: &mut crate::maildir_sink::MaildirSink,
@@ -216,6 +218,12 @@ impl LocalRoute {
                         "4.3.0",
                         "Recipient directory unavailable",
                     ));
+                }
+                // No mailbox of its own: a Maildir here would never be read.
+                Ok(crate::mx::Route::Deliver(targets))
+                    if !targets.iter().any(|t| t.eq_ignore_ascii_case(address)) =>
+                {
+                    return sink.forward(address, targets, &job.payload);
                 }
                 Ok(_) => {}
             }
@@ -1233,6 +1241,87 @@ body
         assert_eq!(summary.failed, 1);
         assert!(!mail.join("local.test").join("gone").exists());
         assert_eq!(delivered_files(&mail), 2);
+    }
+
+    #[tokio::test]
+    async fn own_mail_to_a_forward_only_address_reaches_its_target() {
+        struct Forwards;
+        impl RecipientDirectory for Forwards {
+            fn route(&self, address: &str) -> Result<crate::mx::Route, crate::mx::LookupError> {
+                let target = match address {
+                    "team@local.test" | "ann+tag@local.test" => "ann@local.test",
+                    "ping@local.test" => "pong@local.test",
+                    "pong@local.test" => "ping@local.test",
+                    "partner@local.test" => "them@example.org",
+                    own => own,
+                };
+                Ok(crate::mx::Route::Deliver(vec![target.to_owned()]))
+            }
+            fn is_local_domain(&self, domain: &str) -> Result<bool, crate::mx::LookupError> {
+                Ok(domain == "local.test")
+            }
+        }
+        let srs = crate::mx::SrsRewriter::new(
+            crate::srs::Srs::new("secret-one-for-tests").unwrap(),
+            "srs.test",
+        );
+        // The address written, then (delivered, bounced) once the forward ran.
+        for (to, outcome) in [
+            ("team@local.test", (1, 0)),
+            ("ann+tag@local.test", (1, 0)),
+            // Two addresses that forward to each other.
+            ("ping@local.test", (0, 1)),
+            // An outside target waits: this service has no outbound SMTP.
+            ("partner@local.test", (0, 0)),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mail = root.path().join("mail");
+            std::fs::create_dir(&mail).unwrap();
+            let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+            let forwarder =
+                crate::alias_forward::QueueForwarder::new(spool.clone(), QueuePolicy::default())
+                    .unwrap();
+            let local = LocalRoute {
+                directory: Arc::new(Forwards),
+                delivery: Arc::new(
+                    LocalDelivery::open(mail.clone(), None, Some(Arc::new(forwarder)), None, None)
+                        .unwrap()
+                        .with_srs(Some(srs.clone())),
+                ),
+            };
+            let now = crate::util::unix_now();
+            let job = QueueJob::new(
+                "own",
+                "app@local.test",
+                vec![RecipientState::new(to).unwrap()],
+                b"Subject: x\r\n\r\nbody\r\n".to_vec(),
+                now,
+                QueuePolicy::default(),
+            )
+            .unwrap();
+            spool.publish(&job).unwrap();
+            let service = QueueService::local_only(spool, config(), local).unwrap();
+            assert_eq!(service.run_once(now).await.unwrap().delivered, 1, "{to}");
+            // Only an outside target gets the SRS sender.
+            let forwarded = service.spool().list(10).unwrap().jobs.remove(0).1;
+            if to == "partner@local.test" {
+                assert!(forwarded.sender.starts_with("SRS0="));
+            } else {
+                assert_eq!(forwarded.sender, "app@local.test");
+            }
+            assert!(
+                forwarded
+                    .payload
+                    .starts_with(format!("Delivered-To: {to}\r\n").as_bytes())
+            );
+            let summary = service.run_once(now + 60).await.unwrap();
+            assert_eq!((summary.delivered, summary.failed), outcome, "{to}");
+            // Nothing is left in a mailbox nobody reads.
+            assert_eq!(delivered_files(&mail), outcome.0);
+            if outcome.0 == 1 {
+                assert_eq!(delivered_files(&mail.join("local.test/ann")), 1);
+            }
+        }
     }
 
     #[tokio::test]

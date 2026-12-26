@@ -25,6 +25,10 @@ date until versioned releases start.
 
 ### Fixed
 
+- Mail from the server's own users and apps to a forward-only address goes to
+  its target, like mail from outside. It bounced with "Filter forwarding is not
+  configured" or stayed in a mailbox nobody reads. Filters that forward and
+  vacation replies no longer need the undocumented `ALIAS_STORE_DIR`.
 - A SIGTERM or SIGINT that arrives while `serve` is still starting, after its
   services began running, now shuts them down gracefully instead of killing
   the process.
