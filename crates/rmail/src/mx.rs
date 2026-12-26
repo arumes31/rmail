@@ -50,6 +50,11 @@ impl std::error::Error for LookupError {}
 /// Blocking recipient directory; callers run it on the blocking pool.
 pub trait RecipientDirectory: Send + Sync {
     fn route(&self, address: &str) -> Result<Route, LookupError>;
+    /// [`Self::route`] for mail already in the queue: an address for internal
+    /// mail only takes it too (RCPT refused such mail from outside).
+    fn route_queued(&self, address: &str) -> Result<Route, LookupError> {
+        self.route(address)
+    }
     /// Whether mail `address` submits gets a copy in its Sent folder
     /// (imported `copyToSent`).
     fn copy_to_sent(&self, _address: &str) -> Result<bool, LookupError> {
@@ -212,7 +217,8 @@ impl PgDirectory {
 
 impl PgDirectory {
     /// `hops`: how many domain aliases onto local domains are followed.
-    fn route_hop(&self, address: &str, hops: u8) -> Result<Route, LookupError> {
+    /// `queued`: see [`RecipientDirectory::route_queued`].
+    fn route_hop(&self, address: &str, hops: u8, queued: bool) -> Result<Route, LookupError> {
         // `bob@example.com.` is `bob@example.com`: trim the root dot once so
         // the user lookup and `route_from` see the same address as `domain()`.
         let trimmed;
@@ -258,7 +264,7 @@ impl PgDirectory {
             redirect_only: row.get::<Option<bool>, _>("redirect_only").unwrap_or(false),
             redirect_to: row.get("redirect_to_legacy"),
             discard: row.get::<Option<bool>, _>("discard").unwrap_or(false),
-            internal_only: row.get::<Option<bool>, _>("internal_only").unwrap_or(false),
+            internal_only: !queued && row.get::<Option<bool>, _>("internal_only").unwrap_or(false),
             expired: row.get("expired"),
         });
         // A domain alias onto another domain hosted here: refuse unknown
@@ -271,7 +277,7 @@ impl PgDirectory {
         {
             let local = address.rsplit_once('@').map_or(address, |(local, _)| local);
             let target = format!("{local}@{forward}").to_ascii_lowercase();
-            return self.route_hop(&target, hops - 1);
+            return self.route_hop(&target, hops - 1, queued);
         }
         Ok(route_from(address, domain.as_ref(), user.as_ref()))
     }
@@ -279,7 +285,11 @@ impl PgDirectory {
 
 impl RecipientDirectory for PgDirectory {
     fn route(&self, address: &str) -> Result<Route, LookupError> {
-        self.route_hop(address, 1)
+        self.route_hop(address, 1, false)
+    }
+
+    fn route_queued(&self, address: &str) -> Result<Route, LookupError> {
+        self.route_hop(address, 1, true)
     }
 
     fn is_local_domain(&self, domain: &str) -> Result<bool, LookupError> {

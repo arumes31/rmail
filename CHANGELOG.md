@@ -25,6 +25,15 @@ date until versioned releases start.
 
 ### Fixed
 
+- Mail from the server's own users and apps to a forward-only address goes to
+  its target, like mail from outside. It bounced with "Filter forwarding is not
+  configured" or stayed in a mailbox nobody reads.
+- Filters that forward and vacation replies work without the undocumented
+  `ALIAS_STORE_DIR`. Check old filter scripts before you update: their forwards
+  and replies start to work.
+- Own mail to a disabled mailbox bounces with 5.2.1, like mail from outside.
+  Outside mail to a list with a disabled member is still stored there, but the
+  member's filter no longer runs.
 - A SIGTERM or SIGINT that arrives while `serve` is still starting, after its
   services began running, now shuts them down gracefully instead of killing
   the process.

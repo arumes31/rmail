@@ -123,10 +123,10 @@ impl LocalRoute {
         // resources now, not at submission: cancelled before its time, it
         // booked nothing (see `crate::resources`).
         // First attempt only: a retry would send the resource's REPLY again.
-        if let (Some(owner), Some(root), Some(sink), 0) = (
+        if let (Some(owner), Some(root), Some(queue), 0) = (
             &job.owner,
             self.delivery.dav_root(),
-            sink.as_mut(),
+            self.delivery.forwarder(),
             job.attempts,
         ) {
             let local: Vec<String> = pending
@@ -143,22 +143,17 @@ impl LocalRoute {
                 &job.payload,
                 crate::util::unix_now(),
             );
-            // The organiser is a mailbox of the resource's domain, so local.
             for booking in bookings {
-                // The REPLY comes from the resource, as on an immediate send.
-                sink.set_sender(Some(booking.resource.as_str()));
-                let delivered = matches!(
-                    sink.deliver(&booking.organizer, &booking.reply),
-                    DeliveryResult::Delivered
-                );
-                if !delivered {
-                    eprintln!(
-                        "queue: reply of resource {} not delivered",
-                        booking.resource
-                    );
+                // The REPLY comes from the resource, queued as on an immediate
+                // send: the organiser may be a forward-only address.
+                let to = [booking.organizer];
+                if queue
+                    .publish(Some(&booking.resource), &to, &booking.reply)
+                    .is_err()
+                {
+                    eprintln!("queue: reply of resource {} not queued", booking.resource);
                 }
             }
-            sink.set_sender(Some(job.sender.as_str()).filter(|sender| *sender != "<>"));
         }
         for &index in pending {
             let address = &job.recipients[index].address;
@@ -200,6 +195,8 @@ impl LocalRoute {
 
     /// Deliver unless the mailbox was deleted after the job was accepted:
     /// bounce instead of recreating its Maildir for a later same-address account.
+    /// Mail from outside had its forwards resolved at RCPT; mail from our own
+    /// users arrives here with the address they wrote.
     fn deliver_existing(
         &self,
         sink: &mut crate::maildir_sink::MaildirSink,
@@ -207,8 +204,16 @@ impl LocalRoute {
         job: &QueueJob,
     ) -> DeliveryResult {
         if !sink.is_alias(address) {
-            match self.directory.route(address) {
-                Ok(crate::mx::Route::Rejected(failure)) if failure.status == "5.1.1" => {
+            match self.directory.route_queued(address) {
+                // RCPT refuses a disabled mailbox, but not a list it is on. The
+                // outside sender may be forged, so store that copy, not bounce
+                // it; the mailbox's filter may forward, so skip it.
+                Ok(crate::mx::Route::Rejected(failure))
+                    if failure.status == "5.2.1" && !self.is_local(&job.sender) =>
+                {
+                    return sink.deliver_unfiltered(address, &job.payload);
+                }
+                Ok(crate::mx::Route::Rejected(failure)) => {
                     return DeliveryResult::Failed(failure);
                 }
                 Err(_) => {
@@ -217,11 +222,44 @@ impl LocalRoute {
                         "Recipient directory unavailable",
                     ));
                 }
+                // No mailbox of its own: a Maildir here would never be read.
+                Ok(crate::mx::Route::Deliver(mut targets)) if !lists(&targets, address) => {
+                    // An address this mail also goes to directly gets one copy.
+                    targets.retain(|target| {
+                        !(job.recipients.iter().any(|r| {
+                            r.outcome != RecipientOutcome::Failed
+                                && r.address.eq_ignore_ascii_case(target)
+                        }) && self.is_final(target))
+                    });
+                    if targets.is_empty() {
+                        return DeliveryResult::Delivered;
+                    }
+                    return sink.forward(address, targets, &job.payload);
+                }
                 Ok(_) => {}
             }
         }
         sink.deliver(address, &job.payload)
     }
+
+    /// Whether mail for `address` stays there instead of being forwarded.
+    fn is_final(&self, address: &str) -> bool {
+        match self.directory.route_queued(address) {
+            Ok(crate::mx::Route::Deliver(targets)) => lists(&targets, address),
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn is_local(&self, address: &str) -> bool {
+        address
+            .rsplit_once('@')
+            .is_some_and(|(_, domain)| matches!(self.directory.is_local_domain(domain), Ok(true)))
+    }
+}
+
+fn lists(addresses: &[String], address: &str) -> bool {
+    addresses.iter().any(|a| a.eq_ignore_ascii_case(address))
 }
 
 #[derive(Clone)]
@@ -1236,11 +1274,166 @@ body
     }
 
     #[tokio::test]
+    async fn own_mail_to_a_forward_only_address_reaches_its_target() {
+        struct Forwards;
+        impl RecipientDirectory for Forwards {
+            fn route(&self, address: &str) -> Result<crate::mx::Route, crate::mx::LookupError> {
+                let refused = |status: &str| {
+                    let failure = crate::lmtp::Failure::permanent(status, "refused");
+                    Ok(crate::mx::Route::Rejected(failure))
+                };
+                let targets = match address {
+                    "team@local.test" | "ann+tag@local.test" => vec!["ann@local.test"],
+                    "both@local.test" => vec!["both@local.test", "them@example.org"],
+                    "partner@local.test" => vec!["them@example.org"],
+                    "ping@local.test" => vec!["pong@local.test"],
+                    "pong@local.test" => vec!["ping@local.test"],
+                    "off@local.test" => return refused("5.2.1"),
+                    "staff@local.test" | "them@example.org" => return refused("5.7.1"),
+                    own => vec![own],
+                };
+                Ok(crate::mx::Route::Deliver(
+                    targets.into_iter().map(str::to_owned).collect(),
+                ))
+            }
+            fn route_queued(
+                &self,
+                address: &str,
+            ) -> Result<crate::mx::Route, crate::mx::LookupError> {
+                self.route(match address {
+                    "staff@local.test" => "team@local.test",
+                    other => other,
+                })
+            }
+            fn is_local_domain(&self, domain: &str) -> Result<bool, crate::mx::LookupError> {
+                Ok(domain == "local.test")
+            }
+        }
+        let srs = crate::mx::SrsRewriter::new(
+            crate::srs::Srs::new("secret-one-for-tests").unwrap(),
+            "srs.test",
+        );
+        const OWN: &str = "app@local.test";
+        const OUTSIDE: &str = "sender@example.net";
+        type Case = (
+            &'static str,
+            &'static [&'static str],
+            Option<&'static str>,
+            usize,
+            usize,
+        );
+        // Sender; written to; the only mailbox with a copy; bounces; mail that
+        // waits, as an outside target does: this service has no outbound SMTP.
+        let cases: [Case; 12] = [
+            (OWN, &["team"], Some("ann"), 0, 0),
+            (OWN, &["ann+tag"], Some("ann"), 0, 0),
+            // For internal mail only.
+            (OWN, &["staff"], Some("ann"), 0, 0),
+            (OWN, &["partner"], None, 0, 1),
+            // Also written to directly: one copy.
+            (OWN, &["team", "ann"], Some("ann"), 0, 0),
+            (OWN, &["partner", "them@example.org"], None, 0, 1),
+            // The direct copy failed in an earlier attempt: only that one bounces.
+            (OWN, &["team", "!ann"], Some("ann"), 1, 0),
+            // The copy for its other target has its own job.
+            (OUTSIDE, &["both"], Some("both"), 0, 0),
+            // Disabled, with a filter that forwards.
+            (OWN, &["off"], None, 1, 0),
+            (OUTSIDE, &["off"], Some("off"), 0, 0),
+            // These two forward to each other.
+            (OWN, &["ping"], None, 1, 0),
+            (OWN, &["ping", "pong"], None, 2, 0),
+        ];
+        for (sender, to, inbox, bounces, waiting) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let mail = root.path().join("mail");
+            std::fs::create_dir(&mail).unwrap();
+            let sieve = root.path().join("sieve");
+            std::fs::create_dir(&sieve).unwrap();
+            std::fs::write(
+                sieve.join("off@local.test.sieve"),
+                "redirect \"them@example.org\";",
+            )
+            .unwrap();
+            let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+            let forwarder =
+                crate::alias_forward::QueueForwarder::new(spool.clone(), QueuePolicy::default())
+                    .unwrap();
+            let local = LocalRoute {
+                directory: Arc::new(Forwards),
+                delivery: Arc::new(
+                    LocalDelivery::open(
+                        mail.clone(),
+                        None,
+                        Some(Arc::new(forwarder)),
+                        Some(sieve),
+                        None,
+                    )
+                    .unwrap()
+                    .with_srs(Some(srs.clone())),
+                ),
+            };
+            let now = crate::util::unix_now();
+            let mut job = QueueJob::new(
+                "own",
+                sender,
+                to.iter()
+                    .map(|name| match name.trim_start_matches('!') {
+                        address if address.contains('@') => address.to_owned(),
+                        name => format!("{name}@local.test"),
+                    })
+                    .map(|address| RecipientState::new(address).unwrap())
+                    .collect(),
+                // Ann's mailbox was passed before: a forward still reaches it.
+                b"Delivered-To: ann@local.test\r\nSubject: x\r\n\r\nbody\r\n".to_vec(),
+                now,
+                QueuePolicy::default(),
+            )
+            .unwrap();
+            for (recipient, name) in job.recipients.iter_mut().zip(to) {
+                if name.starts_with('!') {
+                    recipient.outcome = RecipientOutcome::Failed;
+                }
+            }
+            spool.publish(&job).unwrap();
+            let service = QueueService::local_only(spool, config(), local).unwrap();
+            let mut failed = 0;
+            for round in 0..4 {
+                failed += service.run_once(now + round * 60).await.unwrap().failed;
+                // Only an outside target gets the SRS sender.
+                for (_, job) in service.spool().list(10).unwrap().jobs {
+                    let outside = job.recipients[0].address == "them@example.org";
+                    assert_eq!(job.sender.starts_with("SRS0="), outside, "{to:?}");
+                }
+            }
+            assert_eq!(failed, bounces, "{to:?}");
+            // Without a DSN policy a failed job stays in the spool too.
+            let left = service.spool().list(10).unwrap().jobs.len();
+            assert_eq!(left, bounces + waiting, "{to:?}");
+            // No other mailbox was created: nobody would read it.
+            let found: Vec<_> = std::fs::read_dir(mail.join("local.test"))
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.unwrap())
+                .map(|entry| (entry.file_name(), delivered_files(&entry.path())))
+                .collect();
+            let expected: Vec<(std::ffi::OsString, usize)> =
+                inbox.into_iter().map(|name| (name.into(), 1)).collect();
+            assert_eq!(found, expected, "{to:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_released_scheduled_send_books_the_resource_as_its_owner() {
         struct Rooms;
         impl RecipientDirectory for Rooms {
             fn route(&self, address: &str) -> Result<crate::mx::Route, crate::mx::LookupError> {
-                Ok(crate::mx::Route::Deliver(vec![address.to_owned()]))
+                Ok(crate::mx::Route::Deliver(vec![
+                    address.replace("boss@", "ann@"),
+                ]))
+            }
+            fn may_send_as(&self, sender: &str, _: &str) -> Result<bool, crate::mx::LookupError> {
+                Ok(sender == "boss@local.test")
             }
             fn is_local_domain(&self, domain: &str) -> Result<bool, crate::mx::LookupError> {
                 Ok(domain == "local.test")
@@ -1249,51 +1442,61 @@ body
                 Ok(address == "room@local.test")
             }
         }
-        let root = tempfile::tempdir().unwrap();
-        let (mail, dav) = (root.path().join("mail"), root.path().join("dav"));
-        std::fs::create_dir(&mail).unwrap();
         let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:q1\r\n\
 DTSTAMP:20261020T000000Z\r\nDTSTART:20991102T090000Z\r\nDTEND:20991102T100000Z\r\n\
 ORGANIZER:mailto:ann@local.test\r\nATTENDEE:mailto:room@local.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let to = ["room@local.test".to_owned()];
-        let payload =
-            crate::itip::compose("ann@local.test", &to, crate::itip::Method::Request, ics, 0);
-        let local = LocalRoute {
-            directory: Arc::new(Rooms),
-            delivery: Arc::new(
-                LocalDelivery::open(mail.clone(), None, None, None, None)
-                    .unwrap()
-                    .with_dav_root(dav.clone()),
-            ),
-        };
-        let booked = || {
-            crate::pim::files(&dav.join("room@local.test/calendars/default"), ".ics")
-                .unwrap_or_default()
-                .len()
-        };
-        for (id, owner, books) in [
-            ("plain", None, false),
-            ("held", Some("ann@local.test"), true),
+        for (id, owner, organizer, books) in [
+            ("plain", None, "ann@local.test", false),
+            ("held", Some("ann@local.test"), "ann@local.test", true),
+            // The organiser is a forward-only address of the owner.
+            ("alias", Some("ann@local.test"), "boss@local.test", true),
         ] {
-            let spool = QueueSpool::create(root.path().join(id)).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let (mail, dav) = (root.path().join("mail"), root.path().join("dav"));
+            std::fs::create_dir(&mail).unwrap();
+            let spool = QueueSpool::create(root.path().join("queue")).unwrap();
+            let forwarder =
+                crate::alias_forward::QueueForwarder::new(spool.clone(), QueuePolicy::default())
+                    .unwrap();
+            let local = LocalRoute {
+                directory: Arc::new(Rooms),
+                delivery: Arc::new(
+                    LocalDelivery::open(mail.clone(), None, Some(Arc::new(forwarder)), None, None)
+                        .unwrap()
+                        .with_dav_root(dav.clone()),
+                ),
+            };
+            let ics = ics.replace("ann@local.test", organizer);
             let mut job = QueueJob::new(
                 id,
                 "ann@local.test",
                 vec![RecipientState::new("room@local.test").unwrap()],
-                payload.clone(),
+                crate::itip::compose(organizer, &to, crate::itip::Method::Request, &ics, 0),
                 0,
                 QueuePolicy::default(),
             )
             .unwrap();
             job.owner = owner.map(str::to_owned);
             spool.publish(&job).unwrap();
-            let service = QueueService::local_only(spool, config(), local.clone()).unwrap();
+            let service = QueueService::local_only(spool, config(), local).unwrap();
             assert_eq!(service.run_once(0).await.unwrap().delivered, 1);
             // A job without owner was submitted directly: it booked there.
-            assert_eq!(booked() == 1, books, "{id}");
+            let calendar = dav.join("room@local.test/calendars/default");
+            let booked = crate::pim::files(&calendar, ".ics").unwrap_or_default();
+            assert_eq!(booked.len(), usize::from(books), "{id}");
+            // The queued REPLY reaches the organiser's inbox, forwarded for the alias.
+            for round in 1..=2 {
+                let later = crate::util::unix_now() + round * 60;
+                service.run_once(later).await.unwrap();
+            }
+            assert_eq!(
+                delivered_files(&mail),
+                1 + usize::from(books),
+                "the room has the invitation: {id}"
+            );
+            assert_eq!(mail.join("local.test/ann").exists(), books, "{id}");
         }
-        // The REPLY reached the organiser's inbox.
-        assert_eq!(delivered_files(&mail.join("local.test/ann")), 1);
     }
 
     #[tokio::test]

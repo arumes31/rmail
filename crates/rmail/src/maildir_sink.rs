@@ -557,17 +557,22 @@ impl MaildirSink {
         self
     }
 
-    /// Envelope sender for a Sieve redirect to `target`: SRS-rewritten when
-    /// the target is not hosted here, so SPF passes at the receiver.
+    /// Envelope sender for a forward to `target`: SRS-rewritten when
+    /// the target is not hosted here, so SPF passes at the receiver. A sender
+    /// SRS cannot carry becomes the null sender, as in the MX.
     fn redirect_sender(&self, target: &str) -> Result<Option<String>, ()> {
         let (Some(srs), Some(sender)) = (self.srs.as_ref(), self.sender.as_deref()) else {
             return Ok(self.sender.clone());
         };
         let domain = target.rsplit_once('@').map_or("", |(_, domain)| domain);
-        if self.hosted(domain) {
+        let hosted = match &self.directory {
+            Some(directory) => directory.is_local_domain(domain).map_err(|_| ())?,
+            None => self.hosted(domain),
+        };
+        if hosted {
             return Ok(Some(sender.to_owned()));
         }
-        srs.forward(sender).map(Some)
+        Ok(srs.forward(sender).ok())
     }
 
     // shortcut: "hosted here" means a domain directory under the mail root; pass the directory's is_local_domain if homes move elsewhere.
@@ -1039,12 +1044,7 @@ impl MaildirSink {
         let mut redirected: Vec<String> = Vec::new();
         // A forward the remote-domain policy refuses keeps the mail here.
         let mut forward_refused = false;
-        // Addresses this message already passed through: redirecting there again loops.
-        let delivered_to: Vec<String> = crate::mime::header_fields(crate::mime::split(message).0)
-            .into_iter()
-            .filter(|(name, _)| name == "delivered-to")
-            .map(|(_, value)| value.trim_matches(['<', '>', ' ']).to_owned())
-            .collect();
+        let delivered_to = passed_through(message);
         for action in &outcome.actions {
             let mailbox = match action {
                 SieveAction::Keep => Some("INBOX"),
@@ -1053,14 +1053,15 @@ impl MaildirSink {
                 // reputation. File the copy in Junk instead.
                 SieveAction::Redirect { .. } if junk => Some("Junk"),
                 // A redirect to the recipient itself, to an address already in
-                // Delivered-To (or beyond the cap) would loop or amplify; keep
-                // the message locally instead.
+                // Delivered-To, in a second pass through this mailbox or beyond
+                // the cap would loop or amplify; keep the message locally instead.
                 SieveAction::Redirect {
                     address: target, ..
                 } if target.trim().eq_ignore_ascii_case(&address)
-                    || delivered_to
-                        .iter()
-                        .any(|seen| seen.eq_ignore_ascii_case(target.trim()))
+                    || delivered_to.iter().any(|seen| {
+                        seen.eq_ignore_ascii_case(target.trim())
+                            || seen.eq_ignore_ascii_case(&address)
+                    })
                     || (redirected.len() >= MAX_SIEVE_REDIRECTS
                         && !redirected
                             .iter()
@@ -1126,7 +1127,7 @@ impl MaildirSink {
                     let Ok(sender) = self.redirect_sender(target) else {
                         return DeliveryResult::Failed(Failure::temporary(
                             "4.3.0",
-                            "SRS rewrite failed",
+                            "Recipient directory unavailable",
                         ));
                     };
                     let copy = format!("{address}\0redirect\0{target}");
@@ -1495,6 +1496,24 @@ impl RecipientSink for MaildirSink {
     }
 
     fn deliver(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
+        self.marked(address, message, |sink| {
+            sink.deliver_planned(address, message)
+        })
+    }
+
+    fn set_sender(&mut self, sender: Option<&str>) {
+        self.sender = sender.map(str::to_owned);
+    }
+}
+
+impl MaildirSink {
+    /// Run `deliver` with markers, so a retry skips the copies already written.
+    fn marked(
+        &mut self,
+        address: &str,
+        message: &[u8],
+        deliver: impl FnOnce(&mut Self) -> DeliveryResult,
+    ) -> DeliveryResult {
         let envelope = Sha256::new()
             .chain_update(message)
             .chain_update([0])
@@ -1506,7 +1525,7 @@ impl RecipientSink for MaildirSink {
             envelope,
             recorded: Vec::new(),
         });
-        let result = self.deliver_planned(address, message);
+        let result = deliver(self);
         if let Some(marks) = self.marks.take()
             && matches!(result, DeliveryResult::Delivered)
         {
@@ -1518,12 +1537,6 @@ impl RecipientSink for MaildirSink {
         result
     }
 
-    fn set_sender(&mut self, sender: Option<&str>) {
-        self.sender = sender.map(str::to_owned);
-    }
-}
-
-impl MaildirSink {
     /// Deliver to every local member of an alias. One member that cannot take
     /// the mail (over quota, a broken filter) must not keep it from the
     /// others: all are tried, and one failure is reported at the end: the
@@ -1538,6 +1551,77 @@ impl MaildirSink {
         outcome
     }
 
+    /// Queue `message` for the `targets` that `address` forwards to.
+    fn publish(
+        &mut self,
+        forwarder: &dyn AliasForwarder,
+        address: &str,
+        targets: Vec<String>,
+        message: &[u8],
+    ) -> DeliveryResult {
+        let hop = with_delivered_to(address, message);
+        // Like Sieve redirects: targets not hosted here get the SRS
+        // sender, so SPF passes at the receiver.
+        let mut groups: Vec<(Option<String>, Vec<String>)> = Vec::new();
+        for target in targets {
+            let Ok(sender) = self.redirect_sender(&target) else {
+                return DeliveryResult::Failed(Failure::temporary(
+                    "4.3.0",
+                    "Recipient directory unavailable",
+                ));
+            };
+            match groups.iter_mut().find(|(s, _)| *s == sender) {
+                Some((_, targets)) => targets.push(target),
+                None => groups.push((sender, vec![target])),
+            }
+        }
+        // Each job once per envelope: a retry (for a failed local
+        // member or a failed second job) does not forward twice.
+        for (sender, targets) in &groups {
+            let copy = format!("{address}\0forward\0{}", targets.join("\0"));
+            let published = self.once(&copy, |_| {
+                match forwarder.publish(sender.as_deref(), targets, &hop) {
+                    Ok(()) => DeliveryResult::Delivered,
+                    Err(_) => DeliveryResult::Failed(Failure::temporary(
+                        "4.3.0",
+                        "Alias forwarding is temporarily unavailable",
+                    )),
+                }
+            });
+            if !matches!(published, DeliveryResult::Delivered) {
+                return published;
+            }
+        }
+        DeliveryResult::Delivered
+    }
+
+    /// Store `message` without running the mailbox's filter.
+    pub fn deliver_unfiltered(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
+        let junk = crate::spam_policy::is_junk(message) || spam_tagged(message);
+        self.marked(address, message, |sink| sink.keep(address, junk, message))
+    }
+
+    /// Send mail for the forward-only `address` on to its directory `targets`.
+    pub fn forward(
+        &mut self,
+        address: &str,
+        targets: Vec<String>,
+        message: &[u8],
+    ) -> DeliveryResult {
+        if passed_through(message)
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(address))
+        {
+            return DeliveryResult::Failed(Failure::permanent("5.4.6", "Forwarding loop"));
+        }
+        let Some(forwarder) = self.alias_forwarder.clone() else {
+            return forwarding_unavailable();
+        };
+        self.marked(address, message, |sink| {
+            sink.publish(&*forwarder, address, targets, message)
+        })
+    }
+
     fn deliver_planned(&mut self, address: &str, message: &[u8]) -> DeliveryResult {
         match (self.alias_plan(address), self.alias_forwarder.clone()) {
             (Some(Ok(DeliveryPlan::Local(targets))), _) => {
@@ -1547,48 +1631,12 @@ impl MaildirSink {
                 // A local member that fails must not hold back the outside
                 // ones: forward anyway, and report both outcomes at the end.
                 let result = self.deliver_members(&local, message);
-                let hop = with_delivered_to(address, message);
-                // Like Sieve redirects: targets not hosted here get the SRS
-                // sender, so SPF passes at the receiver.
-                let mut groups: Vec<(Option<String>, Vec<String>)> = Vec::new();
-                for target in forward {
-                    let Ok(sender) = self.redirect_sender(&target) else {
-                        return DeliveryResult::Failed(Failure::temporary(
-                            "4.3.0",
-                            "SRS rewrite failed",
-                        ));
-                    };
-                    match groups.iter_mut().find(|(s, _)| *s == sender) {
-                        Some((_, targets)) => targets.push(target),
-                        None => groups.push((sender, vec![target])),
-                    }
-                }
-                // Each job once per envelope: a retry (for a failed local
-                // member or a failed second job) does not forward twice.
-                for (sender, targets) in &groups {
-                    let copy = format!("{address}\0forward\0{}", targets.join("\0"));
-                    let published = self.once(&copy, |_| {
-                        match forwarder.publish(sender.as_deref(), targets, &hop) {
-                            Ok(()) => DeliveryResult::Delivered,
-                            Err(_) => DeliveryResult::Failed(Failure::temporary(
-                                "4.3.0",
-                                "Alias forwarding is temporarily unavailable",
-                            )),
-                        }
-                    });
-                    if !matches!(published, DeliveryResult::Delivered) {
-                        return merged(published, result);
-                    }
-                }
-                return result;
+                return merged(self.publish(&*forwarder, address, forward, message), result);
             }
             // alias_plan only plans forwards when a forwarder is installed.
             (Some(Err(PlanError::ForwardingUnavailable)), _)
             | (Some(Ok(DeliveryPlan::Forward { .. })), None) => {
-                return DeliveryResult::Failed(Failure::permanent(
-                    "5.7.1",
-                    "Alias forwarding is not configured",
-                ));
+                return forwarding_unavailable();
             }
             (Some(Err(PlanError::InvalidAlias | PlanError::TooManyTargets)), _) => {
                 return DeliveryResult::Failed(Failure::permanent("5.1.1", "No such user here"));
@@ -1597,6 +1645,22 @@ impl MaildirSink {
         }
         self.deliver_recipient(address, message)
     }
+}
+
+fn forwarding_unavailable() -> DeliveryResult {
+    DeliveryResult::Failed(Failure::permanent(
+        "5.7.1",
+        "Alias forwarding is not configured",
+    ))
+}
+
+/// Addresses `message` already passed through: sending it there again loops.
+fn passed_through(message: &[u8]) -> Vec<String> {
+    crate::mime::header_fields(crate::mime::split(message).0)
+        .into_iter()
+        .filter(|(name, _)| name == "delivered-to")
+        .map(|(_, value)| value.trim_matches(['<', '>', ' ']).to_owned())
+        .collect()
 }
 
 /// Mark a locally redirected copy: each redirect adds one `Delivered-To:` line,
@@ -2618,19 +2682,20 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
             ),
             1
         );
-        // A target already in Delivered-To is a loop: kept here, not redirected.
-        assert_eq!(
-            redirecting.deliver(
-                "alice@example.test",
-                b"Delivered-To: <Outside@example.org>\r\nSubject: l\r\n\r\nloop\r\n"
-            ),
-            DeliveryResult::Delivered
-        );
-        assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
-        assert_eq!(
-            files(&mail_root.join("example.test").join("alice").join("Maildir")),
-            1
-        );
+        // The target or this mailbox already in Delivered-To is a loop: kept
+        // here, not redirected.
+        for (kept, seen) in [(1, "<Outside@example.org>"), (2, "Alice@example.test")] {
+            let message = format!("Delivered-To: {seen}\r\nSubject: l\r\n\r\nloop\r\n");
+            assert_eq!(
+                redirecting.deliver("alice@example.test", message.as_bytes()),
+                DeliveryResult::Delivered
+            );
+            assert_eq!(spool.list(10).unwrap().jobs.len(), 1);
+            assert_eq!(
+                files(&mail_root.join("example.test").join("alice").join("Maildir")),
+                kept
+            );
+        }
 
         let mut missing_forwarder = MaildirSink::new(&mail_root, MaildirLimits::default())
             .unwrap()
@@ -2912,6 +2977,17 @@ BEGIN:VCALENDAR\r\nMETHOD:{method}\r\n{update}END:VCALENDAR\r\n"
             "{external}"
         );
         assert_eq!(sender_of("bob@local.test"), "sender@example.net");
+
+        // A sender too long for SRS still goes out, with the null sender.
+        sink.set_sender(Some(&format!("{}@example.net", "v".repeat(65))));
+        assert_eq!(
+            sink.deliver("alice@example.test", b"Subject: long\r\n\r\nbody\r\n"),
+            DeliveryResult::Delivered
+        );
+        let jobs = spool.list(10).unwrap().jobs;
+        assert!(jobs.iter().any(
+            |(_, job)| job.sender == "<>" && job.recipients[0].address == "outside@example.org"
+        ));
     }
 
     #[test]

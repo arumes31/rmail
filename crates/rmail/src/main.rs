@@ -1557,17 +1557,14 @@ async fn serve() -> Result<(), String> {
             });
         }
         let alias_store = std::env::var_os("ALIAS_STORE_DIR").map(std::path::PathBuf::from);
-        let alias_forwarder: Option<
-            std::sync::Arc<dyn rmail::alias_forward::AliasForwarder + Send + Sync>,
-        > = if alias_store.is_some() {
-            let spool = rmail::queue_spool::QueueSpool::create(&layout.queue)
-                .map_err(|_| "cannot open the alias forwarding queue spool".to_string())?;
-            let forwarder = rmail::alias_forward::QueueForwarder::new(spool, queue_policy)
-                .map_err(|_| "invalid alias forwarding policy".to_string())?;
-            Some(std::sync::Arc::new(forwarder))
-        } else {
-            None
-        };
+        // Not only for the alias store: Sieve redirects, auto-replies and our own
+        // users' mail to forward-only addresses are queued through it too.
+        let alias_forwarder = rmail::alias_forward::QueueForwarder::new(
+            rmail::queue_spool::QueueSpool::create(&layout.queue)
+                .map_err(|_| "cannot open the alias forwarding queue spool".to_string())?,
+            queue_policy,
+        )
+        .map_err(|_| "invalid alias forwarding policy".to_string())?;
         let home = home_delivery.clone();
         let sieve_store = std::env::var_os("SIEVE_STORE_DIR").map(std::path::PathBuf::from);
         // The MX path delivers through the queue worker's local route, using
@@ -1580,7 +1577,7 @@ async fn serve() -> Result<(), String> {
                         rmail::lmtp_server::LocalDelivery::open(
                             layout.mail.clone(),
                             alias_store.clone(),
-                            alias_forwarder.clone(),
+                            Some(std::sync::Arc::new(alias_forwarder)),
                             sieve_store.clone(),
                             home.clone(),
                         )?
